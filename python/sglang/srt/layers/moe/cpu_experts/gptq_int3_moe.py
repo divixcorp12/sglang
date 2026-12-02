@@ -6,7 +6,8 @@ on a shared Team) and returns the routed sum to the device. Experts are read fro
 planes and kept in a bounded per-layer LRU of slots. Nothing is requantized; activations stay floating point.
 
 This path is opt-in (``SGLANG_GPTQ_INT3_MANIFEST_SHA256``), serves tensor parallel size 1 only, and is not engine
-serving: no GPU experts, graphs, prefetch or speculative draft.
+serving: no GPU experts, graphs or prefetch. EAGLE's MTP drafts hold no routed experts and load from the same export;
+a verify step reaches these layers as one call of a few rows.
 """
 
 from __future__ import annotations
@@ -38,6 +39,9 @@ _DECLARED_POLICY = {"quant_method": "gptq", "bits": 3, "group_size": 128, "sym":
 _LOG_EVERY_LOADS = 2000
 # A native-call summary is logged after this many calls: 20 decode steps of MiMo V2.6 Pro's 69 MoE layers; arbitrary.
 _LOG_EVERY_CALLS = 1380
+# A call of at most this many rows counts as a decode step in that summary: one token, or a speculative verify of a
+# few drafts. Arbitrary bound below any prefill chunk.
+_DECODE_ROWS = 8
 # The native job refuses a call whose float scratch exceeds 512 MiB (kernel.cpp, GptqInt3CpuKernel::prepare).
 _SCRATCH_FLOATS = 512 * 1024 * 1024 // 4
 
@@ -97,8 +101,8 @@ class GptqInt3Runtime:
         self.load_seconds = 0.0
         self.forward_seconds = 0.0
         self.forward_calls = self.forward_rows = 0
-        self._window_calls = self._window_single_calls = 0
-        self._window_single_seconds = 0.0
+        self._window_calls = self._window_decode_calls = self._window_decode_rows = 0
+        self._window_decode_seconds = 0.0
         self._window_layers = 0
         self._window_wait_seconds = self._window_host_seconds = 0.0
         self._window_return_seconds = self._window_between_seconds = 0.0
@@ -173,29 +177,31 @@ class GptqInt3Runtime:
         self.forward_calls += 1
         self.forward_rows += rows
         self._window_calls += 1
-        if rows == 1:
-            self._window_single_calls += 1
-            self._window_single_seconds += seconds
+        if rows <= _DECODE_ROWS:
+            self._window_decode_calls += 1
+            self._window_decode_rows += rows
+            self._window_decode_seconds += seconds
         if self._window_calls == _LOG_EVERY_CALLS:
             layers = max(1, self._window_layers)
             logger.info(
-                "GPTQ INT3 CPU experts: %d native calls, %d rows, %.1f s; of the last %d calls, %d single-row "
-                "(decode) took %.2f ms each; a decode layer waited %.2f ms for its inputs, spent %.2f ms on the host, "
+                "GPTQ INT3 CPU experts: %d native calls, %d rows, %.1f s; of the last %d calls, %d decode calls "
+                "(%d rows) took %.2f ms each; a decode layer waited %.2f ms for its inputs, spent %.2f ms on the host, "
                 "%.2f ms returning, and %.2f ms passed before the next",
                 self.forward_calls, self.forward_rows, self.forward_seconds, self._window_calls,
-                self._window_single_calls, 1000 * self._window_single_seconds / max(1, self._window_single_calls),
+                self._window_decode_calls, self._window_decode_rows,
+                1000 * self._window_decode_seconds / max(1, self._window_decode_calls),
                 1000 * self._window_wait_seconds / layers, 1000 * self._window_host_seconds / layers,
                 1000 * self._window_return_seconds / layers, 1000 * self._window_between_seconds / layers,
             )
-            self._window_calls = self._window_single_calls = self._window_layers = 0
-            self._window_single_seconds = 0.0
+            self._window_calls = self._window_decode_calls = self._window_decode_rows = self._window_layers = 0
+            self._window_decode_seconds = 0.0
             self._window_wait_seconds = self._window_host_seconds = 0.0
             self._window_return_seconds = self._window_between_seconds = 0.0
 
     def record_layer(self, rows: int, entered: float, copied: float, computed: float, left: float) -> None:
-        """One layer's forward around its native call (perf_counter times), kept for single-row (decode) calls: the
-        wait for its inputs on the host, the host work, the return copy, and the time since the previous layer left."""
-        if rows == 1:
+        """One layer's forward around its native call (perf_counter times), kept for decode calls: the wait for its
+        inputs on the host, the host work, the return copy, and the time since the previous layer left."""
+        if rows <= _DECODE_ROWS:
             self._window_layers += 1
             self._window_wait_seconds += copied - entered
             self._window_host_seconds += computed - copied
