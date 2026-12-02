@@ -1231,6 +1231,11 @@ class MiMoV2Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(decoder_layer_type.stage_facts, config),
+            # Grouped offload (--offload-group-size) takes a layer's largest tensor: 192 MiB of BF16 on V2.6 Pro.
+            offloader_kwargs=dict(
+                submodule_accessor=lambda layer: layer.self_attn.o_proj,
+                whitelist_param_names_creator=lambda module: ["weight"],
+            ),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
