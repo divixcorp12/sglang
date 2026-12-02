@@ -149,20 +149,6 @@ inline __m512 weights16(const uint8_t* low2, const uint8_t* high1, int j, const 
   return _mm512_permutexvar_ps(index, table);
 }
 
-// Weight rows dot_tile runs side by side, and the groups whose tables it builds ahead of their dots. A group's table,
-// its 8 FMAs and its reduction are one dependent chain of about 100 cycles, and one such group of two rows filled
-// Skylake-X's 224-entry reorder window, so groups ran one after another (measured: 104 cycles for two rows' group).
-constexpr int kSide = 4, kBlock = 16;
-
-// tables[b][q] is group_table's table of group `first + b` of weight row q; false if it is false for any of them.
-inline bool block_tables(const uint8_t* const* row_scales, int first, int n, __m512 tables[][kSide]) {
-  bool valid = true;
-  for (int b = 0; b < n; ++b)
-    for (int q = 0; q < kSide; ++q)
-      valid &= group_table(row_scales[q], first + b, tables[b][q]);
-  return valid;
-}
-
 // One weight row against `count` inputs through decode_group, row_totals[r] for input r; NaN for an invalid row.
 void dot_row_decoded(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width,
                      const float* const* xs, int count, float* row_totals) {
@@ -186,67 +172,65 @@ constexpr int kTile = 16;
 void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width, const float* const* xs,
               int count, float* totals) {
 #ifdef SGLANG_CPU_EXPERTS_AVX512
+  // Two weight rows side by side: a row's 8 FMAs of a group are one dependent chain, and two chains overlap.
   const Lanes lanes;
   const int groups = width / 128;
-  for (int i = 0; i < kTile; i += kSide) {
-    const uint8_t *low[kSide], *high[kSide], *row_scales[kSide];
-    for (int q = 0; q < kSide; ++q) {
-      low[q] = lo + size_t(row + i + q) * width / 4;
-      high[q] = hi + size_t(row + i + q) * width / 8;
-      row_scales[q] = scales + size_t(row + i + q) * groups * 2;
-    }
-    float* side_totals = totals + i * kRun;
-    std::fill(side_totals, side_totals + kSide * kRun, 0.f);
+  for (int i = 0; i < kTile; i += 2) {
+    const uint8_t* lo0 = lo + size_t(row + i) * width / 4;
+    const uint8_t* hi0 = hi + size_t(row + i) * width / 8;
+    const uint8_t* scales0 = scales + size_t(row + i) * groups * 2;
+    const uint8_t* lo1 = lo0 + width / 4;
+    const uint8_t* hi1 = hi0 + width / 8;
+    const uint8_t* scales1 = scales0 + groups * 2;
+    float* pair_totals = totals + i * kRun;
+    std::fill(pair_totals, pair_totals + 2 * kRun, 0.f);
     // One input's totals stay in registers across the groups.
-    float single[kSide] = {};
-    bool valid = true;
-    for (int first = 0; first < groups && valid; first += kBlock) {
-      const int n = std::min(kBlock, groups - first);
-      __m512 tables[kBlock][kSide];
-      valid = block_tables(row_scales, first, n, tables);
-      for (int b = 0; b < n && valid; ++b) {
-        const int g = first + b;
-        // group_dot's arithmetic either way: one FMA chain over the group's 8 vectors, then one reduction added to the
-        // total.
-        if (count == 1) {
-          const float* x = xs[0] + g * 128;
-          __m512 sums[kSide];
-          for (auto& sum : sums)
-            sum = _mm512_setzero_ps();
-          for (int j = 0; j < 8; ++j) {
-            const auto xj = _mm512_loadu_ps(x + 16 * j);
-            for (int q = 0; q < kSide; ++q)
-              sums[q] =
-                  _mm512_fmadd_ps(weights16(low[q] + g * 32, high[q] + g * 16, j, lanes, tables[b][q]), xj, sums[q]);
-          }
-          for (int q = 0; q < kSide; ++q)
-            single[q] += _mm512_reduce_add_ps(sums[q]);
-          continue;
+    float single0 = 0, single1 = 0;
+    int g = 0;
+    for (; g < groups; ++g) {
+      __m512 table0, table1;
+      if (!group_table(scales0, g, table0) || !group_table(scales1, g, table1)) break;
+      const uint8_t* low0 = lo0 + g * 32;
+      const uint8_t* low1 = lo1 + g * 32;
+      const uint8_t* high0 = hi0 + g * 16;
+      const uint8_t* high1 = hi1 + g * 16;
+      // group_dot's arithmetic either way: one FMA chain over the group's 8 vectors, then one reduction added to the
+      // total.
+      if (count == 1) {
+        const float* x = xs[0] + g * 128;
+        auto first = _mm512_setzero_ps(), second = _mm512_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+          const auto xj = _mm512_loadu_ps(x + 16 * j);
+          first = _mm512_fmadd_ps(weights16(low0, high0, j, lanes, table0), xj, first);
+          second = _mm512_fmadd_ps(weights16(low1, high1, j, lanes, table1), xj, second);
         }
-        alignas(64) float w[kSide][128];
-        for (int j = 0; j < 8; ++j)
-          for (int q = 0; q < kSide; ++q)
-            _mm512_store_ps(w[q] + 16 * j, weights16(low[q] + g * 32, high[q] + g * 16, j, lanes, tables[b][q]));
-        for (int r = 0; r < count; ++r) {
-          const float* x = xs[r] + g * 128;
-          __m512 sums[kSide];
-          for (auto& sum : sums)
-            sum = _mm512_setzero_ps();
-          for (int j = 0; j < 8; ++j) {
-            const auto xj = _mm512_loadu_ps(x + 16 * j);
-            for (int q = 0; q < kSide; ++q)
-              sums[q] = _mm512_fmadd_ps(_mm512_load_ps(w[q] + 16 * j), xj, sums[q]);
-          }
-          for (int q = 0; q < kSide; ++q)
-            side_totals[q * kRun + r] += _mm512_reduce_add_ps(sums[q]);
+        single0 += _mm512_reduce_add_ps(first);
+        single1 += _mm512_reduce_add_ps(second);
+        continue;
+      }
+      alignas(64) float w[2][128];
+      for (int j = 0; j < 8; ++j) {
+        _mm512_store_ps(w[0] + 16 * j, weights16(low0, high0, j, lanes, table0));
+        _mm512_store_ps(w[1] + 16 * j, weights16(low1, high1, j, lanes, table1));
+      }
+      for (int r = 0; r < count; ++r) {
+        const float* x = xs[r] + g * 128;
+        auto first = _mm512_setzero_ps(), second = _mm512_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+          const auto xj = _mm512_loadu_ps(x + 16 * j);
+          first = _mm512_fmadd_ps(_mm512_load_ps(w[0] + 16 * j), xj, first);
+          second = _mm512_fmadd_ps(_mm512_load_ps(w[1] + 16 * j), xj, second);
         }
+        pair_totals[r] += _mm512_reduce_add_ps(first);
+        pair_totals[kRun + r] += _mm512_reduce_add_ps(second);
       }
     }
-    for (int q = 0; q < kSide; ++q) {
-      if (!valid)
-        dot_row_decoded(lo, hi, scales, row + i + q, width, xs, count, side_totals + q * kRun);
-      else if (count == 1)
-        side_totals[q * kRun] = single[q];
+    if (g < groups) {
+      dot_row_decoded(lo, hi, scales, row + i, width, xs, count, pair_totals);
+      dot_row_decoded(lo, hi, scales, row + i + 1, width, xs, count, pair_totals + kRun);
+    } else if (count == 1) {
+      pair_totals[0] = single0;
+      pair_totals[kRun] = single1;
     }
   }
 #else
