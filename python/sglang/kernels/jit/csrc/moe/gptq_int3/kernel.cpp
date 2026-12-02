@@ -172,9 +172,52 @@ constexpr int kTile = 16;
 void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width, const float* const* xs,
               int count, float* totals) {
 #ifdef SGLANG_CPU_EXPERTS_AVX512
-  // Two weight rows side by side: a row's 8 FMAs of a group are one dependent chain, and two chains overlap.
   const Lanes lanes;
   const int groups = width / 128;
+  // group_dot's arithmetic on both paths: one FMA chain over a group's 8 vectors, then one reduction added to the
+  // row's total, groups in order.
+  if (count == 1) {
+    // One input: a weight row at a time, kSide of its groups side by side. A group's FMAs are one dependent chain and
+    // kSide chains overlap; the row's planes are read front to back, one stream each.
+    constexpr int kSide = 8;
+    const float* x = xs[0];
+    for (int i = 0; i < kTile; ++i) {
+      const uint8_t* low = lo + size_t(row + i) * width / 4;
+      const uint8_t* high = hi + size_t(row + i) * width / 8;
+      const uint8_t* row_scales = scales + size_t(row + i) * groups * 2;
+      float total = 0;
+      bool valid = true;
+      int g = 0;
+      for (; valid && g + kSide <= groups; g += kSide) {
+        __m512 table[kSide], sum[kSide];
+        for (int q = 0; q < kSide; ++q) {
+          valid &= group_table(row_scales, g + q, table[q]);
+          sum[q] = _mm512_setzero_ps();
+        }
+        for (int j = 0; j < 8; ++j)
+          for (int q = 0; q < kSide; ++q)
+            sum[q] = _mm512_fmadd_ps(weights16(low + (g + q) * 32, high + (g + q) * 16, j, lanes, table[q]),
+                                     _mm512_loadu_ps(x + (g + q) * 128 + 16 * j), sum[q]);
+        for (int q = 0; q < kSide; ++q)
+          total += _mm512_reduce_add_ps(sum[q]);
+      }
+      for (; valid && g < groups; ++g) {
+        __m512 table;
+        valid = group_table(row_scales, g, table);
+        auto sum = _mm512_setzero_ps();
+        for (int j = 0; j < 8; ++j)
+          sum = _mm512_fmadd_ps(weights16(low + g * 32, high + g * 16, j, lanes, table),
+                                _mm512_loadu_ps(x + g * 128 + 16 * j), sum);
+        total += _mm512_reduce_add_ps(sum);
+      }
+      if (valid)
+        totals[i * kRun] = total;
+      else
+        dot_row_decoded(lo, hi, scales, row + i, width, xs, count, totals + i * kRun);
+    }
+    return;
+  }
+  // Several inputs: two weight rows side by side, each group decoded once and reused by every input.
   for (int i = 0; i < kTile; i += 2) {
     const uint8_t* lo0 = lo + size_t(row + i) * width / 4;
     const uint8_t* hi0 = hi + size_t(row + i) * width / 8;
@@ -184,34 +227,14 @@ void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int r
     const uint8_t* scales1 = scales0 + groups * 2;
     float* pair_totals = totals + i * kRun;
     std::fill(pair_totals, pair_totals + 2 * kRun, 0.f);
-    // One input's totals stay in registers across the groups.
-    float single0 = 0, single1 = 0;
     int g = 0;
     for (; g < groups; ++g) {
       __m512 table0, table1;
       if (!group_table(scales0, g, table0) || !group_table(scales1, g, table1)) break;
-      const uint8_t* low0 = lo0 + g * 32;
-      const uint8_t* low1 = lo1 + g * 32;
-      const uint8_t* high0 = hi0 + g * 16;
-      const uint8_t* high1 = hi1 + g * 16;
-      // group_dot's arithmetic either way: one FMA chain over the group's 8 vectors, then one reduction added to the
-      // total.
-      if (count == 1) {
-        const float* x = xs[0] + g * 128;
-        auto first = _mm512_setzero_ps(), second = _mm512_setzero_ps();
-        for (int j = 0; j < 8; ++j) {
-          const auto xj = _mm512_loadu_ps(x + 16 * j);
-          first = _mm512_fmadd_ps(weights16(low0, high0, j, lanes, table0), xj, first);
-          second = _mm512_fmadd_ps(weights16(low1, high1, j, lanes, table1), xj, second);
-        }
-        single0 += _mm512_reduce_add_ps(first);
-        single1 += _mm512_reduce_add_ps(second);
-        continue;
-      }
       alignas(64) float w[2][128];
       for (int j = 0; j < 8; ++j) {
-        _mm512_store_ps(w[0] + 16 * j, weights16(low0, high0, j, lanes, table0));
-        _mm512_store_ps(w[1] + 16 * j, weights16(low1, high1, j, lanes, table1));
+        _mm512_store_ps(w[0] + 16 * j, weights16(lo0 + g * 32, hi0 + g * 16, j, lanes, table0));
+        _mm512_store_ps(w[1] + 16 * j, weights16(lo1 + g * 32, hi1 + g * 16, j, lanes, table1));
       }
       for (int r = 0; r < count; ++r) {
         const float* x = xs[r] + g * 128;
@@ -228,9 +251,6 @@ void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int r
     if (g < groups) {
       dot_row_decoded(lo, hi, scales, row + i, width, xs, count, pair_totals);
       dot_row_decoded(lo, hi, scales, row + i + 1, width, xs, count, pair_totals + kRun);
-    } else if (count == 1) {
-      pair_totals[0] = single0;
-      pair_totals[kRun] = single1;
     }
   }
 #else
@@ -291,6 +311,16 @@ struct GptqInt3CpuKernel::Job::Impl {
   std::vector<float> scratch;
   std::span<float> x, middle, down, result;
   std::atomic<int> error{0};
+  // Phases 0 and 1 cut their tasks into one contiguous share per worker (run): tasks [next, end) of a share are not
+  // taken yet. A cache line each, so workers moving their own shares do not write one line.
+  struct alignas(64) Share {
+    std::atomic<int> next{0};
+    int end = 0;
+  };
+  std::unique_ptr<Share[]> shares[2];
+  int workers = 0;
+
+  int tiles(int phase) const { return int(runs.size() * size_t(phase == 0 ? layer.intermediate : layer.hidden) / 16); }
 };
 GptqInt3CpuKernel::Job::Job() : impl(std::make_unique<Impl>()) {}
 GptqInt3CpuKernel::Job::~Job() = default;
@@ -320,6 +350,16 @@ void GptqInt3CpuKernel::prepare(Job& j, const Layer& l, const ce::ForwardCall& c
       ++last;
     p.runs.emplace_back(first, last);
   }
+  if (const int workers = std::max(c.team_workers, 1); workers != p.workers) {
+    for (auto& shares : p.shares)
+      shares = std::make_unique<Job::Impl::Share[]>(workers);
+    p.workers = workers;
+  }
+  for (int phase = 0; phase < 2; ++phase)
+    for (int w = 0; w < p.workers; ++w) {
+      p.shares[phase][w].next.store(int(int64_t(p.tiles(phase)) * w / p.workers), std::memory_order_relaxed);
+      p.shares[phase][w].end = int(int64_t(p.tiles(phase)) * (w + 1) / p.workers);
+    }
   const uint64_t values = uint64_t(c.rows) * l.hidden * 2 + uint64_t(p.routes.size()) * (l.hidden + l.intermediate);
   if (values > 512ull * 1024 * 1024 / sizeof(float)) throw std::invalid_argument("gptq_int3 job scratch exceeds512MiB");
   // One allocation prevents unrelated high-water marks in four vectors from adding up across reused jobs.
@@ -347,8 +387,7 @@ ce::Tasks GptqInt3CpuKernel::tasks(const Job& j, int phase) {
   const auto& p = *j.impl;
   if (p.error.load()) return {};
   if (phase == 3) return {1, 1};
-  const int count = int((phase < 2 ? p.runs.size() : size_t(p.call.rows)) *
-                        size_t(phase == 0 ? p.layer.intermediate : p.layer.hidden) / 16);
+  const int count = phase < 2 ? p.tiles(phase) : int(size_t(p.call.rows) * size_t(p.layer.hidden) / 16);
   // Claims of about kClaimWeights weights (~0.1 ms) instead of the static split: a decode call is a few ms over
   // dozens of workers, and a worker the OS shares with another thread would hold its whole share up. Phase 2 tasks
   // are a few adds each and keep the split.
@@ -356,7 +395,7 @@ ce::Tasks GptqInt3CpuKernel::tasks(const Job& j, int phase) {
   const int64_t task_weights = phase == 0 ? 2 * 16 * int64_t(p.layer.hidden) : 16 * int64_t(p.layer.intermediate);
   return {count, 1, phase < 2 ? int(std::max<int64_t>(1, kClaimWeights / task_weights)) : 0};
 }
-void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int) {
+void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int worker) {
   auto& p = *j.impl;
   const auto& l = p.layer;
   const auto& c = p.call;
@@ -372,59 +411,74 @@ void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int) {
     return;
   }
   const int width = phase == 0 ? l.intermediate : l.hidden, tiles = width / 16;
-  for (int task = t0; task < t1; ++task) {
-    const int idx = task / tiles, start = (task % tiles) * 16;
-    if (phase < 2) {
-      // `idx` is a run: up to kRun routes of one expert share every decoded weight group.
-      const auto [first, last] = p.runs[idx];
-      const int count = last - first;
-      const auto row = l[p.routes[p.order[first]].slot];
-      const float* xs[kRun];
-      for (int k = 0; k < count; ++k) {
-        const int r = p.order[first + k];
-        xs[k] = phase == 0 ? p.x.data() + size_t(p.routes[r].token) * l.hidden
-                           : p.middle.data() + size_t(r) * l.intermediate;
-      }
-      float first_tile[kTile * kRun], second_tile[kTile * kRun];
-      if (phase == 0) {
-        dot_tile(row.slab[0], row.slab[1], row.slab[2], start, l.hidden, xs, count, first_tile);
-        dot_tile(row.slab[0], row.slab[1], row.slab[2], start + l.intermediate, l.hidden, xs, count, second_tile);
-      } else {
-        dot_tile(row.slab[3], row.slab[4], row.slab[5], start, l.intermediate, xs, count, first_tile);
-      }
-      for (int n = start; n < start + kTile; ++n) {
-        const float* first_dot = first_tile + (n - start) * kRun;
-        const float* second_dot = second_tile + (n - start) * kRun;
+  const auto run_tasks = [&](int begin, int end) {
+    for (int task = begin; task < end; ++task) {
+      const int idx = task / tiles, start = (task % tiles) * 16;
+      if (phase < 2) {
+        // `idx` is a run: up to kRun routes of one expert share every decoded weight group.
+        const auto [first, last] = p.runs[idx];
+        const int count = last - first;
+        const auto row = l[p.routes[p.order[first]].slot];
+        const float* xs[kRun];
         for (int k = 0; k < count; ++k) {
-          const size_t r = p.order[first + k];
-          float v;
-          if (phase == 0) {
-            float gate = round_half(first_dot[k]), up = round_half(second_dot[k]);
-            if (!finite(gate) || !finite(up)) p.error.store(2);
-            if (l.act_limit > 0) {
-              gate = round_half(std::min(gate, l.act_limit));
-              up = round_half(std::clamp(up, -l.act_limit, l.act_limit));
-            }
-            v = round_half(round_half(gate / (1.f + std::exp(-gate))) * up);
-            p.middle[r * l.intermediate + n] = v;
-          } else {
-            v = round_half(first_dot[k]);
-            p.down[r * l.hidden + n] = v;
-          }
-          if (!finite(v)) p.error.store(2);
+          const int r = p.order[first + k];
+          xs[k] = phase == 0 ? p.x.data() + size_t(p.routes[r].token) * l.hidden
+                             : p.middle.data() + size_t(r) * l.intermediate;
         }
-      }
-    } else
-      for (int n = start; n < start + 16; ++n) {
-        const size_t pos = size_t(idx) * l.hidden + n;
-        if (phase == 2) {
+        float first_tile[kTile * kRun], second_tile[kTile * kRun];
+        if (phase == 0) {
+          dot_tile(row.slab[0], row.slab[1], row.slab[2], start, l.hidden, xs, count, first_tile);
+          dot_tile(row.slab[0], row.slab[1], row.slab[2], start + l.intermediate, l.hidden, xs, count, second_tile);
+        } else {
+          dot_tile(row.slab[3], row.slab[4], row.slab[5], start, l.intermediate, xs, count, first_tile);
+        }
+        for (int n = start; n < start + kTile; ++n) {
+          const float* first_dot = first_tile + (n - start) * kRun;
+          const float* second_dot = second_tile + (n - start) * kRun;
+          for (int k = 0; k < count; ++k) {
+            const size_t r = p.order[first + k];
+            float v;
+            if (phase == 0) {
+              float gate = round_half(first_dot[k]), up = round_half(second_dot[k]);
+              if (!finite(gate) || !finite(up)) p.error.store(2);
+              if (l.act_limit > 0) {
+                gate = round_half(std::min(gate, l.act_limit));
+                up = round_half(std::clamp(up, -l.act_limit, l.act_limit));
+              }
+              v = round_half(round_half(gate / (1.f + std::exp(-gate))) * up);
+              p.middle[r * l.intermediate + n] = v;
+            } else {
+              v = round_half(first_dot[k]);
+              p.down[r * l.hidden + n] = v;
+            }
+            if (!finite(v)) p.error.store(2);
+          }
+        }
+      } else
+        for (int n = start; n < start + 16; ++n) {
+          const size_t pos = size_t(idx) * l.hidden + n;
           float sum = 0;
           for (size_t r = p.offsets[idx]; r < p.offsets[idx + 1]; ++r)
             sum += p.down[r * l.hidden + n] * p.routes[r].weight;
           p.result[pos] = sum;
           if (!finite(p.result[pos])) p.error.store(2);
         }
-      }
+    }
+  };
+  if (phase == 2) return run_tasks(t0, t1);
+  // [t0, t1) only says how many tasks to run. They come from this worker's share while it has any and from the other
+  // shares after it, so a worker walks one contiguous stretch of an expert's rows and a slow worker's share still gets
+  // done. The window hands out as many tasks as the shares hold, so one pass over the shares finds `owed` of them.
+  int owed = t1 - t0;
+  for (int k = 0; owed > 0 && k < p.workers; ++k) {
+    auto& share = p.shares[phase][(worker + k) % p.workers];
+    for (int next = share.next.load(std::memory_order_relaxed); next < share.end;) {
+      const int take = std::min(owed, share.end - next);
+      if (!share.next.compare_exchange_weak(next, next + take, std::memory_order_relaxed)) continue;
+      run_tasks(next, next + take);
+      owed -= take;
+      break;
+    }
   }
 }
 int GptqInt3CpuKernel::status(const Job& j) {
