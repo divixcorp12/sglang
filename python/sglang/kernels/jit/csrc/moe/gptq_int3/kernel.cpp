@@ -112,13 +112,13 @@ void group_dot(float& total, const float* w, const float* x) {
 }
 
 #ifdef SGLANG_CPU_EXPERTS_AVX512
-// A group has 8 distinct weights, round_half((v - 4) * scale) for value v: `table` elements 0..7 are decode_group's
-// exact weights. False for a scale or an entry that decode_group has to judge: a non-finite entry fails a row only
-// when its code is present.
+// A group has 8 distinct weights, round_half((v - 4) * scale) for value v: `table` holds decode_group's exact weights
+// twice, in elements 0..7 and 8..15. False for a scale or an entry that decode_group has to judge: a non-finite entry
+// fails a row only when its code is present.
 inline bool group_table(const uint8_t* row_scales, int g, __m512& table) {
   const uint16_t half = half_at(row_scales + g * 2);
   table = _mm512_cvtph_ps(_mm512_cvtps_ph(
-      _mm512_mul_ps(_mm512_set_ps(0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1, 0, -1, -2, -3, -4),
+      _mm512_mul_ps(_mm512_set_ps(3, 2, 1, 0, -1, -2, -3, -4, 3, 2, 1, 0, -1, -2, -3, -4),
                     _mm512_cvtph_ps(_mm256_set1_epi16(int16_t(half)))),
       _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
   const auto inf = _mm512_set1_ps(std::bit_cast<float>(0x7f800000u));
@@ -127,15 +127,26 @@ inline bool group_table(const uint8_t* row_scales, int g, __m512& table) {
          (_mm512_cmp_ps_mask(_mm512_abs_ps(table), inf, _CMP_LT_OQ) & 0xff) == 0xff;
 }
 
-// 16 of a group's weights from its two bit planes: `low2` is 4 bytes of low-2-bit pairs, `high1` 2 bytes of high bits.
-// A lane's shifted index holds its value's low 2 bits in bits 1:0 and its neighbour's in bits 3:2, so `lower` and
-// `upper` are the table's halves, each repeated 4 times; the high bit, loaded as a mask, picks the half.
-inline __m512 weights16(const uint8_t* low2, const uint8_t* high1, __m512i shifts, __m512 lower, __m512 upper) {
-  uint32_t word;
-  std::memcpy(&word, low2, 4);
-  const auto index = _mm512_srlv_epi32(_mm512_set1_epi32(int32_t(word)), shifts);
-  const auto high = _load_mask16(reinterpret_cast<__mmask16*>(const_cast<uint8_t*>(high1)));
-  return _mm512_mask_permutexvar_ps(_mm512_permutexvar_ps(index, lower), high, index, upper);
+// weights16's lane constants. Lane j shifts its value's low 2 bits down to bits 1:0, and rotates its high bit, bit j
+// or 16 + j of a 32-bit word of the high plane, to bit 2.
+struct Lanes {
+  __m512i shifts = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  __m512i turns[2] = {_mm512_set_epi32(13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 31, 30),
+                      _mm512_set_epi32(29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14)};
+};
+
+// Vector j (0..7) of a group's 128 weights from its two bit planes: `low2` is the group's 32 bytes of low-2-bit pairs,
+// `high1` its 16 bytes of high bits. A lane's index holds its value in bits 2:0 and a neighbour's bit in bit 3, which
+// group_table's repeated table makes harmless. One permute and no mask register: both are port-5 work on Skylake-X.
+inline __m512 weights16(const uint8_t* low2, const uint8_t* high1, int j, const Lanes& lanes, __m512 table) {
+  uint32_t low, high;
+  std::memcpy(&low, low2 + 4 * j, 4);
+  std::memcpy(&high, high1 + 4 * (j / 2), 4);
+  // 0xCA takes the middle operand's bit where the first operand has one, and the last operand's elsewhere.
+  const auto index = _mm512_ternarylogic_epi32(
+      _mm512_set1_epi32(4), _mm512_rorv_epi32(_mm512_set1_epi32(int32_t(high)), lanes.turns[j % 2]),
+      _mm512_srlv_epi32(_mm512_set1_epi32(int32_t(low)), lanes.shifts), 0xCA);
+  return _mm512_permutexvar_ps(index, table);
 }
 
 // One weight row against `count` inputs through decode_group, row_totals[r] for input r; NaN for an invalid row.
@@ -162,7 +173,7 @@ void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int r
               int count, float* totals) {
 #ifdef SGLANG_CPU_EXPERTS_AVX512
   // Two weight rows side by side: a row's 8 FMAs of a group are one dependent chain, and two chains overlap.
-  const auto shifts = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const Lanes lanes;
   const int groups = width / 128;
   for (int i = 0; i < kTile; i += 2) {
     const uint8_t* lo0 = lo + size_t(row + i) * width / 4;
@@ -179,8 +190,6 @@ void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int r
     for (; g < groups; ++g) {
       __m512 table0, table1;
       if (!group_table(scales0, g, table0) || !group_table(scales1, g, table1)) break;
-      const auto lower0 = _mm512_shuffle_f32x4(table0, table0, 0x00), upper0 = _mm512_shuffle_f32x4(table0, table0, 0x55);
-      const auto lower1 = _mm512_shuffle_f32x4(table1, table1, 0x00), upper1 = _mm512_shuffle_f32x4(table1, table1, 0x55);
       const uint8_t* low0 = lo0 + g * 32;
       const uint8_t* low1 = lo1 + g * 32;
       const uint8_t* high0 = hi0 + g * 16;
@@ -192,8 +201,8 @@ void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int r
         auto first = _mm512_setzero_ps(), second = _mm512_setzero_ps();
         for (int j = 0; j < 8; ++j) {
           const auto xj = _mm512_loadu_ps(x + 16 * j);
-          first = _mm512_fmadd_ps(weights16(low0 + 4 * j, high0 + 2 * j, shifts, lower0, upper0), xj, first);
-          second = _mm512_fmadd_ps(weights16(low1 + 4 * j, high1 + 2 * j, shifts, lower1, upper1), xj, second);
+          first = _mm512_fmadd_ps(weights16(low0, high0, j, lanes, table0), xj, first);
+          second = _mm512_fmadd_ps(weights16(low1, high1, j, lanes, table1), xj, second);
         }
         single0 += _mm512_reduce_add_ps(first);
         single1 += _mm512_reduce_add_ps(second);
@@ -201,8 +210,8 @@ void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int r
       }
       alignas(64) float w[2][128];
       for (int j = 0; j < 8; ++j) {
-        _mm512_store_ps(w[0] + 16 * j, weights16(low0 + 4 * j, high0 + 2 * j, shifts, lower0, upper0));
-        _mm512_store_ps(w[1] + 16 * j, weights16(low1 + 4 * j, high1 + 2 * j, shifts, lower1, upper1));
+        _mm512_store_ps(w[0] + 16 * j, weights16(low0, high0, j, lanes, table0));
+        _mm512_store_ps(w[1] + 16 * j, weights16(low1, high1, j, lanes, table1));
       }
       for (int r = 0; r < count; ++r) {
         const float* x = xs[r] + g * 128;
