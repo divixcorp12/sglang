@@ -683,6 +683,7 @@ def test_a_batch_over_more_experts_than_slots_loads_each_expert_once(monkeypatch
     shapes = gptq_int3_moe._slab_shapes(h, i)
     runtime = SimpleNamespace(
         experts_per_layer=slots,
+        caches={},
         max_rows=4096,
         max_routes=8,
         native=SimpleNamespace(forward=forward),
@@ -719,6 +720,69 @@ def test_a_batch_over_more_experts_than_slots_loads_each_expert_once(monkeypatch
     # A call within one native call keeps the row path.
     small = SimpleNamespace(topk_ids=ids[:2], topk_weights=weights[:2])
     torch.testing.assert_close(experts(x[:2], small), expected[:2])
+
+
+def test_the_startup_pass_fills_free_slots_and_never_evicts(monkeypatch):
+    """An expert the startup pass offered is served from its slot without a load; an offer for a resident expert or a
+    full layer changes nothing, so the pass cannot displace what a request loaded."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
+
+    h, i, num_experts, slots, k = 256, 128, 40, 16, 8
+    loaded = []
+
+    def load_into(layer, expert, planes):
+        loaded.append(expert)
+        for plane in planes.values():
+            plane.fill_(expert)
+
+    def forward(hidden, intermediate, capacity, limit, ptrs, sizes, x, slot_ids, w, out):
+        # Each slot holds its expert's id, as load_into and the offered rows write it.
+        tag = experts.cache.slabs[SLAB_NAMES[0]][:, 0, 0].to(torch.float32)
+        out.copy_((w * (tag[slot_ids.long()] + 1)).sum(1, keepdim=True) * x.float())
+
+    runtime = SimpleNamespace(
+        experts_per_layer=slots,
+        caches={},
+        max_rows=4096,
+        max_routes=8,
+        native=SimpleNamespace(forward=forward),
+        reader=SimpleNamespace(load_into=load_into),
+        pool=SimpleNamespace(map=lambda fn, items: [fn(e) for e in items]),
+        record_loads=lambda count, seconds: None,
+        record_forward=lambda rows, experts, seconds: None,
+        record_layer=lambda rows, entered, copied, computed, left: None,
+    )
+    monkeypatch.setattr(gptq_int3_moe, "gptq_int3_runtime", lambda config: runtime)
+    experts = gptq_int3_moe.GptqInt3CpuExperts(
+        config=None, layer_id=1, num_experts=num_experts, top_k=k, hidden_size=h, intermediate_size=i
+    )
+    cache = experts.cache
+    assert runtime.caches[1] is cache
+
+    def row(expert):
+        return {
+            name: torch.full(shape, expert, dtype=dtype)
+            for name, (shape, dtype) in gptq_int3_moe._slab_shapes(h, i).items()
+        }
+
+    # A request's experts first: 20..27 are loaded, not offered.
+    ids = torch.arange(20, 28).reshape(1, k)
+    weights = torch.full((1, k), 0.125)
+    x = torch.ones((1, h))
+    experts(x, SimpleNamespace(topk_ids=ids, topk_weights=weights))
+    assert loaded == list(range(20, 28))
+    assert not cache.offer(20, row(20))  # resident already
+    assert [cache.offer(e, row(e)) for e in range(12)] == [True] * 8 + [False] * 4  # 8 free slots, then full
+    assert set(cache.slot_of) == set(range(20, 28)) | set(range(8))
+
+    loaded.clear()
+    mixed = torch.tensor([[0, 1, 2, 3, 20, 21, 22, 23]])
+    out = experts(x, SimpleNamespace(topk_ids=mixed, topk_weights=weights))
+    assert loaded == []  # offered and loaded experts alike are resident
+    torch.testing.assert_close(out, 0.125 * (mixed + 1).sum() * x)
+
 
 
 

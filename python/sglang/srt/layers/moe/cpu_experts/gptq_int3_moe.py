@@ -3,7 +3,8 @@
 Each MoE layer copies its routes' inputs to the host, runs them through the typed GPTQ INT3 kernel (one synchronous job
 on a shared Team) and returns the routed sum to the device. Experts are read from the sealed export on demand through
 ``ExportedExperts`` (trusted manifest, per-payload SHA, owner and path checks), adapted losslessly into the kernel's
-planes and kept in a bounded per-layer LRU of slots. Nothing is requantized; activations stay floating point.
+planes and kept in a bounded per-layer LRU of slots; ``SGLANG_ENABLE_GPTQ_INT3_PRELOAD`` fills the slots at startup.
+Nothing is requantized; activations stay floating point.
 
 This path is opt-in (``SGLANG_GPTQ_INT3_MANIFEST_SHA256``), serves tensor parallel size 1 only, and is not engine
 serving: no GPU experts, graphs or prefetch. EAGLE's MTP drafts hold no routed experts and load from the same export;
@@ -17,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import torch
 from torch import nn
@@ -80,6 +81,7 @@ class GptqInt3Runtime:
         cores: list[int],
         load_threads: int,
         verify_threads: int,
+        preload: bool,
         experts_per_layer: int,
     ):
         from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
@@ -97,6 +99,9 @@ class GptqInt3Runtime:
         self.max_routes = int(self.native.max_routes())
         self.pool = ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-load")
         self.experts_per_layer = experts_per_layer
+        self.preload = preload
+        # Each layer's cache, by layer id, as the model builds them: the startup pass offers its experts to them.
+        self.caches: dict[int, "GptqInt3LayerCache"] = {}
         self.loads = 0
         self.load_seconds = 0.0
         self.forward_seconds = 0.0
@@ -118,7 +123,10 @@ class GptqInt3Runtime:
             ).start()
 
     def _verify_all(self, threads: int) -> None:
-        """Every expert file through ``load`` once, so later misses of each take ``load_into``'s fast path."""
+        """Every expert file through ``load`` once, so later misses of each take ``load_into``'s fast path.
+
+        With ``preload``, the loaded expert is offered to its layer's cache, which keeps it while it has a free slot.
+        """
         owners = iter([
             (layer, expert)
             for layer in range(1, 70)
@@ -126,7 +134,7 @@ class GptqInt3Runtime:
             if f"experts/layer-{layer:02d}/expert-{expert:03d}/weights.safetensors" in self.reader.files
         ])
         lock = threading.Lock()
-        counts = {"verified": 0, "failed": 0}
+        counts = {"verified": 0, "failed": 0, "kept": 0}
 
         def work() -> None:
             while True:
@@ -134,14 +142,19 @@ class GptqInt3Runtime:
                     owner = next(owners, None)
                 if owner is None:
                     return
+                kept = False
                 try:
-                    self.reader.load(*owner)
+                    row = self.reader.load(*owner)
                     ok = True
+                    # A layer the model has not built (yet) has no cache: its experts are only checked.
+                    cache = self.caches.get(owner[0]) if self.preload else None
+                    kept = cache is not None and cache.offer(owner[1], row)
                 except Exception:
                     # Not fatal here: that file's own miss goes through load() and raises there.
                     ok = False
                 with lock:
                     counts["verified" if ok else "failed"] += 1
+                    counts["kept"] += kept
 
         start = time.perf_counter()
         # Daemon threads, not an executor: concurrent.futures joins its workers at interpreter exit, and a shutdown
@@ -154,8 +167,8 @@ class GptqInt3Runtime:
         for worker in workers:
             worker.join()
         logger.info(
-            "GPTQ INT3 CPU experts: verified %d expert files in %.0f s (%d failed)",
-            counts["verified"], time.perf_counter() - start, counts["failed"],
+            "GPTQ INT3 CPU experts: verified %d expert files in %.0f s (%d failed), %d kept in slots",
+            counts["verified"], time.perf_counter() - start, counts["failed"], counts["kept"],
         )
 
 
@@ -236,6 +249,7 @@ def gptq_int3_runtime(config: Any) -> GptqInt3Runtime:
             cores=parse_cpu_list(envs.SGLANG_GPTQ_INT3_CORES.get()),
             load_threads=envs.SGLANG_GPTQ_INT3_LOAD_THREADS.get(),
             verify_threads=envs.SGLANG_GPTQ_INT3_VERIFY_THREADS.get(),
+            preload=envs.SGLANG_ENABLE_GPTQ_INT3_PRELOAD.get(),
             experts_per_layer=envs.SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER.get(),
         )
     return _RUNTIME
@@ -262,24 +276,43 @@ class GptqInt3LayerCache:
         self.lookup = torch.full((num_experts,), -1, dtype=torch.int32, device="cpu")
         self.slot_of: OrderedDict[int, int] = OrderedDict()
         self.free: list[int] = list(range(self.capacity))
+        # Guards the slot bookkeeping: the startup pass's threads offer experts while the scheduler thread serves.
+        self.lock = threading.Lock()
+        runtime.caches[layer_id] = self
 
     def ensure(self, experts: list[int]) -> None:
         """Make every expert in ``experts`` resident; ``lookup`` then maps each to its slot."""
         if len(experts) > self.capacity:
             raise ValueError(f"layer {self.layer_id}: {len(experts)} experts in one call exceed {self.capacity} slots")
         needed = set(experts)
-        missing = [e for e in experts if e not in self.slot_of]
-        for e in experts:
-            if e in self.slot_of:
-                self.slot_of.move_to_end(e)
-        for e in missing:
-            self._assign(e, needed)
+        with self.lock:
+            missing = [e for e in experts if e not in self.slot_of]
+            for e in experts:
+                if e in self.slot_of:
+                    self.slot_of.move_to_end(e)
+            for e in missing:
+                self._assign(e, needed)
         if not missing:
             return
         start = time.perf_counter()
         # list() waits for every load and re-raises the first failure.
         list(self.runtime.pool.map(self._load, missing))
         self.runtime.record_loads(len(missing), time.perf_counter() - start)
+
+    def offer(self, expert: int, row: Mapping[str, torch.Tensor]) -> bool:
+        """Keeps a loaded expert (``ExportedExperts.load``'s planes) if a slot is free and it is not resident.
+
+        Never evicts. The copy runs under the lock, so a slot is in ``lookup`` only once its planes are written.
+        """
+        with self.lock:
+            if expert in self.slot_of or not self.free:
+                return False
+            slot = self.free.pop()
+            for name in SLAB_NAMES:
+                self.slabs[name][slot].copy_(row[name])
+            self.slot_of[expert] = slot
+            self.lookup[expert] = slot
+            return True
 
     def _load(self, expert: int) -> None:
         slot = self.slot_of[expert]
