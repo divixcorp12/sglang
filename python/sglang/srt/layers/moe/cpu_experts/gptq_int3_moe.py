@@ -102,6 +102,7 @@ class GptqInt3Runtime:
         self.forward_seconds = 0.0
         self.forward_calls = self.forward_rows = 0
         self._window_calls = self._window_decode_calls = self._window_decode_rows = 0
+        self._window_decode_experts = 0
         self._window_decode_seconds = 0.0
         self._window_layers = 0
         self._window_wait_seconds = self._window_host_seconds = 0.0
@@ -172,7 +173,7 @@ class GptqInt3Runtime:
             )
 
 
-    def record_forward(self, rows: int, seconds: float) -> None:
+    def record_forward(self, rows: int, experts: int, seconds: float) -> None:
         self.forward_seconds += seconds
         self.forward_calls += 1
         self.forward_rows += rows
@@ -180,20 +181,22 @@ class GptqInt3Runtime:
         if rows <= _DECODE_ROWS:
             self._window_decode_calls += 1
             self._window_decode_rows += rows
+            self._window_decode_experts += experts
             self._window_decode_seconds += seconds
         if self._window_calls == _LOG_EVERY_CALLS:
             layers = max(1, self._window_layers)
             logger.info(
                 "GPTQ INT3 CPU experts: %d native calls, %d rows, %.1f s; of the last %d calls, %d decode calls "
-                "(%d rows) took %.2f ms each; a decode layer waited %.2f ms for its inputs, spent %.2f ms on the host, "
-                "%.2f ms returning, and %.2f ms passed before the next",
+                "(%d rows, %d experts) took %.2f ms each; a decode layer waited %.2f ms for its inputs, spent %.2f ms "
+                "on the host, %.2f ms returning, and %.2f ms passed before the next",
                 self.forward_calls, self.forward_rows, self.forward_seconds, self._window_calls,
-                self._window_decode_calls, self._window_decode_rows,
+                self._window_decode_calls, self._window_decode_rows, self._window_decode_experts,
                 1000 * self._window_decode_seconds / max(1, self._window_decode_calls),
                 1000 * self._window_wait_seconds / layers, 1000 * self._window_host_seconds / layers,
                 1000 * self._window_return_seconds / layers, 1000 * self._window_between_seconds / layers,
             )
             self._window_calls = self._window_decode_calls = self._window_decode_rows = self._window_layers = 0
+            self._window_decode_experts = 0
             self._window_decode_seconds = 0.0
             self._window_wait_seconds = self._window_host_seconds = 0.0
             self._window_return_seconds = self._window_between_seconds = 0.0
@@ -344,7 +347,8 @@ class GptqInt3CpuExperts(nn.Module):
         self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor
     ) -> None:
         valid = ids >= 0
-        self.cache.ensure(ids[valid].unique().tolist())
+        experts = ids[valid].unique().tolist()
+        self.cache.ensure(experts)
         slots = torch.where(valid, self.cache.lookup[ids.clamp(min=0)], -1).to(torch.int32).contiguous()
         start = time.perf_counter()
         self.runtime.native.forward(
@@ -359,7 +363,7 @@ class GptqInt3CpuExperts(nn.Module):
             weights,
             out,
         )
-        self.runtime.record_forward(int(x.shape[0]), time.perf_counter() - start)
+        self.runtime.record_forward(int(x.shape[0]), len(experts), time.perf_counter() - start)
 
     def _forward_grouped(
         self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor
