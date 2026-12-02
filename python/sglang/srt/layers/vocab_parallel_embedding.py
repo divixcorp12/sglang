@@ -477,8 +477,13 @@ class VocabParallelEmbedding(torch.nn.Module):
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         )
         if self.tp_size == 1:
-            with symm_alloc:
-                output_parallel = self.quant_method.embedding(self, input_.long())
+            if self.weight.device != input_.device:
+                # A table kept in host memory (SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING): gather where the weight is.
+                rows = self.quant_method.embedding(self, input_.to(self.weight.device).long())
+                output_parallel = rows.to(input_.device)
+            else:
+                with symm_alloc:
+                    output_parallel = self.quant_method.embedding(self, input_.long())
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel

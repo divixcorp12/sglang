@@ -383,6 +383,9 @@ class Envs:
     # Background threads that check every expert file once at startup (SHA and policy), so a decode-time miss
     # takes the validated fast path instead of hashing. 0: files are checked on their first miss.
     SGLANG_GPTQ_INT3_VERIFY_THREADS = EnvInt(4)
+    # MiMo's input embedding table stays in host memory (1.75 GiB of VRAM on V2.6 Pro) and a forward gathers its rows
+    # there, for a card the dense weights do not fit. Needs CUDA graphs off: the gather leaves the device.
+    SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING = EnvBool(False)
 
     # ===================================================================
     # Expert streaming engine: master switch and tiers

@@ -12,6 +12,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import contextlib
 import logging
 import math
 import re
@@ -1205,13 +1206,16 @@ class MiMoV2Model(nn.Module):
         self.layers_to_capture = []
 
         if self.pp_group.is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                use_attn_tp_group=is_dp_attention_enabled(),
-                prefix=add_prefix("embed_tokens", prefix),
-            )
+            # Built on the host, the table is loaded and stays there; its forward gathers rows where the weight is.
+            host_table = envs.SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING.get()
+            with torch.device("cpu") if host_table else contextlib.nullcontext():
+                self.embed_tokens = VocabParallelEmbedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                    quant_config=quant_config,
+                    use_attn_tp_group=is_dp_attention_enabled(),
+                    prefix=add_prefix("embed_tokens", prefix),
+                )
         else:
             self.embed_tokens = PPMissingLayer()
 
