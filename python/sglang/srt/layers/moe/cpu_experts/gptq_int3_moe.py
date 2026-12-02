@@ -37,8 +37,8 @@ HYBRID_FORMAT = "mimo-hybrid-gptq-v1"
 _DECLARED_POLICY = {"quant_method": "gptq", "bits": 3, "group_size": 128, "sym": True, "desc_act": False}
 # A load summary is logged after this many expert reads; arbitrary.
 _LOG_EVERY_LOADS = 2000
-# A native-call summary is logged after this many calls: 20 decode steps of MiMo V2.6 Pro's 69 MoE layers; arbitrary.
-_LOG_EVERY_CALLS = 1380
+# A native-call summary is logged after this many calls: 10 decode steps of MiMo V2.6 Pro's 69 MoE layers; arbitrary.
+_LOG_EVERY_CALLS = 690
 # A call of at most this many rows counts as a decode step in that summary: one token, or a speculative verify of a
 # few drafts. Arbitrary bound below any prefill chunk.
 _DECODE_ROWS = 8
