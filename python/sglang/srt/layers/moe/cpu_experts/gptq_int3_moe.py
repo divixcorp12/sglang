@@ -99,6 +99,10 @@ class GptqInt3Runtime:
         self.forward_calls = self.forward_rows = 0
         self._window_calls = self._window_single_calls = 0
         self._window_single_seconds = 0.0
+        self._window_layers = 0
+        self._window_wait_seconds = self._window_host_seconds = 0.0
+        self._window_return_seconds = self._window_between_seconds = 0.0
+        self._left = time.perf_counter()
         logger.info(
             "GPTQ INT3 CPU experts: export %s (manifest %s), %d threads, %d loaders, %d experts per layer",
             root, manifest_sha256, threads, load_threads, experts_per_layer,
@@ -173,15 +177,31 @@ class GptqInt3Runtime:
             self._window_single_calls += 1
             self._window_single_seconds += seconds
         if self._window_calls == _LOG_EVERY_CALLS:
+            layers = max(1, self._window_layers)
             logger.info(
                 "GPTQ INT3 CPU experts: %d native calls, %d rows, %.1f s; of the last %d calls, %d single-row "
-                "(decode) took %.2f ms each",
+                "(decode) took %.2f ms each; a decode layer waited %.2f ms for its inputs, spent %.2f ms on the host, "
+                "%.2f ms returning, and %.2f ms passed before the next",
                 self.forward_calls, self.forward_rows, self.forward_seconds, self._window_calls,
                 self._window_single_calls, 1000 * self._window_single_seconds / max(1, self._window_single_calls),
+                1000 * self._window_wait_seconds / layers, 1000 * self._window_host_seconds / layers,
+                1000 * self._window_return_seconds / layers, 1000 * self._window_between_seconds / layers,
             )
-            self._window_calls = self._window_single_calls = 0
+            self._window_calls = self._window_single_calls = self._window_layers = 0
             self._window_single_seconds = 0.0
+            self._window_wait_seconds = self._window_host_seconds = 0.0
+            self._window_return_seconds = self._window_between_seconds = 0.0
 
+    def record_layer(self, rows: int, entered: float, copied: float, computed: float, left: float) -> None:
+        """One layer's forward around its native call (perf_counter times), kept for single-row (decode) calls: the
+        wait for its inputs on the host, the host work, the return copy, and the time since the previous layer left."""
+        if rows == 1:
+            self._window_layers += 1
+            self._window_wait_seconds += copied - entered
+            self._window_host_seconds += computed - copied
+            self._window_return_seconds += left - computed
+            self._window_between_seconds += entered - self._left
+        self._left = left
 
 
 _RUNTIME: Optional[GptqInt3Runtime] = None
@@ -298,15 +318,21 @@ class GptqInt3CpuExperts(nn.Module):
         rows = hidden_states.shape[0]
         if rows == 0:
             return torch.zeros_like(hidden_states)
+        entered = time.perf_counter()
+        # The first copy to the host waits for everything the device still has queued for this layer.
         x = hidden_states.to(device="cpu", dtype=torch.float16).contiguous()
         ids = topk_output.topk_ids.to(device="cpu", dtype=torch.int64)
         weights = topk_output.topk_weights.to(device="cpu", dtype=torch.float32).contiguous()
+        copied = time.perf_counter()
         out = torch.empty((rows, self.hidden_size), dtype=torch.float32, device="cpu")
         if rows <= self.rows_per_call:
             self._forward_chunk(x, ids, weights, out)
         else:
             self._forward_grouped(x, ids, weights, out)
-        return out.to(device=hidden_states.device, dtype=hidden_states.dtype)
+        computed = time.perf_counter()
+        routed = out.to(device=hidden_states.device, dtype=hidden_states.dtype)
+        self.runtime.record_layer(rows, entered, copied, computed, time.perf_counter())
+        return routed
 
     def _forward_chunk(
         self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor
