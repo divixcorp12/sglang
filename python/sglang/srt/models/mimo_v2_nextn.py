@@ -312,8 +312,8 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         deferred_qkv_scale_inv: dict[str, torch.Tensor] = {}
         # A weight bound to the target's at construction is the target's tensor: the checkpoint's copy is already in it.
         bound_to_target = {
-            name
-            for name, module in (("model.embed_tokens.weight", self.model.embed_tokens), ("lm_head.weight", self.lm_head))
+            f"{module_name}.weight"
+            for module_name, module in self.named_modules()
             if getattr(module, "shares_target_weight", False)
         }
         for name, loaded_weight in weights:
