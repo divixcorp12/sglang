@@ -111,54 +111,93 @@ void group_dot(float& total, const float* w, const float* x) {
 #endif
 }
 
+#ifdef SGLANG_CPU_EXPERTS_AVX512
+// A group has 8 distinct weights, round_half((v - 4) * scale) for value v: `table` elements 0..7 are decode_group's
+// exact weights. False for a scale or an entry that decode_group has to judge: a non-finite entry fails a row only
+// when its code is present.
+inline bool group_table(const uint8_t* row_scales, int g, __m512& table) {
+  const float scale = from_half(half_at(row_scales + g * 2));
+  table = _mm512_cvtph_ps(_mm512_cvtps_ph(
+      _mm512_mul_ps(_mm512_set_ps(0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1, 0, -1, -2, -3, -4), _mm512_set1_ps(scale)),
+      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  const auto inf = _mm512_set1_ps(std::bit_cast<float>(0x7f800000u));
+  return finite(scale) && scale != 0 && (_mm512_cmp_ps_mask(_mm512_abs_ps(table), inf, _CMP_LT_OQ) & 0xff) == 0xff;
+}
+
+// One weight row against `count` inputs through decode_group, row_totals[r] for input r; NaN for an invalid row.
+void dot_row_decoded(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width,
+                     const float* const* xs, int count, float* row_totals) {
+  std::fill(row_totals, row_totals + kRun, 0.f);
+  alignas(64) float w[128];
+  for (int g = 0; g < width / 128; ++g) {
+    if (!decode_group(lo, hi, scales, row, width, g, w)) {
+      std::fill(row_totals, row_totals + kRun, std::bit_cast<float>(0x7fc00000u));
+      return;
+    }
+    for (int r = 0; r < count; ++r)
+      group_dot(row_totals[r], w, xs[r] + g * 128);
+  }
+}
+#endif
+
 constexpr int kTile = 16;
 // kTile weight rows from `row` against `count` inputs, totals[i * kRun + r] for row + i and input r. Each weight group
 // is decoded once and reused by every input; each total still adds its groups in order, so it is bitwise what one row
 // against one input gives, whatever `count` is.
 void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width, const float* const* xs,
               int count, float* totals) {
-  std::fill(totals, totals + kTile * kRun, 0.f);
 #ifdef SGLANG_CPU_EXPERTS_AVX512
-  // A group has 8 distinct weights, round_half((v - 4) * scale) for value v: an FP16-rounded table looked up in
-  // registers gives decode_group's exact weights. A table with a non-finite entry takes decode_group itself, which
-  // fails only when an absent code would not, so a row's validity is decode_group's.
-  const auto codes = _mm512_set_ps(0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1, 0, -1, -2, -3, -4);
-  const auto inf = _mm512_set1_ps(std::bit_cast<float>(0x7f800000u));
-  for (int i = 0; i < kTile; ++i) {
-    const uint8_t* row_lo = lo + size_t(row + i) * width / 4;
-    const uint8_t* row_hi = hi + size_t(row + i) * width / 8;
-    const uint8_t* row_scales = scales + size_t(row + i) * (width / 128) * 2;
-    float* row_totals = totals + i * kRun;
-    bool valid = true;
-    for (int g = 0; g < width / 128 && valid; ++g) {
-      __m512 w[8];
-      const float scale = from_half(half_at(row_scales + g * 2));
-      const auto table = _mm512_cvtph_ps(_mm512_cvtps_ph(_mm512_mul_ps(codes, _mm512_set1_ps(scale)),
-                                                         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-      if (finite(scale) && scale != 0 && (_mm512_cmp_ps_mask(_mm512_abs_ps(table), inf, _CMP_LT_OQ) & 0xff) == 0xff) {
-        const __m512i values[2] = {bestla::avx512_values(row_lo + g * 32, row_hi + g * 16),
-                                   bestla::avx512_values(row_lo + g * 32 + 16, row_hi + g * 16 + 8)};
-        for (int j = 0; j < 8; ++j)
-          w[j] = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(values[j / 4], j % 4)), table);
-      } else {
-        alignas(64) float decoded[128];
-        valid = decode_group(lo, hi, scales, row + i, width, g, decoded);
-        for (int j = 0; j < 8; ++j)
-          w[j] = _mm512_load_ps(decoded + 16 * j);
+  // Two weight rows side by side: a row's 8 FMAs of a group are one dependent chain, and two chains overlap.
+  const auto shifts = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  for (int i = 0; i < kTile; i += 2) {
+    const uint8_t* row_lo[2];
+    const uint8_t* row_hi[2];
+    const uint8_t* row_scales[2];
+    for (int a = 0; a < 2; ++a) {
+      row_lo[a] = lo + size_t(row + i + a) * width / 4;
+      row_hi[a] = hi + size_t(row + i + a) * width / 8;
+      row_scales[a] = scales + size_t(row + i + a) * (width / 128) * 2;
+    }
+    float* pair_totals = totals + i * kRun;
+    std::fill(pair_totals, pair_totals + 2 * kRun, 0.f);
+    bool tabled = true;
+    for (int g = 0; g < width / 128 && tabled; ++g) {
+      __m512 w[2][8];
+      for (int a = 0; a < 2 && tabled; ++a) {
+        __m512 table;
+        tabled = group_table(row_scales[a], g, table);
+        // A lane's index holds its value's low 2 bits in bits 1:0 and its neighbour's in bits 3:2, so each half of
+        // the table is repeated 4 times; the value's high bit picks the half.
+        const auto lower = _mm512_shuffle_f32x4(table, table, 0x00), upper = _mm512_shuffle_f32x4(table, table, 0x55);
+        for (int j = 0; j < 8; ++j) {
+          uint32_t low2;
+          uint16_t high1;
+          std::memcpy(&low2, row_lo[a] + g * 32 + j * 4, 4);
+          std::memcpy(&high1, row_hi[a] + g * 16 + j * 2, 2);
+          const auto index = _mm512_srlv_epi32(_mm512_set1_epi32(int32_t(low2)), shifts);
+          w[a][j] = _mm512_mask_permutexvar_ps(_mm512_permutexvar_ps(index, lower), __mmask16(high1), index, upper);
+        }
       }
-      if (!valid) break;
+      if (!tabled) break;
       // group_dot's arithmetic: one FMA chain over the group's 8 vectors, then one reduction added to the total.
       for (int r = 0; r < count; ++r) {
         const float* x = xs[r] + g * 128;
-        auto sum = _mm512_setzero_ps();
-        for (int j = 0; j < 8; ++j)
-          sum = _mm512_fmadd_ps(w[j], _mm512_loadu_ps(x + 16 * j), sum);
-        row_totals[r] += _mm512_reduce_add_ps(sum);
+        auto first = _mm512_setzero_ps(), second = _mm512_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+          const auto xj = _mm512_loadu_ps(x + 16 * j);
+          first = _mm512_fmadd_ps(w[0][j], xj, first);
+          second = _mm512_fmadd_ps(w[1][j], xj, second);
+        }
+        pair_totals[r] += _mm512_reduce_add_ps(first);
+        pair_totals[kRun + r] += _mm512_reduce_add_ps(second);
       }
     }
-    if (!valid) std::fill(row_totals, row_totals + kRun, std::bit_cast<float>(0x7fc00000u));
+    if (!tabled)
+      for (int a = 0; a < 2; ++a)
+        dot_row_decoded(lo, hi, scales, row + i + a, width, xs, count, pair_totals + a * kRun);
   }
 #else
+  std::fill(totals, totals + kTile * kRun, 0.f);
   bool valid[kTile];
   std::fill(valid, valid + kTile, true);
   alignas(64) float w[kTile][128];
@@ -248,12 +287,15 @@ void GptqInt3CpuKernel::prepare(Job& j, const Layer& l, const ce::ForwardCall& c
   if (values > 512ull * 1024 * 1024 / sizeof(float)) throw std::invalid_argument("gptq_int3 job scratch exceeds512MiB");
   // One allocation prevents unrelated high-water marks in four vectors from adding up across reused jobs.
   // Grow exactly, rather than vector's geometric growth crossing the scratch budget.
-  if (values > p.scratch.capacity())
-    std::vector<float>(values).swap(p.scratch);
+  // 15 spare floats put `base` on a 64-byte line: every row of x, middle and down then starts on one (dimensions are
+  // multiples of 128), and dot_tile's 16-float loads never split a line.
+  if (values + 15 > p.scratch.capacity())
+    std::vector<float>(values + 15).swap(p.scratch);
   else
-    p.scratch.resize(values);
+    p.scratch.resize(values + 15);
   const size_t nx = size_t(c.rows) * l.hidden, nm = p.routes.size() * l.intermediate, nd = p.routes.size() * l.hidden;
   auto* base = p.scratch.data();
+  base += (64 - reinterpret_cast<uintptr_t>(base) % 64) % 64 / sizeof(float);
   p.x = {base, nx};
   p.middle = {base + nx, nm};
   p.down = {base + nx + nm, nd};
