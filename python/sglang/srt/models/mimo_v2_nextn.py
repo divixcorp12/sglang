@@ -51,6 +51,11 @@ from sglang.srt.models.mimo_v2 import (
     load_mimo_v2_qkv_proj_weight,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.draft_shared_weights import (
+    build_with_target_weight,
+    shared_target_embed,
+    shared_target_head,
+)
 from sglang.srt.utils import add_prefix
 
 MiMoV2Config = None
@@ -166,11 +171,15 @@ class MiMoV2ModelNextN(nn.Module):
 
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
-            prefix=add_prefix("embed_tokens", prefix),
+        self.embed_tokens = build_with_target_weight(
+            lambda: VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                use_attn_tp_group=is_dp_attention_enabled(),
+                prefix=add_prefix("embed_tokens", prefix),
+            ),
+            shared_target_embed(),
+            "embed_tokens",
         )
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
@@ -256,12 +265,16 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         self.model = MiMoV2ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("lm_head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
+        self.lm_head = build_with_target_weight(
+            lambda: ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("lm_head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            ),
+            shared_target_head(),
+            "lm_head",
         )
         self.logits_processor = LogitsProcessor(config)
 
@@ -297,8 +310,14 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         expected_fused_tp_size = get_mimo_v2_fused_qkv_expected_tp_size(self.config)
         # Block scales of a fused checkpoint served at a smaller TP size, resolved once the weights are in.
         deferred_qkv_scale_inv: dict[str, torch.Tensor] = {}
+        # A weight bound to the target's at construction is the target's tensor: the checkpoint's copy is already in it.
+        bound_to_target = {
+            name
+            for name, module in (("model.embed_tokens.weight", self.model.embed_tokens), ("lm_head.weight", self.lm_head))
+            if getattr(module, "shares_target_weight", False)
+        }
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name or "projector" in name:
+            if "rotary_emb.inv_freq" in name or "projector" in name or name in bound_to_target:
                 continue
             if "rotary_emb.cos_cached" in name or "rotary_emb.sin_cached" in name:
                 # Models trained using ColossalAI may include these tensors in
