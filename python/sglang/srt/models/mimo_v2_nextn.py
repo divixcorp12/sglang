@@ -244,6 +244,13 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         nn.Module.__init__(self)
         self.config = config
         self.quant_config = quant_config
+        # The hybrid GPTQ INT3 export keeps the MTP layers with its other unchanged tensors, under nonexpert/.
+        from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
+            declares_gptq_int3_experts,
+        )
+
+        if declares_gptq_int3_experts(config):
+            self.allow_patterns_overrides = ["nonexpert/*/weights.safetensors"]
 
         self.model = MiMoV2ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
