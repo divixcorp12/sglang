@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -58,6 +60,32 @@ inline void split_codes(uint64_t w01, uint32_t w2, uint64_t& low, uint32_t& high
     high |= (v >> 2) << j;
   }
 #endif
+}
+
+// One cache line of a plane written past the cache; `dst` and `src` are 64-byte aligned.
+inline void stream_line(uint8_t* dst, const uint8_t* src) {
+#ifdef __AVX512F__
+  _mm512_stream_si512(reinterpret_cast<__m512i*>(dst), _mm512_load_si512(src));
+#else
+  for (int i = 0; i < 64; i += 16)
+    _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), _mm_load_si128(reinterpret_cast<const __m128i*>(src + i)));
+#endif
+}
+
+// The calling thread's staging buffer of at least `bytes` (a multiple of 64), 64-byte aligned, kept between calls.
+uint8_t* stage_buffer(size_t bytes) {
+  struct Free {
+    void operator()(uint8_t* p) const { std::free(p); }
+  };
+  thread_local std::unique_ptr<uint8_t, Free> buffer;
+  thread_local size_t size = 0;
+  if (size < bytes) {
+    size = 0;
+    buffer.reset(static_cast<uint8_t*>(std::aligned_alloc(64, bytes)));
+    if (!buffer) throw std::bad_alloc();
+    size = bytes;
+  }
+  return buffer.get();
 }
 
 
@@ -137,22 +165,45 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     const auto* q = static_cast<const uint32_t*>(qweight.data_ptr());
     auto* lo = static_cast<uint8_t*>(low.data_ptr());
     auto* hi = static_cast<uint8_t*>(high.data_ptr());
-    // Column blocks keep the row-major reads contiguous and the block's output rows in L1. 64 is arbitrary.
-    constexpr int64_t kCols = 64;
-    for (int64_t c0 = 0; c0 < n; c0 += kCols) {
-      const int64_t c1 = std::min(n, c0 + kCols);
+    const int64_t low_bytes = k / 4, high_bytes = k / 8, row_bytes = low_bytes + high_bytes;
+    // Rows of whole cache lines in aligned planes are built in a buffer that stays in cache and leave it with
+    // non-temporal stores: written in place, every line of a plane is first read in from memory.
+    const bool staged = low_bytes % 64 == 0 && high_bytes % 64 == 0 && reinterpret_cast<uintptr_t>(lo) % 64 == 0 &&
+                        reinterpret_cast<uintptr_t>(hi) % 64 == 0;
+    // Column blocks keep the row-major reads contiguous and the block's output rows in cache. Staged: 128, measured on
+    // a Xeon 8280 at the MiMo shapes (64 to 256 are within 10%). In place: 64, arbitrary.
+    const int64_t cols = staged ? 128 : 64;
+    uint8_t* stage = staged ? stage_buffer(static_cast<size_t>(cols * row_bytes)) : nullptr;
+    for (int64_t c0 = 0; c0 < n; c0 += cols) {
+      const int64_t c1 = std::min(n, c0 + cols), c2 = std::min(n, c1 + cols);
       for (int64_t g = 0; g < k / 32; ++g) {
         const uint32_t* r0 = q + 3 * g * n;
+        // The next block's stretch of these three rows: a block reads 3 * k / 32 short stretches, more streams than
+        // the hardware prefetcher follows.
+        for (int r = 0; r < 3 && c1 < c2; ++r) {
+          for (int64_t c = c1; c < c2; c += 16) _mm_prefetch(reinterpret_cast<const char*>(r0 + r * n + c), _MM_HINT_T1);
+          _mm_prefetch(reinterpret_cast<const char*>(r0 + r * n + c2 - 1), _MM_HINT_T1);
+        }
         for (int64_t col = c0; col < c1; ++col) {
           uint64_t l;
           uint32_t h;
           split_codes(uint64_t{r0[col]} | (uint64_t{r0[n + col]} << 32), r0[2 * n + col], l, h);
+          uint8_t* low_row = staged ? stage + (col - c0) * row_bytes : lo + col * low_bytes;
+          uint8_t* high_row = staged ? stage + (col - c0) * row_bytes + low_bytes : hi + col * high_bytes;
           // Little-endian: low byte b holds codes 4b..4b+3, high byte b codes 8b..8b+7, lowest bits first.
-          std::memcpy(lo + col * (k / 4) + g * 8, &l, 8);
-          std::memcpy(hi + col * (k / 8) + g * 4, &h, 4);
+          std::memcpy(low_row + g * 8, &l, 8);
+          std::memcpy(high_row + g * 4, &h, 4);
         }
       }
+      if (!staged) continue;
+      for (int64_t col = c0; col < c1; ++col) {
+        const uint8_t* row = stage + (col - c0) * row_bytes;
+        for (int64_t b = 0; b < low_bytes; b += 64) stream_line(lo + col * low_bytes + b, row + b);
+        for (int64_t b = 0; b < high_bytes; b += 64) stream_line(hi + col * high_bytes + b, row + low_bytes + b);
+      }
     }
+    // Non-temporal stores are weakly ordered: fenced before another thread reads the planes.
+    if (staged) _mm_sfence();
   }
 
   int64_t max_rows() const { return K::max_rows(); }

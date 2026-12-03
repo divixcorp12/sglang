@@ -14,6 +14,7 @@ import mmap
 import os
 import struct
 import threading
+from concurrent.futures import Executor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional
@@ -224,16 +225,36 @@ def _repack_into(
     expert: int,
     tensors: Mapping[str, torch.Tensor],
     planes: Mapping[str, torch.Tensor],
+    pool: Optional[Executor] = None,
 ) -> None:
-    """``prepare_expert``'s six planes of one expert's checked tensors, repacked and transposed into ``planes``."""
+    """``prepare_expert``'s six planes of one expert's checked tensors, repacked and transposed into ``planes``.
+
+    The three projections write disjoint planes. With ``pool``, two of them run on its threads beside the caller's.
+    """
     prefix = f"model.layers.{layer}.mlp.experts.{expert}."
     intermediate = planes["w13_low2"].shape[0] // 2
-    for index, name in enumerate(("gate_proj", "up_proj")):
-        rows = slice(index * intermediate, (index + 1) * intermediate)
-        repack(tensors[prefix + name + ".qweight"], planes["w13_low2"][rows], planes["w13_high1"][rows])
-        planes["w13_scales"][rows].copy_(tensors[prefix + name + ".scales"].t())
-    repack(tensors[prefix + "down_proj.qweight"], planes["w2_low2"], planes["w2_high1"])
-    planes["w2_scales"].copy_(tensors[prefix + "down_proj.scales"].t())
+    targets = [
+        (name, planes["w13_low2"][rows], planes["w13_high1"][rows], planes["w13_scales"][rows])
+        for name, rows in (("gate_proj", slice(0, intermediate)), ("up_proj", slice(intermediate, 2 * intermediate)))
+    ]
+    targets.append(("down_proj", planes["w2_low2"], planes["w2_high1"], planes["w2_scales"]))
+
+    def write(name: str, low: torch.Tensor, high: torch.Tensor, scales: torch.Tensor) -> None:
+        repack(tensors[prefix + name + ".qweight"], low, high)
+        scales.copy_(tensors[prefix + name + ".scales"].t())
+
+    if pool is None:
+        for target in targets:
+            write(*target)
+        return
+    others = [pool.submit(write, *target) for target in targets[1:]]
+    try:
+        write(*targets[0])
+    finally:
+        # Also when the caller's projection fails: the others read ``tensors``, which the caller's buffer backs.
+        wait(others)
+    for other in others:
+        other.result()
 
 
 
@@ -251,9 +272,13 @@ class ExportedExperts:
         *,
         expected_manifest_sha256: str,
         repack: Optional[Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
+        repack_pool: Optional[Executor] = None,
     ):
         self.root = Path(root).resolve()
         self.repack = repack
+        # Runs two of a reloaded expert's three projections beside the loading thread (``load_into``). Its threads
+        # must not be the ones that call ``load_into``: a caller waits for them.
+        self.repack_pool = repack_pool
         raw = self._read("export-manifest.json")
         if hashlib.sha256(raw).hexdigest() != expected_manifest_sha256:
             raise ValueError("export manifest SHA mismatch")
@@ -344,7 +369,7 @@ class ExportedExperts:
             size = self.files[relative]["bytes"]
             buffer = self._buffer(size)
             if self._read_identified_into(relative, buffer, size) == validated:
-                _repack_into(repack, layer, expert, _safetensors_views(buffer, size), planes)
+                _repack_into(repack, layer, expert, _safetensors_views(buffer, size), planes, self.repack_pool)
                 return
         row = self.load(layer, expert)
         for name in SLAB_NAMES:

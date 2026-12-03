@@ -92,12 +92,16 @@ class GptqInt3Runtime:
         if cores and len(cores) < threads:
             raise ValueError(f"SGLANG_GPTQ_INT3_CORES names {len(cores)} cores for {threads} threads")
         self.native = gptq_int3_moe_type()(threads, torch.tensor(cores[:threads], dtype=torch.int32, device="cpu"))
+        self.pool = ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-load")
         self.reader = ExportedExperts(
-            root, expected_manifest_sha256=manifest_sha256, repack=self.native.adapt
+            root,
+            expected_manifest_sha256=manifest_sha256,
+            repack=self.native.adapt,
+            # A pool of its own: a loading thread of ``pool`` waits for the two projections it hands over.
+            repack_pool=ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-repack"),
         )
         self.max_rows = int(self.native.max_rows())
         self.max_routes = int(self.native.max_routes())
-        self.pool = ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-load")
         self.experts_per_layer = experts_per_layer
         self.preload = preload
         # Each layer's cache, by layer id, as the model builds them: the startup pass offers its experts to them.

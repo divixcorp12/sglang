@@ -12,6 +12,7 @@ import platform
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -213,6 +214,18 @@ def test_native_repack_equals_reference_adapter():
         assert torch.equal(repacked.high1, reference.high1)
         assert torch.equal(repacked.scales.view(torch.int16), reference.scales.view(torch.int16))
 
+    def off_boundary(q, low, high):
+        shifted = [torch.empty(p.numel() + 1, dtype=torch.uint8)[1:].view(p.shape) for p in (low, high)]
+        native.adapt(q, *shifted)
+        low.copy_(shifted[0])
+        high.copy_(shifted[1])
+
+    # Rows of whole cache lines whose planes start off a 64-byte boundary: the aligned stores must not be used.
+    t, _ = projection(384, 1024, 12)
+    reference, repacked = prepare_projection(t), prepare_projection(t, repack=off_boundary)
+    assert torch.equal(repacked.low2, reference.low2)
+    assert torch.equal(repacked.high1, reference.high1)
+
 
 def test_format_is_explicit_cpu_only_and_keeps_slab_lifetimes():
     from sglang.srt.layers.moe.expert_engine.formats import (
@@ -339,9 +352,11 @@ def test_export_reader_binds_manifest_payload_and_owner(tmp_path, bad):
             )
 
 
-def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path):
+@pytest.mark.parametrize("pooled", [False, True])
+def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, pooled):
     """A validated file's reload repacks straight into a cache slot, skipping the SHA and checks: it must write
-    exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused."""
+    exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Pooled, the
+    three projections are written by different threads and the planes must be whole on return."""
     if not NATIVE:
         pytest.skip("requires x86-64 Linux and a C++20 compiler")
     from safetensors.torch import save
@@ -371,7 +386,10 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
     (tmp_path / "export-manifest.json").write_bytes(encoded)
     native = gptq_int3_moe_type()(1, torch.empty(0, dtype=torch.int32))
     reader = ExportedExperts(
-        tmp_path, expected_manifest_sha256=hashlib.sha256(encoded).hexdigest(), repack=native.adapt
+        tmp_path,
+        expected_manifest_sha256=hashlib.sha256(encoded).hexdigest(),
+        repack=native.adapt,
+        repack_pool=ThreadPoolExecutor(max_workers=2) if pooled else None,
     )
     reference = prepare_expert(*(prepare_projection(p) for p in canonical))
     for _ in range(2):  # The first read takes load(), the second the validated fast path.
