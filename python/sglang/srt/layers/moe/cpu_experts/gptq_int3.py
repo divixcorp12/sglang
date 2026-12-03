@@ -245,24 +245,24 @@ def _repack_into(
     ]
     targets.append(("down_proj", planes["w2_low2"], planes["w2_high1"], planes["w2_scales"]))
 
-    def write(name: str, low: torch.Tensor, high: torch.Tensor, scales: torch.Tensor, rows: slice) -> None:
+    def write(name: str, low: torch.Tensor, high: torch.Tensor, rows: slice) -> None:
         repack(tensors[prefix + name + ".qweight"][:, rows], low[rows], high[rows])
-        scales[rows].copy_(tensors[prefix + name + ".scales"].t()[rows])
 
-    if pool is None:
-        for target in targets:
-            write(*target, slice(None))
-        return
+    parts = 1 if pool is None else _REPACK_PARTS
     jobs = [
-        (*target, slice(part * len(target[1]) // _REPACK_PARTS, (part + 1) * len(target[1]) // _REPACK_PARTS))
-        for target in targets
-        for part in range(_REPACK_PARTS)
+        (name, low, high, slice(part * len(low) // parts, (part + 1) * len(low) // parts))
+        for name, low, high, _ in targets
+        for part in range(parts)
     ]
-    others = [pool.submit(write, *job) for job in jobs[1:]]
+    # A pooled job holds the interpreter lock for its slices only; the scales are copied once, on this thread.
+    others = [] if pool is None else [pool.submit(write, *job) for job in jobs[1:]]
     try:
-        write(*jobs[0])
+        for job in jobs[: len(jobs) - len(others)]:
+            write(*job)
+        for name, _, _, scales in targets:
+            scales.copy_(tensors[prefix + name + ".scales"].t())
     finally:
-        # Also when the caller's range fails: the others read ``tensors``, which the caller's buffer backs.
+        # Also when this thread's part fails: the others read ``tensors``, which the caller's buffer backs.
         wait(others)
     for other in others:
         other.result()
