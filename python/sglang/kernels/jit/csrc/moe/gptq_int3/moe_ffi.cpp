@@ -8,6 +8,7 @@
 #include <linux/aio_abi.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -102,25 +103,51 @@ uint8_t* stage_buffer(size_t bytes) {
   return buffer.get();
 }
 
-// The adapter's repacking of `n` columns of a projection with `k` in features: column c's 3-bit code stream is
-// q[r * step + c] over the 3 * k / 32 rows r, and becomes row c of the low2 plane (k / 4 bytes) and of the high1
-// plane (k / 8 bytes). Columns are repacked independently, so threads can share one projection.
-void repack_columns(const uint32_t* q, int64_t step, int64_t n, int64_t k, uint8_t* lo, uint8_t* hi) {
-  const int64_t low_bytes = k / 4, high_bytes = k / 8, row_bytes = low_bytes + high_bytes;
-  // Rows of whole cache lines in aligned planes are built in a buffer that stays in cache and leave it with
-  // non-temporal stores: written in place, every line of a plane is first read in from memory.
-  const bool staged = low_bytes % 64 == 0 && high_bytes % 64 == 0 && reinterpret_cast<uintptr_t>(lo) % 64 == 0 &&
-                      reinterpret_cast<uintptr_t>(hi) % 64 == 0;
+// The calling thread's buffer for a reloaded payload, of at least `bytes`: aligned and advised for 2 MiB pages, which a
+// direct read pins and maps faster than 4 KiB ones (io_submit of a 14 MiB payload on a Xeon 8280: 0.07 ms against
+// 0.45 ms, and 0.45 ms against 1.95 ms while the Team computes).
+uint8_t* payload_buffer(size_t bytes) {
+  constexpr size_t kHuge = size_t{2} << 20;
+  struct Free {
+    void operator()(uint8_t* p) const { std::free(p); }
+  };
+  thread_local std::unique_ptr<uint8_t, Free> buffer;
+  thread_local size_t size = 0;
+  if (size < bytes) {
+    size = 0;
+    const size_t rounded = (bytes + kHuge - 1) / kHuge * kHuge;
+    buffer.reset(static_cast<uint8_t*>(std::aligned_alloc(kHuge, rounded)));
+    if (!buffer) throw std::bad_alloc();
+    // Advice only: without huge pages the buffer is ordinary memory.
+    madvise(buffer.get(), rounded, MADV_HUGEPAGE);
+    size = rounded;
+  }
+  return buffer.get();
+}
+
+// The adapter's repacking of groups [g0, g1), of 32 in features each, of `n` columns of a projection. Column c's codes
+// of group g are the words q[(3 * g + j) * step + c], j < 3, and become bytes [8 * g, 8 * g + 8) of row c of the low2
+// plane and [4 * g, 4 * g + 4) of row c of the high1 plane, whose rows are `low_stride` and `high_stride` bytes apart.
+// Columns and groups are repacked independently, so threads can share one projection.
+void repack_columns(const uint32_t* q, int64_t step, int64_t n, int64_t g0, int64_t g1, uint8_t* lo,
+                    int64_t low_stride, uint8_t* hi, int64_t high_stride) {
+  const int64_t low_bytes = (g1 - g0) * 8, high_bytes = (g1 - g0) * 4, row_bytes = low_bytes + high_bytes;
+  lo += g0 * 8;
+  hi += g0 * 4;
+  // Whole cache lines of aligned rows are built in a buffer that stays in cache and leave it with non-temporal
+  // stores: written in place, every line of a plane is first read in from memory.
+  const bool staged = high_bytes % 64 == 0 && low_stride % 64 == 0 && high_stride % 64 == 0 &&
+                      reinterpret_cast<uintptr_t>(lo) % 64 == 0 && reinterpret_cast<uintptr_t>(hi) % 64 == 0;
   // Column blocks keep the row-major reads contiguous and the block's output rows in cache. Staged: 128, measured on
-  // a Xeon 8280 at the MiMo shapes (64 to 256 are within 10%). In place: 64, arbitrary.
+  // a Xeon 8280 on whole projections of the MiMo shapes (64 to 256 are within 10%). In place: 64, arbitrary.
   const int64_t cols = staged ? 128 : 64;
   uint8_t* stage = staged ? stage_buffer(static_cast<size_t>(cols * row_bytes)) : nullptr;
   for (int64_t c0 = 0; c0 < n; c0 += cols) {
     const int64_t c1 = std::min(n, c0 + cols), c2 = std::min(n, c1 + cols);
-    for (int64_t g = 0; g < k / 32; ++g) {
+    for (int64_t g = g0; g < g1; ++g) {
       const uint32_t* r0 = q + 3 * g * step;
-      // The next block's stretch of these three rows: a block reads 3 * k / 32 short stretches, more streams than
-      // the hardware prefetcher follows.
+      // The next block's stretch of these three rows: a block reads three short stretches per group, more streams
+      // than the hardware prefetcher follows.
       for (int r = 0; r < 3 && c1 < c2; ++r) {
         for (int64_t c = c1; c < c2; c += 16)
           _mm_prefetch(reinterpret_cast<const char*>(r0 + r * step + c), _MM_HINT_T1);
@@ -130,18 +157,18 @@ void repack_columns(const uint32_t* q, int64_t step, int64_t n, int64_t k, uint8
         uint64_t l;
         uint32_t h;
         split_codes(uint64_t{r0[col]} | (uint64_t{r0[step + col]} << 32), r0[2 * step + col], l, h);
-        uint8_t* low_row = staged ? stage + (col - c0) * row_bytes : lo + col * low_bytes;
-        uint8_t* high_row = staged ? stage + (col - c0) * row_bytes + low_bytes : hi + col * high_bytes;
+        uint8_t* low_row = staged ? stage + (col - c0) * row_bytes : lo + col * low_stride;
+        uint8_t* high_row = staged ? stage + (col - c0) * row_bytes + low_bytes : hi + col * high_stride;
         // Little-endian: low byte b holds codes 4b..4b+3, high byte b codes 8b..8b+7, lowest bits first.
-        std::memcpy(low_row + g * 8, &l, 8);
-        std::memcpy(high_row + g * 4, &h, 4);
+        std::memcpy(low_row + (g - g0) * 8, &l, 8);
+        std::memcpy(high_row + (g - g0) * 4, &h, 4);
       }
     }
     if (!staged) continue;
     for (int64_t col = c0; col < c1; ++col) {
       const uint8_t* row = stage + (col - c0) * row_bytes;
-      for (int64_t b = 0; b < low_bytes; b += 64) stream_line(lo + col * low_bytes + b, row + b);
-      for (int64_t b = 0; b < high_bytes; b += 64) stream_line(hi + col * high_bytes + b, row + low_bytes + b);
+      for (int64_t b = 0; b < low_bytes; b += 64) stream_line(lo + col * low_stride + b, row + b);
+      for (int64_t b = 0; b < high_bytes; b += 64) stream_line(hi + col * high_stride + b, row + low_bytes + b);
     }
   }
   // Non-temporal stores are weakly ordered: fenced before another thread reads the planes.
@@ -234,14 +261,17 @@ class RepackPool {
 };
 
 constexpr int64_t kPage = 4096;
-// A reload reads its payload in four pieces: up to the end of each projection's codes, then the rest (the scales).
-constexpr int kPieces = 4;
+// A reload reads each projection's codes in at most this many bands of groups, a piece each, and repacks a band as
+// soon as it is there. 12 makes a MiMo V2.6 Pro band 16 groups, the fewest that fill whole cache lines of both planes.
+constexpr int kMaxBands = 12;
+// Three projections' bands, then the rest of the payload (the scales).
+constexpr int kMaxPieces = 3 * kMaxBands + 1;
 
 // A thread's kernel AIO context; id 0 where the kernel gives none.
 struct Aio {
   aio_context_t id = 0;
   Aio() {
-    if (syscall(SYS_io_setup, kPieces, &id) != 0) id = 0;
+    if (syscall(SYS_io_setup, kMaxPieces, &id) != 0) id = 0;
   }
   ~Aio() { close(); }
   // Returns once no read of the context is in flight.
@@ -268,18 +298,18 @@ void read_piece(int fd, uint8_t* data, int64_t begin, int64_t end, int64_t size)
   }
 }
 
-// Reads the file's first `size` bytes into `data` in pieces that end at `ends` (page boundaries, ascending) and calls
-// done(i), on this thread, once pieces 0..i are all there. With `aio`, every piece is queued before the first is
-// waited for: the drive goes from one to the next without waiting for this thread. Without, one piece after another.
-// No read is in flight when it returns or throws.
+// Reads the file's first `size` bytes into `data` in `pieces` pieces that end at `ends` (page boundaries, ascending)
+// and calls done(i), on this thread, once pieces 0..i are all there. With `aio`, every piece is queued before the
+// first is waited for: the drive goes from one to the next without waiting for this thread. Without, one piece after
+// another. No read is in flight when it returns or throws.
 template <typename Done>
-void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t (&ends)[kPieces], int64_t size, Done&& done) {
+void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t* ends, int pieces, int64_t size, Done&& done) {
   const auto begin = [&](int piece) { return piece == 0 ? int64_t{0} : ends[piece - 1]; };
-  bool there[kPieces] = {};
-  iocb blocks[kPieces] = {};
-  iocb* queue[kPieces];
+  bool there[kMaxPieces] = {};
+  iocb blocks[kMaxPieces] = {};
+  iocb* queue[kMaxPieces];
   int queued = 0;
-  for (int piece = 0; piece < kPieces; ++piece) {
+  for (int piece = 0; piece < pieces; ++piece) {
     if (ends[piece] == begin(piece)) {
       there[piece] = true;
     } else if (aio != nullptr && aio->id != 0) {
@@ -304,7 +334,7 @@ void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t (&ends)[kPieces]
   std::exception_ptr failure;
   int reported = 0;
   const auto report = [&] {
-    for (; reported < kPieces && there[reported]; ++reported) {
+    for (; reported < pieces && there[reported]; ++reported) {
       if (failure) continue;
       try {
         done(reported);
@@ -314,7 +344,7 @@ void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t (&ends)[kPieces]
     }
   };
   for (int seen = 0; seen < submitted;) {
-    io_event events[kPieces];
+    io_event events[kMaxPieces];
     const long got = syscall(SYS_io_getevents, aio->id, 1L, static_cast<long>(submitted - seen), events, nullptr);
     if (got < 0 && errno == EINTR) continue;
     if (got <= 0) {
@@ -341,7 +371,7 @@ void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t (&ends)[kPieces]
     seen += static_cast<int>(got);
     report();
   }
-  for (int piece = 0; piece < kPieces && !failure; ++piece) {
+  for (int piece = 0; piece < pieces && !failure; ++piece) {
     if (!there[piece]) {
       try {
         read_piece(fd, data, begin(piece), ends[piece], size);
@@ -355,8 +385,8 @@ void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t (&ends)[kPieces]
   if (failure) std::rethrow_exception(failure);
 }
 
-// Column ranges a reloaded projection is repacked in, a pool task each.
-constexpr int64_t kRepackParts = 8;
+// Columns of a band that one pool task repacks. Arbitrary: a task of a MiMo V2.6 Pro band takes about 0.1 ms.
+constexpr int64_t kTaskColumns = 512;
 
 struct GptqInt3MoeObj : public tvm::ffi::Object {
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("sgl.GptqInt3Moe", GptqInt3MoeObj, tvm::ffi::Object);
@@ -460,24 +490,23 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     if (qweight.size(0) % 3 || k % 128 || low.size(0) != n || low.size(1) != k / 4 || high.size(0) != n ||
         high.size(1) != k / 8 || step < n || (!whole && qweight.stride(1) != 1))
       throw std::invalid_argument("GPTQ INT3 MoE: inconsistent adapter shapes");
-    repack_columns(static_cast<const uint32_t*>(qweight.data_ptr()), step, n, k, static_cast<uint8_t*>(low.data_ptr()),
-                   static_cast<uint8_t*>(high.data_ptr()));
+    repack_columns(static_cast<const uint32_t*>(qweight.data_ptr()), step, n, 0, k / 32,
+                   static_cast<uint8_t*>(low.data_ptr()), k / 4, static_cast<uint8_t*>(high.data_ptr()), k / 8);
   }
 
-  /// A validated payload's reload (cpu_experts/gptq_int3.py load_into): reads the first `size` bytes of `fd` into
-  /// `buffer` and writes the expert's six planes from them, the bits of prepare_expert's.
-  /// buffer uint8, whole pages; page-aligned for an O_DIRECT fd. layout int64 [3, 5], a projection per row in the
-  /// order of their codes in the file: 0 gate_proj / 1 up_proj / 2 down_proj, the byte offset of its qweight, that
-  /// tensor's two dimensions, the byte offset of its scales. w13_*: uint8 [2 * intermediate, hidden / 4] and
-  /// [.., hidden / 8], fp16 [.., hidden / 128], gate rows then up rows; w2_*: the same of [hidden, intermediate / ..].
-  /// workers > 0: the file's reads are queued together and each projection is repacked on up to that many pool
-  /// threads as soon as its codes are there, while the rest is read. 0: the calling thread reads a piece, repacks
+  /// A validated payload's reload (cpu_experts/gptq_int3.py load_into): reads the first `size` bytes of `fd` and
+  /// writes the expert's six planes from them, the bits of prepare_expert's.
+  /// layout int64 [3, 5], a projection per row in the order of their codes in the file: 0 gate_proj / 1 up_proj /
+  /// 2 down_proj, the byte offset of its qweight, that tensor's two dimensions, the byte offset of its scales.
+  /// w13_*: uint8 [2 * intermediate, hidden / 4] and [.., hidden / 8], fp16 [.., hidden / 128], gate rows then up
+  /// rows; w2_*: the same of [hidden, intermediate / ..].
+  /// workers > 0: the file's reads are queued together and each band of a projection's codes is repacked on that
+  /// many pool threads as soon as it is there, while the rest is read. 0: the calling thread reads a band, repacks
   /// it, and reads the next.
-  void reload(int64_t fd, int64_t size, const tvm::ffi::TensorView buffer, const tvm::ffi::TensorView layout,
-              const tvm::ffi::TensorView w13_low2, const tvm::ffi::TensorView w13_high1,
-              const tvm::ffi::TensorView w13_scales, const tvm::ffi::TensorView w2_low2,
-              const tvm::ffi::TensorView w2_high1, const tvm::ffi::TensorView w2_scales, int64_t workers) {
-    check_cpu(buffer, "read buffer", 1, kDLUInt, 8);
+  void reload(int64_t fd, int64_t size, const tvm::ffi::TensorView layout, const tvm::ffi::TensorView w13_low2,
+              const tvm::ffi::TensorView w13_high1, const tvm::ffi::TensorView w13_scales,
+              const tvm::ffi::TensorView w2_low2, const tvm::ffi::TensorView w2_high1,
+              const tvm::ffi::TensorView w2_scales, int64_t workers) {
     check_cpu(layout, "payload layout", 2, kDLInt, 64);
     check_cpu(w13_low2, "low2 plane", 2, kDLUInt, 8);
     check_cpu(w13_high1, "high1 plane", 2, kDLUInt, 8);
@@ -493,15 +522,21 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
         !shaped(w13_low2, 2 * intermediate, hidden / 4) || !shaped(w13_high1, 2 * intermediate, hidden / 8) ||
         !shaped(w13_scales, 2 * intermediate, hidden / 128) || !shaped(w2_low2, hidden, intermediate / 4) ||
         !shaped(w2_high1, hidden, intermediate / 8) || !shaped(w2_scales, hidden, intermediate / 128) ||
-        !shaped(layout, 3, 5) || size <= 0 || buffer.size(0) < size || buffer.size(0) % kPage || workers < 0)
+        !shaped(layout, 3, 5) || size <= 0 || workers < 0)
       throw std::invalid_argument("GPTQ INT3 MoE: inconsistent reload shapes");
     struct Stored {
       int64_t codes, scales, k, n;
       uint8_t *low, *high;
       uint16_t* scale_rows;
     };
+    struct Band {
+      int projection;
+      int64_t g0, g1;
+    };
     Stored stored[3];
-    int64_t ends[kPieces];
+    Band bands[kMaxPieces];
+    int64_t ends[kMaxPieces];
+    int pieces = 0;
     const auto* rows = static_cast<const int64_t*>(layout.data_ptr());
     int64_t floor = 0;
     int seen = 0;
@@ -520,16 +555,22 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
         throw std::invalid_argument("GPTQ INT3 MoE: unknown projection in a reload's layout");
       }
       seen |= 1 << which;
-      const int64_t codes_end = codes + s.k / 32 * 3 * s.n * 4;
-      if (rows[5 * p + 2] != s.k / 32 * 3 || rows[5 * p + 3] != s.n || codes < floor || codes % 4 ||
-          codes_end > size || scales < 0 || scales % 2 || scales + s.k / 128 * s.n * 2 > size)
+      const int64_t groups = s.k / 32, codes_end = codes + groups * 3 * s.n * 4;
+      if (rows[5 * p + 2] != groups * 3 || rows[5 * p + 3] != s.n || codes < floor || codes % 4 || codes_end > size ||
+          scales < 0 || scales % 2 || scales + s.k / 128 * s.n * 2 > size)
         throw std::invalid_argument("GPTQ INT3 MoE: a reload's layout does not fit its payload and planes");
       floor = codes_end;
-      ends[p] = (codes_end + kPage - 1) / kPage * kPage;
+      // Bands of whole cache lines of both planes' rows (16 groups each), or else the projection in one band.
+      const int64_t band = groups % 16 == 0 ? 16 * ((groups / 16 + kMaxBands - 1) / kMaxBands) : groups;
+      for (int64_t g0 = 0; g0 < groups; g0 += band) {
+        const int64_t g1 = std::min(groups, g0 + band);
+        bands[pieces] = {p, g0, g1};
+        ends[pieces++] = (codes + g1 * 3 * s.n * 4 + kPage - 1) / kPage * kPage;
+      }
     }
     if (seen != 7) throw std::invalid_argument("GPTQ INT3 MoE: a reload's layout must name each projection once");
-    ends[kPieces - 1] = (size + kPage - 1) / kPage * kPage;
-    auto* data = static_cast<uint8_t*>(buffer.data_ptr());
+    ends[pieces++] = (size + kPage - 1) / kPage * kPage;
+    uint8_t* data = payload_buffer(static_cast<size_t>(ends[pieces - 1]));
     if (workers > 0) pool_.ensure(static_cast<int>(workers));
     RepackPool::Batch batch;
     const auto hand_out = [&](std::function<void()> task) {
@@ -539,26 +580,30 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
         pool_.submit(batch, std::move(task));
     };
     const auto piece_there = [&](int piece) {
-      if (piece == kPieces - 1) {
+      if (piece == pieces - 1) {
         for (const Stored s : stored)
           hand_out([=] { transpose_scales(data + s.scales, s.k / 128, s.n, s.scale_rows); });
         return;
       }
-      const Stored s = stored[piece];
+      const Band band = bands[piece];
+      const Stored s = stored[band.projection];
       const auto* q = reinterpret_cast<const uint32_t*>(data + s.codes);
-      const int64_t parts = workers == 0 ? 1 : std::clamp<int64_t>(s.n / 64, 1, kRepackParts);
+      const int64_t parts = workers == 0 ? 1 : std::max<int64_t>(1, s.n / kTaskColumns);
       for (int64_t part = 0; part < parts; ++part) {
         const int64_t c0 = s.n * part / parts, c1 = s.n * (part + 1) / parts;
-        hand_out([=] { repack_columns(q + c0, s.n, c1 - c0, s.k, s.low + c0 * (s.k / 4), s.high + c0 * (s.k / 8)); });
+        hand_out([=] {
+          repack_columns(q + c0, s.n, c1 - c0, band.g0, band.g1, s.low + c0 * (s.k / 4), s.k / 4,
+                         s.high + c0 * (s.k / 8), s.k / 8);
+        });
       }
     };
     std::exception_ptr failure;
     try {
-      read_pieces(workers == 0 ? nullptr : &thread_aio(), static_cast<int>(fd), data, ends, size, piece_there);
+      read_pieces(workers == 0 ? nullptr : &thread_aio(), static_cast<int>(fd), data, ends, pieces, size, piece_there);
     } catch (...) {
       failure = std::current_exception();
     }
-    // Also after a failed read: the tasks handed out read `buffer`, which the caller uses again.
+    // Also after a failed read: the tasks handed out read the thread's buffer, which its next reload fills again.
     try {
       pool_.wait(batch);
     } catch (...) {

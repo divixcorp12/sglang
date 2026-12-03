@@ -394,9 +394,9 @@ def test_export_reader_binds_manifest_payload_and_owner(tmp_path, bad):
 def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, workers):
     """A validated file's reload repacks straight into a cache slot while it reads, skipping the SHA and checks: it must
     write exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Expert 0
-    is reloaded after expert 1 went through the reader's buffer, and without workers a reload reads a piece, repacks it
-    and reads the next: a projection repacked before its codes are read repacks expert 1's. With workers, ranges of a
-    projection's rows are written by different threads and the planes must be whole on return. The two files keep their
+    is reloaded after expert 1 went through the reload's buffer, and without workers a reload reads a band of codes,
+    repacks it and reads the next: a band repacked before it is read repacks expert 1's. With workers, ranges of a
+    band's rows are written by different threads and the planes must be whole on return. The two files keep their
     tensors at different offsets, and a reload must take its own file's."""
     if not NATIVE:
         pytest.skip("requires x86-64 Linux and a C++20 compiler")
@@ -404,7 +404,8 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
 
     from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
 
-    experts = [fixture()[0], [projection(n, k, s)[0] for n, k, s in ((128, 256, 4), (128, 256, 5), (256, 128, 6))]]
+    # Expert 1's gate and up codes are 32 groups, which a reload reads and repacks in two bands.
+    experts = [fixture()[0], [projection(n, k, s)[0] for n, k, s in ((128, 1024, 4), (128, 1024, 5), (1024, 128, 6))]]
     files = {}
     for expert, canonical in enumerate(experts):
         prefix = f"model.layers.1.mlp.experts.{expert}."

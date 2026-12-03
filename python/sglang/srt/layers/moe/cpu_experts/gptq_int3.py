@@ -377,7 +377,7 @@ class ExportedExperts:
     def _reload_into(
         self, validated: _ValidatedPayload, reload: Callable[..., None], planes: Mapping[str, torch.Tensor]
     ) -> bool:
-        """Has ``reload`` read a validated payload through this thread's reused buffer and write ``planes`` from it.
+        """Has ``reload`` read a validated payload and write ``planes`` from it.
 
         False, with ``planes`` untouched, when the file is no longer the validated one.
         """
@@ -391,14 +391,7 @@ class ExportedExperts:
                 [(_PROJECTION_ROWS[p.name], p.codes, *p.codes_shape, p.scales) for p in validated.projections],
                 dtype=torch.int64,
             )
-            reload(
-                fd,
-                size,
-                torch.frombuffer(self._buffer(size), dtype=torch.uint8),
-                layout,
-                *(planes[name] for name in SLAB_NAMES),
-                self.repack_workers,
-            )
+            reload(fd, size, layout, *(planes[name] for name in SLAB_NAMES), self.repack_workers)
             return True
         finally:
             os.close(fd)
