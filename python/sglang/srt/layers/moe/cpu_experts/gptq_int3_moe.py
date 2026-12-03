@@ -136,10 +136,12 @@ class GptqInt3Runtime:
 
         With ``preload``, the loaded expert is offered to its layer's cache, which keeps it while it has a free slot.
         """
+        # Expert by expert across the layers, so every layer's slots commit their memory at the same pace: layer by
+        # layer, the layers filled while the kernel hands out a slower stretch of memory are made of it.
         owners = iter([
             (layer, expert)
-            for layer in range(1, 70)
             for expert in range(288)
+            for layer in range(1, 70)
             if f"experts/layer-{layer:02d}/expert-{expert:03d}/weights.safetensors" in self.reader.files
         ])
         lock = threading.Lock()

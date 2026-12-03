@@ -979,6 +979,31 @@ def test_the_startup_pass_fills_free_slots_and_never_evicts(monkeypatch):
     torch.testing.assert_close(out, 0.125 * (mixed + 1).sum() * x)
 
 
+def test_the_startup_pass_fills_every_layers_slots_at_the_same_pace():
+    """The startup pass offers the layers' experts in turn, so their slots fill, and commit their memory, at the same
+    pace: a layer filled on its own takes one stretch of the box's memory whole, a slow stretch included."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
+
+    layers, experts = (1, 2, 3), range(5)
+    offered = []
+    runtime = SimpleNamespace(
+        reader=SimpleNamespace(
+            files={f"experts/layer-{layer:02d}/expert-{e:03d}/weights.safetensors" for layer in layers for e in experts},
+            load=lambda layer, expert: None,
+        ),
+        preload=True,
+        caches={
+            layer: SimpleNamespace(offer=lambda expert, row, layer=layer: offered.append(layer) or True)
+            for layer in layers
+        },
+    )
+    gptq_int3_moe.GptqInt3Runtime._verify_all(runtime, 1)
+    assert len(offered) == len(layers) * len(experts)
+    for end in range(1, len(offered) + 1):
+        counts = [offered[:end].count(layer) for layer in layers]
+        assert max(counts) - min(counts) <= 1, offered
 
 
 def test_native_sanitizers(tmp_path):
