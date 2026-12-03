@@ -521,6 +521,28 @@ def test_routes_of_one_expert_share_decodes_without_changing_any_bit(native):
     torch.testing.assert_close(batch, reference(decoded, x, slots, weights), atol=2e-6, rtol=0.003)
 
 
+def test_a_run_of_any_length_gives_each_row_the_bits_it_has_alone(native):
+    """Runs of 1 to 8 routes of one expert each have a loop of their own and longer runs share another; all of them
+    must add a row's weight groups in one order. 9 and 3 groups leave every loop's block size a remainder."""
+    _, decoded, slab, _, _, _ = fixture(h=1152, i=384)
+    g = torch.Generator().manual_seed(11)
+    rows = 10
+    x = (torch.randn((rows, 1152), generator=g) * 0.1).half()
+    slots = torch.zeros((rows, 1), dtype=torch.int32)
+    weights = torch.rand((rows, 1), generator=g) + 0.5
+    alone = torch.zeros((rows, 1152))
+    for t in range(rows):
+        status, error = invoke(native, slab, x[t : t + 1], slots[t : t + 1], weights[t : t + 1], alone[t : t + 1])
+        assert status == 0, error
+    torch.testing.assert_close(alone, reference(decoded, x, slots, weights), atol=2e-6, rtol=0.003)
+    for run in range(2, rows + 1):
+        batch = torch.zeros((run, 1152))
+        status, error = invoke(native, slab, x[:run], slots[:run], weights[:run], batch)
+        assert status == 0, error
+        assert torch.equal(batch, alone[:run]), f"a run of {run} routes"
+
+
+
 def test_a_pinned_team_holds_its_caller_on_the_first_core_for_the_call_only():
     """The calling thread runs its share of a pinned team's job on the team's first core. It must have its own affinity
     back when the call returns: threads it starts later inherit that mask, and one left at a single core would confine

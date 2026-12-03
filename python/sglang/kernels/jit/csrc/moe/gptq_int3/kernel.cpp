@@ -166,58 +166,91 @@ void dot_row_decoded(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales
 #endif
 
 constexpr int kTile = 16;
+
+#ifdef SGLANG_CPU_EXPERTS_AVX512
+// S groups, from group g, of R consecutive weight rows against C inputs. A weight vector goes from its decode straight
+// into every input's FMA chain, and an input vector is loaded once for the R rows. Each chain is group_dot's, and
+// total[k][r] (row k, input r) takes its groups' reductions in order. False for a group group_table does not take.
+template <int C, int S, int R>
+inline bool dot_block(const uint8_t* low, const uint8_t* high, const uint8_t* row_scales, int width, int g,
+                      const float* const* xs, const Lanes& lanes, float (*total)[C]) {
+  const int groups = width / 128;
+  __m512 table[R][S], sum[R][S][C];
+  bool valid = true;
+  for (int k = 0; k < R; ++k)
+    for (int q = 0; q < S; ++q) {
+      valid &= group_table(row_scales + size_t(k) * groups * 2, g + q, table[k][q]);
+      for (int r = 0; r < C; ++r)
+        sum[k][q][r] = _mm512_setzero_ps();
+    }
+  for (int j = 0; j < 8; ++j)
+    for (int q = 0; q < S; ++q) {
+      __m512 w[R];
+      for (int k = 0; k < R; ++k)
+        w[k] = weights16(low + size_t(k) * width / 4 + (g + q) * 32, high + size_t(k) * width / 8 + (g + q) * 16, j,
+                         lanes, table[k][q]);
+      for (int r = 0; r < C; ++r) {
+        const auto x = _mm512_loadu_ps(xs[r] + (g + q) * 128 + 16 * j);
+        for (int k = 0; k < R; ++k)
+          sum[k][q][r] = _mm512_fmadd_ps(w[k], x, sum[k][q][r]);
+      }
+    }
+  for (int k = 0; k < R; ++k)
+    for (int q = 0; q < S; ++q)
+      for (int r = 0; r < C; ++r)
+        total[k][r] += _mm512_reduce_add_ps(sum[k][q][r]);
+  return valid;
+}
+
+// dot_tile for C inputs: the tile's weight rows R at a time, each walked front to back S groups at a time.
+template <int C, int S, int R>
+void dot_rows(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width, const float* const* xs,
+              float* totals) {
+  const Lanes lanes;
+  const int groups = width / 128;
+  for (int i = 0; i < kTile; i += R) {
+    const uint8_t* low = lo + size_t(row + i) * width / 4;
+    const uint8_t* high = hi + size_t(row + i) * width / 8;
+    const uint8_t* row_scales = scales + size_t(row + i) * groups * 2;
+    float total[R][C] = {};
+    bool valid = true;
+    int g = 0;
+    for (; valid && g + S <= groups; g += S)
+      valid = dot_block<C, S, R>(low, high, row_scales, width, g, xs, lanes, total);
+    for (; valid && g < groups; ++g)
+      valid = dot_block<C, 1, R>(low, high, row_scales, width, g, xs, lanes, total);
+    for (int k = 0; k < R; ++k)
+      if (valid)
+        std::copy(total[k], total[k] + C, totals + (i + k) * kRun);
+      else
+        dot_row_decoded(lo, hi, scales, row + i + k, width, xs, C, totals + (i + k) * kRun);
+  }
+}
+#endif
+
 // kTile weight rows from `row` against `count` inputs, totals[i * kRun + r] for row + i and input r. Each weight group
 // is decoded once and reused by every input; each total still adds its groups in order, so it is bitwise what one row
 // against one input gives, whatever `count` is.
 void dot_tile(const uint8_t* lo, const uint8_t* hi, const uint8_t* scales, int row, int width, const float* const* xs,
               int count, float* totals) {
 #ifdef SGLANG_CPU_EXPERTS_AVX512
+  // Rows and groups side by side per input count, as measured on a Xeon 8280 with 24 threads; re-tune when the loop or
+  // the CPU changes. More FMA chains in flight can cost more clock than they save cycles: one and two inputs in these
+  // shapes keep the core's lighter AVX-512 licence, about 2.9 GHz against 2.4.
+  switch (count) {
+    case 1: return dot_rows<1, 8, 1>(lo, hi, scales, row, width, xs, totals);
+    case 2: return dot_rows<2, 1, 2>(lo, hi, scales, row, width, xs, totals);
+    case 3: return dot_rows<3, 2, 2>(lo, hi, scales, row, width, xs, totals);
+    case 4: return dot_rows<4, 2, 2>(lo, hi, scales, row, width, xs, totals);
+    case 5: return dot_rows<5, 1, 2>(lo, hi, scales, row, width, xs, totals);
+    case 6: return dot_rows<6, 1, 2>(lo, hi, scales, row, width, xs, totals);
+    case 7: return dot_rows<7, 1, 2>(lo, hi, scales, row, width, xs, totals);
+    case 8: return dot_rows<8, 1, 2>(lo, hi, scales, row, width, xs, totals);
+  }
+  // More inputs than the registers hold chains for: two weight rows side by side, each group decoded into a buffer
+  // that every input reads.
   const Lanes lanes;
   const int groups = width / 128;
-  // group_dot's arithmetic on both paths: one FMA chain over a group's 8 vectors, then one reduction added to the
-  // row's total, groups in order.
-  if (count == 1) {
-    // One input: a weight row at a time, kSide of its groups side by side. A group's FMAs are one dependent chain and
-    // kSide chains overlap; the row's planes are read front to back, one stream each.
-    constexpr int kSide = 8;
-    const float* x = xs[0];
-    for (int i = 0; i < kTile; ++i) {
-      const uint8_t* low = lo + size_t(row + i) * width / 4;
-      const uint8_t* high = hi + size_t(row + i) * width / 8;
-      const uint8_t* row_scales = scales + size_t(row + i) * groups * 2;
-      float total = 0;
-      bool valid = true;
-      int g = 0;
-      for (; valid && g + kSide <= groups; g += kSide) {
-        __m512 table[kSide], sum[kSide];
-        for (int q = 0; q < kSide; ++q) {
-          valid &= group_table(row_scales, g + q, table[q]);
-          sum[q] = _mm512_setzero_ps();
-        }
-        for (int j = 0; j < 8; ++j)
-          for (int q = 0; q < kSide; ++q)
-            sum[q] = _mm512_fmadd_ps(weights16(low + (g + q) * 32, high + (g + q) * 16, j, lanes, table[q]),
-                                     _mm512_loadu_ps(x + (g + q) * 128 + 16 * j), sum[q]);
-        for (int q = 0; q < kSide; ++q)
-          total += _mm512_reduce_add_ps(sum[q]);
-      }
-      for (; valid && g < groups; ++g) {
-        __m512 table;
-        valid = group_table(row_scales, g, table);
-        auto sum = _mm512_setzero_ps();
-        for (int j = 0; j < 8; ++j)
-          sum = _mm512_fmadd_ps(weights16(low + g * 32, high + g * 16, j, lanes, table),
-                                _mm512_loadu_ps(x + g * 128 + 16 * j), sum);
-        total += _mm512_reduce_add_ps(sum);
-      }
-      if (valid)
-        totals[i * kRun] = total;
-      else
-        dot_row_decoded(lo, hi, scales, row + i, width, xs, count, totals + i * kRun);
-    }
-    return;
-  }
-  // Several inputs: two weight rows side by side, each group decoded once and reused by every input.
   for (int i = 0; i < kTile; i += 2) {
     const uint8_t* lo0 = lo + size_t(row + i) * width / 4;
     const uint8_t* hi0 = hi + size_t(row + i) * width / 8;
