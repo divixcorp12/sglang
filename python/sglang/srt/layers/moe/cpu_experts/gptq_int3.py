@@ -291,16 +291,21 @@ def _read_repacked(
         repack(codes[:, rows], low[rows], high[rows])
 
     parts = 1 if pool is None else _REPACK_PARTS
+    # Every view and range is made before the first is handed out: a torch call gives up the GIL, and between two
+    # reads this thread would wait for it behind the pool's threads while the drive sits idle.
+    handouts = []
+    for projection in projections:
+        low, high, _ = targets[projection.name]
+        codes = tensor_at(torch.int32, projection.codes, projection.codes_shape)
+        ranges = [slice(part * len(low) // parts, (part + 1) * len(low) // parts) for part in range(parts)]
+        handouts.append((projection.codes + codes.numel() * codes.element_size(), codes, low, high, ranges))
     pending = []
     read = 0
     try:
         # In the file's order, so that each projection's codes are whole as early as the drive delivers them.
-        for projection in projections:
-            low, high, _ = targets[projection.name]
-            codes = tensor_at(torch.int32, projection.codes, projection.codes_shape)
-            read = _read_until(fd, view, read, projection.codes + codes.numel() * codes.element_size())
-            for part in range(parts):
-                rows = slice(part * len(low) // parts, (part + 1) * len(low) // parts)
+        for end, codes, low, high, ranges in handouts:
+            read = _read_until(fd, view, read, end)
+            for rows in ranges:
                 if pool is None:
                     write(codes, low, high, rows)
                 else:
