@@ -169,31 +169,49 @@ def _page_buffer(size: int) -> mmap.mmap:
     return mmap.mmap(-1, max(_PAGE_BYTES, -(-size // _PAGE_BYTES) * _PAGE_BYTES))
 
 
-def _read_whole(path: Path, buffer: mmap.mmap) -> tuple[int, tuple[int, int, int, int]]:
-    """Reads the file at ``path`` into ``buffer`` and returns its size and identity (device, inode, size, mtime).
+def _open_direct(path: Path) -> int:
+    """Opens ``path`` for reading, with O_DIRECT where the filesystem takes it.
 
-    O_DIRECT where the filesystem takes it: a miss re-reads its file from the drive instead of keeping a second copy of
-    every expert in the page cache next to the slots. The identity comes from the descriptor that was read.
+    A miss then re-reads its file from the drive instead of keeping a second copy of every expert in the page cache
+    next to the slots.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECT)
+        return os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECT)
     except OSError as error:
         if error.errno != errno.EINVAL:
             raise
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        return os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+
+
+def _identity(st: os.stat_result) -> tuple[int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _read_until(fd: int, view: memoryview, read: int, end: int) -> int:
+    """Reads the file from ``read``, a page boundary, into the same offsets of ``view`` until the bytes before
+    ``end`` are there, and returns where it stopped: ``end`` rounded up to a page, or the file's end."""
+    stop = min(len(view), -(-end // _PAGE_BYTES) * _PAGE_BYTES)
+    while read < end:
+        # Every read but the file's last returns whole pages, so the next offset stays page-aligned.
+        count = os.preadv(fd, [view[read:stop]], read)
+        if count <= 0 or (read + count < end and count % _PAGE_BYTES):
+            raise OSError("short read of an expert payload")
+        read += count
+    return read
+
+
+def _read_whole(path: Path, buffer: mmap.mmap) -> tuple[int, tuple[int, int, int, int]]:
+    """Reads the file at ``path`` into ``buffer`` and returns its size and identity (device, inode, size, mtime).
+
+    The identity comes from the descriptor that was read.
+    """
+    fd = _open_direct(path)
     try:
         st = os.fstat(fd)
         if st.st_size > len(buffer):
             raise ValueError("expert payload SHA/size mismatch")
-        view = memoryview(buffer)
-        read = 0
-        while read < st.st_size:
-            # Every read but the last returns whole pages, so the next offset stays page-aligned.
-            count = os.preadv(fd, [view[read:]], read)
-            if count <= 0 or (read + count < st.st_size and count % _PAGE_BYTES):
-                raise OSError(f"short read of {path}")
-            read += count
-        return st.st_size, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        _read_until(fd, memoryview(buffer), 0, st.st_size)
+        return st.st_size, _identity(st)
     finally:
         os.close(fd)
 
@@ -224,19 +242,30 @@ def _safetensors_views(buffer: mmap.mmap, size: int) -> dict[str, torch.Tensor]:
 _REPACK_PARTS = 4
 
 
-def _repack_into(
+def _read_repacked(
+    fd: int,
+    buffer: mmap.mmap,
+    size: int,
     repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
     layer: int,
     expert: int,
-    tensors: Mapping[str, torch.Tensor],
     planes: Mapping[str, torch.Tensor],
     pool: Optional[Executor] = None,
 ) -> None:
-    """``prepare_expert``'s six planes of one expert's checked tensors, repacked and transposed into ``planes``.
+    """Reads a checked payload of ``size`` bytes from ``fd`` into ``buffer`` and writes ``prepare_expert``'s six
+    planes of it into ``planes``.
 
-    Output rows are written independently. With ``pool``, each projection is cut into ``_REPACK_PARTS`` ranges of
-    them, which run on its threads beside the caller's.
+    Each projection is repacked as soon as its codes are read, while the read goes on, so the repack adds little to
+    the read's time. Output rows are written independently: with ``pool``, each projection is cut into
+    ``_REPACK_PARTS`` ranges of them, which run on its threads.
     """
+    view = memoryview(buffer)
+    read = _read_until(fd, view, 0, min(size, _PAGE_BYTES))
+    (header_size,) = struct.unpack_from("<Q", buffer, 0)
+    read = _read_until(fd, view, read, min(size, 8 + header_size))
+    tensors = _safetensors_views(buffer, size)
+    # A tensor's bytes end in the file where its view ends in ``buffer``, which holds the file from its first byte.
+    origin = torch.frombuffer(buffer, dtype=torch.uint8, count=1).data_ptr()
     prefix = f"model.layers.{layer}.mlp.experts.{expert}."
     intermediate = planes["w13_low2"].shape[0] // 2
     targets = [
@@ -245,27 +274,31 @@ def _repack_into(
     ]
     targets.append(("down_proj", planes["w2_low2"], planes["w2_high1"], planes["w2_scales"]))
 
-    def write(name: str, low: torch.Tensor, high: torch.Tensor, rows: slice) -> None:
-        repack(tensors[prefix + name + ".qweight"][:, rows], low[rows], high[rows])
+    def write(codes: torch.Tensor, low: torch.Tensor, high: torch.Tensor, rows: slice) -> None:
+        repack(codes[:, rows], low[rows], high[rows])
 
     parts = 1 if pool is None else _REPACK_PARTS
-    jobs = [
-        (name, low, high, slice(part * len(low) // parts, (part + 1) * len(low) // parts))
-        for name, low, high, _ in targets
-        for part in range(parts)
-    ]
-    # A pooled job holds the interpreter lock for its slices only; the scales are copied once, on this thread.
-    others = [] if pool is None else [pool.submit(write, *job) for job in jobs[1:]]
+    pending = []
+    # In the file's order, so that each projection's codes are whole as early as the drive delivers them.
+    targets.sort(key=lambda target: tensors[prefix + target[0] + ".qweight"].data_ptr())
     try:
-        for job in jobs[: len(jobs) - len(others)]:
-            write(*job)
+        for name, low, high, _ in targets:
+            codes = tensors[prefix + name + ".qweight"]
+            read = _read_until(fd, view, read, codes.data_ptr() - origin + codes.numel() * codes.element_size())
+            for part in range(parts):
+                rows = slice(part * len(low) // parts, (part + 1) * len(low) // parts)
+                if pool is None:
+                    write(codes, low, high, rows)
+                else:
+                    pending.append(pool.submit(write, codes, low, high, rows))
+        _read_until(fd, view, read, size)
         for name, _, _, scales in targets:
             scales.copy_(tensors[prefix + name + ".scales"].t())
     finally:
-        # Also when this thread's part fails: the others read ``tensors``, which the caller's buffer backs.
-        wait(others)
-    for other in others:
-        other.result()
+        # Also when a read fails: the pooled ranges read ``buffer``, which this thread uses again.
+        wait(pending)
+    for job in pending:
+        job.result()
 
 
 
@@ -287,8 +320,8 @@ class ExportedExperts:
     ):
         self.root = Path(root).resolve()
         self.repack = repack
-        # Runs two of a reloaded expert's three projections beside the loading thread (``load_into``). Its threads
-        # must not be the ones that call ``load_into``: a caller waits for them.
+        # Repacks a reloaded expert's projections, in ranges of rows, while the loading thread reads on
+        # (``load_into``). Its threads must not be the ones that call ``load_into``: a caller waits for them.
         self.repack_pool = repack_pool
         raw = self._read("export-manifest.json")
         if hashlib.sha256(raw).hexdigest() != expected_manifest_sha256:
@@ -370,37 +403,51 @@ class ExportedExperts:
         """Writes ``load(layer, expert)``'s six planes into ``planes``, one cache slot's views of the six slabs.
 
         A payload's first read goes through ``load`` and all of its checks. A later read of the same file (same
-        identity, so the same bytes) reads into this thread's reused buffer and repacks straight into ``planes``,
-        without the SHA, the policy checks or intermediate tensors: the bytes are ``load``'s.
+        identity, so the same bytes) repacks straight into ``planes`` while it reads (``_reload_into``), without the
+        SHA, the policy checks or intermediate tensors: the bytes are ``load``'s.
         """
         relative = f"experts/layer-{layer:02d}/expert-{expert:03d}/weights.safetensors"
         validated = self._validated.get(relative)
         repack = self.repack
         if repack is not None and validated is not None:
-            size = self.files[relative]["bytes"]
-            buffer = self._buffer(size)
-            if self._read_identified_into(relative, buffer, size) == validated:
-                _repack_into(repack, layer, expert, _safetensors_views(buffer, size), planes, self.repack_pool)
+            if self._reload_into(relative, validated, repack, layer, expert, planes):
                 return
         row = self.load(layer, expert)
         for name in SLAB_NAMES:
             planes[name].copy_(row[name])
+
+    def _reload_into(
+        self,
+        relative: str,
+        validated: tuple[int, int, int, int],
+        repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
+        layer: int,
+        expert: int,
+        planes: Mapping[str, torch.Tensor],
+    ) -> bool:
+        """Repacks a validated payload into ``planes`` while reading it through this thread's reused buffer.
+
+        False, with ``planes`` untouched, when the file is no longer the validated one.
+        """
+        path = (self.root / relative).resolve()
+        if self.root not in path.parents:
+            raise ValueError("export path escapes root")
+        fd = _open_direct(path)
+        try:
+            if _identity(os.fstat(fd)) != validated:
+                return False
+            # The identity holds the size, which ``load`` checked against the manifest's.
+            size = validated[2]
+            _read_repacked(fd, self._buffer(size), size, repack, layer, expert, planes, self.repack_pool)
+            return True
+        finally:
+            os.close(fd)
 
     def _buffer(self, size: int) -> mmap.mmap:
         buffer = getattr(self._buffers, "data", None)
         if buffer is None or len(buffer) < size:
             buffer = self._buffers.data = _page_buffer(size)
         return buffer
-
-    def _read_identified_into(
-        self, relative: str, buffer: mmap.mmap, size: int
-    ) -> Optional[tuple[int, int, int, int]]:
-        """``_read_identified`` into ``buffer``; None when the file is not exactly ``size`` bytes."""
-        path = (self.root / relative).resolve()
-        if self.root not in path.parents:
-            raise ValueError("export path escapes root")
-        read, identity = _read_whole(path, buffer)
-        return identity if read == size else None
 
 
 def load_exported_expert(

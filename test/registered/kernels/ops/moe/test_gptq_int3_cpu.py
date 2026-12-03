@@ -390,35 +390,48 @@ def test_export_reader_binds_manifest_payload_and_owner(tmp_path, bad):
             )
 
 
-@pytest.mark.parametrize("pooled", [False, True])
-def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, pooled):
-    """A validated file's reload repacks straight into a cache slot, skipping the SHA and checks: it must write
-    exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Pooled, ranges
-    of each projection's rows are written by different threads and the planes must be whole on return."""
+@pytest.mark.parametrize("pool", ["none", "threads", "at_submit"])
+def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, pool):
+    """A validated file's reload repacks straight into a cache slot while it reads, skipping the SHA and checks: it must
+    write exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Expert 0
+    is reloaded after expert 1 went through the reader's buffer, and "at_submit" runs each repack range the moment it is
+    handed out: a range handed out before its codes are read repacks expert 1's. With "threads", ranges of a
+    projection's rows are written by different threads and the planes must be whole on return."""
     if not NATIVE:
         pytest.skip("requires x86-64 Linux and a C++20 compiler")
+    from concurrent.futures import Executor, Future
+
     from safetensors.torch import save
 
     from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
 
-    canonical, _, _, _, _, _ = fixture()
-    prefix = "model.layers.1.mlp.experts.0."
-    raw = save(
-        {
-            prefix + n + "." + f: t
-            for n, p in zip(("gate_proj", "up_proj", "down_proj"), canonical)
-            for f, t in p.items()
-        }
-    )
-    relative = "experts/layer-01/expert-000/weights.safetensors"
-    target = tmp_path / relative
-    target.parent.mkdir(parents=True)
-    target.write_bytes(raw)
+    class AtSubmit(Executor):
+        def submit(self, fn, /, *args):
+            done = Future()
+            done.set_result(fn(*args))
+            return done
+
+    experts = [fixture()[0], [projection(n, k, s)[0] for n, k, s in ((128, 256, 4), (128, 256, 5), (256, 128, 6))]]
+    files = {}
+    for expert, canonical in enumerate(experts):
+        prefix = f"model.layers.1.mlp.experts.{expert}."
+        raw = save(
+            {
+                prefix + n + "." + f: t
+                for n, p in zip(("gate_proj", "up_proj", "down_proj"), canonical)
+                for f, t in p.items()
+            }
+        )
+        relative = f"experts/layer-01/expert-{expert:03d}/weights.safetensors"
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True)
+        target.write_bytes(raw)
+        files[relative] = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
     manifest = {
         "status": "completed",
         "format": "mimo-hybrid-gptq-v1",
         "expert_policy": {"quant_method": "gptq", "bits": 3, "group_size": 128, "sym": True, "desc_act": False},
-        "files": {relative: {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}},
+        "files": files,
     }
     encoded = json.dumps(manifest).encode()
     (tmp_path / "export-manifest.json").write_bytes(encoded)
@@ -427,20 +440,21 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
         tmp_path,
         expected_manifest_sha256=hashlib.sha256(encoded).hexdigest(),
         repack=native.adapt,
-        repack_pool=ThreadPoolExecutor(max_workers=2) if pooled else None,
+        repack_pool={"none": None, "threads": ThreadPoolExecutor(max_workers=2), "at_submit": AtSubmit()}[pool],
     )
-    reference = prepare_expert(*(prepare_projection(p) for p in canonical))
-    for _ in range(2):  # The first read takes load(), the second the validated fast path.
+    references = [prepare_expert(*(prepare_projection(p) for p in canonical)) for canonical in experts]
+    for expert in (0, 0, 1, 1, 0):  # An expert's first read takes load(), a later one the validated fast path.
+        reference = references[expert]
         planes = {name: torch.full(reference[name].shape, 0x55, dtype=reference[name].dtype) for name in SLAB_NAMES}
-        reader.load_into(1, 0, planes)
+        reader.load_into(1, expert, planes)
         for name in SLAB_NAMES:
             expected = reference[name].reshape(-1).view(torch.uint8)
-            assert torch.equal(planes[name].reshape(-1).view(torch.uint8), expected), name
+            assert torch.equal(planes[name].reshape(-1).view(torch.uint8), expected), (expert, name)
     swapped = target.with_suffix(".new")
     swapped.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     os.replace(swapped, target)
     with pytest.raises(ValueError):
-        reader.load_into(1, 0, {name: torch.empty_like(reference[name]) for name in SLAB_NAMES})
+        reader.load_into(1, 1, {name: torch.empty_like(references[1][name]) for name in SLAB_NAMES})
 
 
 def test_half_and_bestla_bits(native):
