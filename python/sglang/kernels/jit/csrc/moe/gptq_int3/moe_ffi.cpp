@@ -428,7 +428,8 @@ void read_pieces(Aio* aio, int fd, uint8_t* data, const int64_t* ends, int piece
   if (failure) std::rethrow_exception(failure);
 }
 
-// Columns of a band that one pool task repacks. Arbitrary: a task of a MiMo V2.6 Pro band takes about 0.1 ms.
+// Columns of a reload's last band that one pool task repacks. Arbitrary: such a task of a MiMo V2.6 Pro band takes
+// about 0.1 ms.
 constexpr int64_t kTaskColumns = 512;
 
 struct GptqInt3MoeObj : public tvm::ffi::Object {
@@ -633,7 +634,9 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
       const Band band = bands[piece];
       const Stored s = stored[band.projection];
       const auto* q = reinterpret_cast<const uint32_t*>(data + s.codes);
-      const int64_t parts = workers == 0 ? 1 : std::max<int64_t>(1, s.n / kTaskColumns);
+      // One task per band: cut for more threads, a load slows the computing Team more (a one-load decode call on a
+      // Xeon 8280: 7.5 ms against 7.1). The last band is cut all the same: the reload ends when it does.
+      const int64_t parts = workers == 0 || piece + 2 < pieces ? 1 : std::max<int64_t>(1, s.n / kTaskColumns);
       for (int64_t part = 0; part < parts; ++part) {
         const int64_t c0 = s.n * part / parts, c1 = s.n * (part + 1) / parts;
         hand_out([=] {
