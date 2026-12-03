@@ -177,26 +177,37 @@ inline bool dot_block(const uint8_t* low, const uint8_t* high, const uint8_t* ro
   const int groups = width / 128;
   __m512 table[R][S], sum[R][S][C];
   bool valid = true;
+  // Unrolled by pragma: left to itself GCC keeps the loop over 8 groups, and the sums it indexes stay in memory.
+#pragma GCC unroll 8
   for (int k = 0; k < R; ++k)
+#pragma GCC unroll 8
     for (int q = 0; q < S; ++q) {
       valid &= group_table(row_scales + size_t(k) * groups * 2, g + q, table[k][q]);
+#pragma GCC unroll 8
       for (int r = 0; r < C; ++r)
         sum[k][q][r] = _mm512_setzero_ps();
     }
   for (int j = 0; j < 8; ++j)
+#pragma GCC unroll 8
     for (int q = 0; q < S; ++q) {
       __m512 w[R];
+#pragma GCC unroll 8
       for (int k = 0; k < R; ++k)
         w[k] = weights16(low + size_t(k) * width / 4 + (g + q) * 32, high + size_t(k) * width / 8 + (g + q) * 16, j,
                          lanes, table[k][q]);
+#pragma GCC unroll 8
       for (int r = 0; r < C; ++r) {
         const auto x = _mm512_loadu_ps(xs[r] + (g + q) * 128 + 16 * j);
+#pragma GCC unroll 8
         for (int k = 0; k < R; ++k)
           sum[k][q][r] = _mm512_fmadd_ps(w[k], x, sum[k][q][r]);
       }
     }
+#pragma GCC unroll 8
   for (int k = 0; k < R; ++k)
+#pragma GCC unroll 8
     for (int q = 0; q < S; ++q)
+#pragma GCC unroll 8
       for (int r = 0; r < C; ++r)
         total[k][r] += _mm512_reduce_add_ps(sum[k][q][r]);
   return valid;
