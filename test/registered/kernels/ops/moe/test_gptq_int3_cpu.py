@@ -447,6 +447,7 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
         for name in SLAB_NAMES:
             expected = reference[name].reshape(-1).view(torch.uint8)
             assert torch.equal(planes[name].reshape(-1).view(torch.uint8), expected), (expert, name)
+    assert native.reload_buffers() == 1  # the three reloads shared one buffer: each gave it back to the next
     swapped = target.with_suffix(".new")
     swapped.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     os.replace(swapped, target)
@@ -857,6 +858,8 @@ def test_model_layer_cpu_experts_on_real_export(monkeypatch):
             config=config, layer_id=layer, num_experts=288, top_k=8, hidden_size=6144, intermediate_size=2048
         )
     assert experts.rows_per_call == 1
+    # A reload buffer per loader thread from the start: a buffer made once memory is full gets no 2 MiB pages.
+    assert experts.runtime.native.reload_buffers() == 4
     x = (torch.randn(4, 6144, generator=torch.Generator().manual_seed(3)) * 0.02).half().float()
     topk = SimpleNamespace(topk_ids=ids, topk_weights=weights)
     first = experts(x, topk)
@@ -881,6 +884,7 @@ def test_model_layer_cpu_experts_on_real_export(monkeypatch):
     rows = torch.cat([experts(x[t : t + 1], SimpleNamespace(topk_ids=ids[t : t + 1], topk_weights=weights[t : t + 1]))
                       for t in range(4)])
     torch.testing.assert_close(rows, first, rtol=1e-5, atol=1e-6)
+    assert experts.runtime.native.reload_buffers() == 4  # the reloads above fitted the reserved ones
     print(json.dumps(dict(model_layer=layer, relative_l2=float(rel), loads=experts.runtime.loads)))
 
 

@@ -16,7 +16,8 @@ def gptq_int3_moe_type():
     """The FFI class ``GptqInt3Moe(threads, cores)``, cores int32 (empty: unpinned): ``forward(hidden, intermediate, capacity, act_limit, slab_ptrs,
     slab_bytes, x, slots, weights, out, late, ticket)`` runs one job on its Team, reading the slots marked in ``late``
     (uint8 per slot, or empty) only after ``land(ticket)``; ``max_rows()`` / ``max_routes()`` bound a call.
-    ``reload(fd, size, layout, *six planes, workers)`` reads a payload and writes an expert's planes from it."""
+    ``reload(fd, size, layout, *six planes, workers)`` reads a payload and writes an expert's planes from it, through
+    a buffer ``reserve_reload_buffers(count, bytes)`` made earlier or one it makes; ``reload_buffers()`` counts both."""
     import tvm_ffi
 
     module = load_jit(

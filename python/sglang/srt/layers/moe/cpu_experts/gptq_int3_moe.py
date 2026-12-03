@@ -102,6 +102,10 @@ class GptqInt3Runtime:
             reload=self.native.reload,
             repack_workers=load_threads,
         )
+        # A reload buffer per loader thread, made now: once the slots fill the machine's memory, a new buffer gets no
+        # 2 MiB pages.
+        if self.reader.largest_payload_bytes:
+            self.native.reserve_reload_buffers(load_threads, self.reader.largest_payload_bytes)
         self.max_rows = int(self.native.max_rows())
         self.max_routes = int(self.native.max_routes())
         # The forward call's ``late`` when every expert of the call is resident.
@@ -451,12 +455,19 @@ class GptqInt3CpuExperts(nn.Module):
     def _forward_chunk(
         self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor
     ) -> None:
-        valid = ids >= 0
         # Through a set: torch.unique takes 0.1 ms on a decode call's 32 routes, measured on a Xeon 8280.
-        experts = sorted(expert for expert in set(ids.flatten().tolist()) if expert >= 0)
+        routed = sorted(set(ids.flatten().tolist()))
+        # An id below 0 is a route nothing takes; sorted, they come first.
+        unused = routed[0] < 0
+        experts = [expert for expert in routed if expert >= 0] if unused else routed
         # Missing experts load while the call computes the resident ones; the call reads theirs once they have landed.
         landing = self.cache.admit(experts)
-        slots = torch.where(valid, self.cache.lookup[ids.clamp(min=0)], -1).to(torch.int32).contiguous()
+        if unused:
+            slots = torch.where(ids >= 0, self.cache.lookup[ids.clamp(min=0)], -1)
+        else:
+            # Every route taken, as in decode: one tensor operation instead of four. Right after a native call each
+            # costs about 25 us, the caches being full of weights (measured on a Xeon 8280).
+            slots = self.cache.lookup[ids]
         start = time.perf_counter()
         try:
             self.runtime.native.forward(
@@ -513,6 +524,3 @@ class GptqInt3CpuExperts(nn.Module):
             self._forward_chunk(x[chunk], masked[chunk], weights[chunk], part)
             partial[chunk] = part
         return partial
-
-
-

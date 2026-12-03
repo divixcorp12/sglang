@@ -103,27 +103,70 @@ uint8_t* stage_buffer(size_t bytes) {
   return buffer.get();
 }
 
-// The calling thread's buffer for a reloaded payload, of at least `bytes`: aligned and advised for 2 MiB pages, which a
-// direct read pins and maps faster than 4 KiB ones (io_submit of a 14 MiB payload on a Xeon 8280: 0.07 ms against
-// 0.45 ms, and 0.45 ms against 1.95 ms while the Team computes).
-uint8_t* payload_buffer(size_t bytes) {
-  constexpr size_t kHuge = size_t{2} << 20;
-  struct Free {
-    void operator()(uint8_t* p) const { std::free(p); }
+// Buffers for reloaded payloads, one per reload in flight: aligned and advised for 2 MiB pages, which a direct read
+// pins and maps faster than 4 KiB ones (io_submit of a 14 MiB payload on a Xeon 8280: 0.07 ms against 0.45 ms, and
+// 0.45 ms against 1.95 ms while the Team computes).
+class PayloadBuffers {
+ public:
+  struct Buffer {
+    uint8_t* data;
+    size_t bytes;
   };
-  thread_local std::unique_ptr<uint8_t, Free> buffer;
-  thread_local size_t size = 0;
-  if (size < bytes) {
-    size = 0;
-    const size_t rounded = (bytes + kHuge - 1) / kHuge * kHuge;
-    buffer.reset(static_cast<uint8_t*>(std::aligned_alloc(kHuge, rounded)));
-    if (!buffer) throw std::bad_alloc();
-    // Advice only: without huge pages the buffer is ordinary memory.
-    madvise(buffer.get(), rounded, MADV_HUGEPAGE);
-    size = rounded;
+
+  ~PayloadBuffers() {
+    for (const Buffer& buffer : free_) std::free(buffer.data);
   }
-  return buffer.get();
-}
+
+  // Makes `count` buffers of `bytes` and writes them, so their pages exist from now on. A buffer first written when
+  // memory is short gets 4 KiB pages, after a compaction that stalls its thread and fails (a server with 1 GiB free
+  // per node: 10 of 16 buffers without a huge page, 162 stalled compactions).
+  void reserve(int count, size_t bytes) {
+    for (int i = 0; i < count; ++i) {
+      const Buffer buffer = make(bytes);
+      std::memset(buffer.data, 0, buffer.bytes);
+      give(buffer);
+    }
+  }
+
+  // A buffer of at least `bytes` that no reload holds: a reserved one, or a new one when none is free.
+  Buffer take(size_t bytes) {
+    {
+      std::lock_guard lock(mutex_);
+      for (Buffer& buffer : free_)
+        if (buffer.bytes >= bytes) {
+          const Buffer taken = buffer;
+          buffer = free_.back();
+          free_.pop_back();
+          return taken;
+        }
+    }
+    return make(bytes);
+  }
+
+  void give(Buffer buffer) {
+    std::lock_guard lock(mutex_);
+    free_.push_back(buffer);
+  }
+
+  // How many buffers were made, free or taken.
+  int64_t made() const { return made_.load(); }
+
+ private:
+  Buffer make(size_t bytes) {
+    constexpr size_t kHuge = size_t{2} << 20;
+    const size_t rounded = (bytes + kHuge - 1) / kHuge * kHuge;
+    auto* data = static_cast<uint8_t*>(std::aligned_alloc(kHuge, rounded));
+    if (data == nullptr) throw std::bad_alloc();
+    // Advice only: without huge pages the buffer is ordinary memory.
+    madvise(data, rounded, MADV_HUGEPAGE);
+    ++made_;
+    return {data, rounded};
+  }
+
+  std::mutex mutex_;
+  std::vector<Buffer> free_;
+  std::atomic<int64_t> made_{0};
+};
 
 // The adapter's repacking of groups [g0, g1), of 32 in features each, of `n` columns of a projection. Column c's codes
 // of group g are the words q[(3 * g + j) * step + c], j < 3, and become bytes [8 * g, 8 * g + 8) of row c of the low2
@@ -570,8 +613,10 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     }
     if (seen != 7) throw std::invalid_argument("GPTQ INT3 MoE: a reload's layout must name each projection once");
     ends[pieces++] = (size + kPage - 1) / kPage * kPage;
-    uint8_t* data = payload_buffer(static_cast<size_t>(ends[pieces - 1]));
     if (workers > 0) pool_.ensure(static_cast<int>(workers));
+    // Given back below: from here to there, nothing outside a try block throws.
+    const PayloadBuffers::Buffer buffer = buffers_.take(static_cast<size_t>(ends[pieces - 1]));
+    uint8_t* data = buffer.data;
     RepackPool::Batch batch;
     const auto hand_out = [&](std::function<void()> task) {
       if (workers == 0)
@@ -603,14 +648,25 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     } catch (...) {
       failure = std::current_exception();
     }
-    // Also after a failed read: the tasks handed out read the thread's buffer, which its next reload fills again.
+    // Also after a failed read: the tasks handed out read the buffer, which the next reload to take it fills again.
     try {
       pool_.wait(batch);
     } catch (...) {
       if (!failure) failure = std::current_exception();
     }
+    buffers_.give(buffer);
     if (failure) std::rethrow_exception(failure);
   }
+
+  /// Makes `count` reload buffers of `bytes` now. A caller with at most that many reloads in flight, of payloads no
+  /// larger, then makes none later, when memory may be short of 2 MiB pages.
+  void reserve_reload_buffers(int64_t count, int64_t bytes) {
+    if (count < 0 || bytes <= 0) throw std::invalid_argument("GPTQ INT3 MoE: invalid reload buffer reservation");
+    buffers_.reserve(static_cast<int>(count), static_cast<size_t>(bytes));
+  }
+
+  /// How many reload buffers exist: the reserved ones, and any a reload had to make.
+  int64_t reload_buffers() const { return buffers_.made(); }
 
   int64_t max_rows() const { return K::max_rows(); }
   int64_t max_routes() const { return K::max_routes(); }
@@ -642,6 +698,8 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
   std::unique_ptr<ce::JobRunner<K>> runner_;
   // The last ticket landed: a staged call's gate word.
   std::atomic<uint32_t> landed_{0};
+  // Before pool_, so destroyed after its threads have stopped.
+  PayloadBuffers buffers_;
   RepackPool pool_;
 };
 
@@ -653,6 +711,8 @@ void register_gptq_int3_moe() {
       .def("land", &GptqInt3MoeObj::land)
       .def("adapt", &GptqInt3MoeObj::adapt)
       .def("reload", &GptqInt3MoeObj::reload)
+      .def("reserve_reload_buffers", &GptqInt3MoeObj::reserve_reload_buffers)
+      .def("reload_buffers", &GptqInt3MoeObj::reload_buffers)
       .def("max_rows", &GptqInt3MoeObj::max_rows)
       .def("max_routes", &GptqInt3MoeObj::max_routes);
 }

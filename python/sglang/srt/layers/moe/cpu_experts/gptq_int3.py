@@ -294,6 +294,10 @@ class ExportedExperts:
         ):
             raise ValueError("export manifest policy/format/status mismatch")
         self.files: dict = manifest["files"]
+        # What a reload's buffer must hold: the largest expert payload the manifest lists, 0 without any.
+        self.largest_payload_bytes: int = max(
+            (entry["bytes"] for relative, entry in self.files.items() if relative.startswith("experts/")), default=0
+        )
         # Payloads whose SHA matched, by the identity of the file that was hashed (``_read_identified``).
         self._verified: dict[str, tuple[int, int, int, int]] = {}
         # Payloads that also passed every policy and shape check of ``load``, as ``load_into`` rereads them.
