@@ -9,6 +9,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -111,10 +112,16 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
 
   /// slab_ptrs/slab_bytes: int64 [6], each slab's address and its per-slot stride in bytes (CpuExpertLayerSpec.slabs).
   /// x fp16 [rows, hidden]; slots int32 [rows, k]; weights fp32 [rows, k]; out fp32 [rows, hidden], overwritten.
+  /// late uint8 [capacity], or empty when every slot is ready: nonzero marks a slot whose planes are still being
+  /// written. The call computes the other slots' routes meanwhile and reads the late ones once land(ticket) has been
+  /// called; out is the same bits either way. ticket is nonzero and differs from the last one landed.
   void forward(int64_t hidden, int64_t intermediate, int64_t capacity, double act_limit,
                const tvm::ffi::TensorView slab_ptrs, const tvm::ffi::TensorView slab_bytes,
                const tvm::ffi::TensorView x, const tvm::ffi::TensorView slots, const tvm::ffi::TensorView weights,
-               const tvm::ffi::TensorView out) {
+               const tvm::ffi::TensorView out, const tvm::ffi::TensorView late, int64_t ticket) {
+    check_cpu(late, "late slots", 1, kDLUInt, 8);
+    if (late.size(0) != 0 && late.size(0) != capacity)
+      throw std::invalid_argument("GPTQ INT3 MoE: the late slots are not one byte per slot");
     check_cpu(slab_ptrs, "slab pointers", 1, kDLInt, 64);
     check_cpu(slab_bytes, "slab strides", 1, kDLInt, 64);
     check_cpu(x, "x", 2, kDLFloat, 16);
@@ -138,6 +145,8 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
       shape.slabs[s] = reinterpret_cast<const void*>(ptrs[s]);
       shape.slot_bytes[s] = static_cast<uint64_t>(bytes[s]);
     }
+    const bool staged = late.size(0) != 0;
+    if (staged) shape.params.late = static_cast<const uint8_t*>(late.data_ptr());
     const auto layer = K::make_layer(shape);
     ce::ForwardCall call;
     call.rows = static_cast<int32_t>(rows);
@@ -147,6 +156,10 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     call.weights = static_cast<const float*>(weights.data_ptr());
     call.out = static_cast<float*>(out.data_ptr());
     call.out_mode = ce::OutMode::kOverwrite;
+    ce::StageGate gate;
+    gate.word = &landed_;
+    gate.open = static_cast<uint32_t>(ticket);
+    if (staged) call.stage_two = &gate;
     if (cores_.empty()) return runner_->run(layer, call);
     // The caller's share of the job runs on its own core, not wherever the OS has the scheduler thread: usually the
     // hyperthread sibling of a worker. The mask it had comes back with the call, also when the job throws.
@@ -160,6 +173,9 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     }
     set_affinity(before);
   }
+
+  /// Opens the gate of the forward call given `ticket`: its late slots' planes are written. From any thread.
+  void land(int64_t ticket) { landed_.store(static_cast<uint32_t>(ticket)); }
 
   /// The lossless adapter's bit repacking (cpu_experts/gptq_int3.py prepare_projection): canonical qweight int32
   /// [K/32*3, N], each column a 3-bit code stream, into low2 uint8 [N, K/4] and high1 uint8 [N, K/8] planes.
@@ -243,6 +259,8 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
   std::vector<int> cores_;
   std::unique_ptr<ce::Team> team_;
   std::unique_ptr<ce::JobRunner<K>> runner_;
+  // The last ticket landed: a staged call's gate word.
+  std::atomic<uint32_t> landed_{0};
 };
 
 void register_gptq_int3_moe() {
@@ -250,6 +268,7 @@ void register_gptq_int3_moe() {
   refl::ObjectDef<GptqInt3MoeObj>()
       .def(refl::init<int64_t, tvm::ffi::TensorView>(), "__init__")
       .def("forward", &GptqInt3MoeObj::forward)
+      .def("land", &GptqInt3MoeObj::land)
       .def("adapt", &GptqInt3MoeObj::adapt)
       .def("max_rows", &GptqInt3MoeObj::max_rows)
       .def("max_routes", &GptqInt3MoeObj::max_routes);

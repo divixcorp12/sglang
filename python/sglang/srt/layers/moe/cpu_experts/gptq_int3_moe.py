@@ -4,6 +4,7 @@ Each MoE layer copies its routes' inputs to the host, runs them through the type
 on a shared Team) and returns the routed sum to the device. Experts are read from the sealed export on demand through
 ``ExportedExperts`` (trusted manifest, per-payload SHA, owner and path checks), adapted losslessly into the kernel's
 planes and kept in a bounded per-layer LRU of slots; ``SGLANG_ENABLE_GPTQ_INT3_PRELOAD`` fills the slots at startup.
+A call does not wait for a missing expert before it starts: the job computes the resident experts while that one loads.
 Nothing is requantized; activations stay floating point.
 
 This path is opt-in (``SGLANG_GPTQ_INT3_MANIFEST_SHA256``), serves tensor parallel size 1 only, and is not engine
@@ -17,9 +18,10 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any, Mapping, Optional
 
+import msgspec
 import torch
 from torch import nn
 
@@ -102,6 +104,9 @@ class GptqInt3Runtime:
         )
         self.max_rows = int(self.native.max_rows())
         self.max_routes = int(self.native.max_routes())
+        # The forward call's ``late`` when every expert of the call is resident.
+        self.no_late = torch.empty(0, dtype=torch.uint8, device="cpu")
+        self._ticket = 0
         self.experts_per_layer = experts_per_layer
         self.preload = preload
         # Each layer's cache, by layer id, as the model builds them: the startup pass offers its experts to them.
@@ -178,6 +183,11 @@ class GptqInt3Runtime:
 
     
 
+
+    def next_ticket(self) -> int:
+        """A landing's gate value for the native call: 32 bits, never 0 and never the one before it."""
+        self._ticket = self._ticket % 0xFFFFFFFF + 1
+        return self._ticket
 
     def record_loads(self, count: int, seconds: float) -> None:
         before = self.loads // _LOG_EVERY_LOADS
@@ -259,6 +269,19 @@ def gptq_int3_runtime(config: Any) -> GptqInt3Runtime:
     return _RUNTIME
 
 
+class _Landing(msgspec.Struct):
+    """A call's missing experts, loading into their slots while the call computes the resident ones."""
+
+    # The native gate value: ``GptqInt3Moe.land(ticket)`` lets the call read these experts' slots.
+    ticket: int
+    experts: list[int]
+    started: float
+    # Loads still running, under the cache's lock; the last one lands the ticket.
+    pending: int
+    loads: list[Future] = []
+    landed: float = 0.0
+
+
 class GptqInt3LayerCache:
     """One MoE layer's resident experts: ``capacity`` slots of the kernel's six slabs, evicted least recently used."""
 
@@ -278,6 +301,8 @@ class GptqInt3LayerCache:
         self.slab_ptrs = torch.tensor([p for p, _ in spec.slabs], dtype=torch.int64, device="cpu")
         self.slab_bytes = torch.tensor([b for _, b in spec.slabs], dtype=torch.int64, device="cpu")
         self.lookup = torch.full((num_experts,), -1, dtype=torch.int32, device="cpu")
+        # A byte per slot for the kernel: 1 while the slot's expert is still loading (``admit`` to ``settle``).
+        self.late = torch.zeros(self.capacity, dtype=torch.uint8, device="cpu")
         self.slot_of: OrderedDict[int, int] = OrderedDict()
         self.free: list[int] = list(range(self.capacity))
         # Guards the slot bookkeeping: the startup pass's threads offer experts while the scheduler thread serves.
@@ -286,6 +311,16 @@ class GptqInt3LayerCache:
 
     def ensure(self, experts: list[int]) -> None:
         """Make every expert in ``experts`` resident; ``lookup`` then maps each to its slot."""
+        landing = self.admit(experts)
+        if landing is not None:
+            self.settle(landing)
+
+    def admit(self, experts: list[int]) -> Optional[_Landing]:
+        """Give every expert in ``experts`` a slot, so ``lookup`` maps each, and start loading the missing ones.
+
+        Returns those loads, None when every expert was resident. Until ``settle`` their slots are marked in ``late``
+        and hold no expert yet: the native call reads them only once the landing's ticket has landed.
+        """
         if len(experts) > self.capacity:
             raise ValueError(f"layer {self.layer_id}: {len(experts)} experts in one call exceed {self.capacity} slots")
         needed = set(experts)
@@ -296,12 +331,43 @@ class GptqInt3LayerCache:
                     self.slot_of.move_to_end(e)
             for e in missing:
                 self._assign(e, needed)
+                self.late[self.slot_of[e]] = 1
         if not missing:
-            return
-        start = time.perf_counter()
-        # list() waits for every load and re-raises the first failure.
-        list(self.runtime.pool.map(self._load, missing))
-        self.runtime.record_loads(len(missing), time.perf_counter() - start)
+            return None
+        landing = _Landing(
+            ticket=self.runtime.next_ticket(), experts=missing, started=time.perf_counter(), pending=len(missing)
+        )
+        landing.loads = [self.runtime.pool.submit(self._land, e, landing) for e in missing]
+        return landing
+
+    def settle(self, landing: _Landing) -> None:
+        """Wait for a landing's loads. A failed load gives its slot back, so the expert is not resident, and is raised."""
+        wait(landing.loads)
+        failures = [load.exception() for load in landing.loads]
+        with self.lock:
+            for expert, failure in zip(landing.experts, failures):
+                slot = self.slot_of[expert]
+                self.late[slot] = 0
+                if failure is not None:
+                    del self.slot_of[expert]
+                    self.lookup[expert] = -1
+                    self.free.append(slot)
+        self.runtime.record_loads(len(landing.experts), landing.landed - landing.started)
+        for failure in failures:
+            if failure is not None:
+                raise failure
+
+    def _land(self, expert: int, landing: _Landing) -> None:
+        try:
+            self._load(expert)
+        finally:
+            with self.lock:
+                landing.pending -= 1
+                last = landing.pending == 0
+            # After a failed load too: the call waiting behind the gate must end. ``settle`` raises the failure.
+            if last:
+                landing.landed = time.perf_counter()
+                self.runtime.native.land(landing.ticket)
 
     def offer(self, expert: int, row: Mapping[str, torch.Tensor]) -> bool:
         """Keeps a loaded expert (``ExportedExperts.load``'s planes) if a slot is free and it is not resident.
@@ -385,21 +451,29 @@ class GptqInt3CpuExperts(nn.Module):
     ) -> None:
         valid = ids >= 0
         experts = ids[valid].unique().tolist()
-        self.cache.ensure(experts)
+        # Missing experts load while the call computes the resident ones; the call reads theirs once they have landed.
+        landing = self.cache.admit(experts)
         slots = torch.where(valid, self.cache.lookup[ids.clamp(min=0)], -1).to(torch.int32).contiguous()
         start = time.perf_counter()
-        self.runtime.native.forward(
-            self.cache.hidden,
-            self.cache.intermediate,
-            self.cache.capacity,
-            0.0,
-            self.cache.slab_ptrs,
-            self.cache.slab_bytes,
-            x,
-            slots,
-            weights,
-            out,
-        )
+        try:
+            self.runtime.native.forward(
+                self.cache.hidden,
+                self.cache.intermediate,
+                self.cache.capacity,
+                0.0,
+                self.cache.slab_ptrs,
+                self.cache.slab_bytes,
+                x,
+                slots,
+                weights,
+                out,
+                self.runtime.no_late if landing is None else self.cache.late,
+                0 if landing is None else landing.ticket,
+            )
+        finally:
+            # Also when the call fails: the loads still write into their slots.
+            if landing is not None:
+                self.cache.settle(landing)
         self.runtime.record_forward(int(x.shape[0]), len(experts), time.perf_counter() - start)
 
     def _forward_grouped(

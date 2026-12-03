@@ -304,23 +304,31 @@ struct GptqInt3CpuKernel::Job::Impl {
     float weight;
   };
   std::vector<Route> routes;
-  // Route indices sorted by slot, cut into runs of at most kRun routes of one expert: [first, last) into `order`.
+  // Route indices sorted by slot, the late slots' after the others, cut into runs of at most kRun routes of one expert:
+  // [first, last) into `order`. When the job is admitted, runs [0, ready[0]) have their gate/up planes and
+  // [0, ready[1]) their down planes; the rest of each kind is read behind the gate.
   std::vector<int> order;
   std::vector<std::pair<int, int>> runs;
+  int ready[2] = {0, 0};
   std::vector<size_t> offsets;
   std::vector<float> scratch;
   std::span<float> x, middle, down, result;
   std::atomic<int> error{0};
-  // Phases 0 and 1 cut their tasks into one contiguous share per worker (run): tasks [next, end) of a share are not
-  // taken yet. A cache line each, so workers moving their own shares do not write one line.
+  // The four dot phases cut their tasks into one contiguous share per worker (run): tasks [next, end) of a share are
+  // not taken yet. A cache line each, so workers moving their own shares do not write one line.
   struct alignas(64) Share {
     std::atomic<int> next{0};
     int end = 0;
   };
-  std::unique_ptr<Share[]> shares[2];
+  std::unique_ptr<Share[]> shares[4];
   int workers = 0;
 
-  int tiles(int phase) const { return int(runs.size() * size_t(phase == 0 ? layer.intermediate : layer.hidden) / 16); }
+  // A dot phase's tasks, 16 output rows of one run each: phases 0 (gate/up) and 1 (down) over the runs whose planes
+  // are ready, 2 and 3 over the rest.
+  int tiles(int phase) const {
+    const size_t count = phase < 2 ? size_t(ready[phase % 2]) : runs.size() - size_t(ready[phase % 2]);
+    return int(count * size_t(phase % 2 == 0 ? layer.intermediate : layer.hidden) / 16);
+  }
 };
 GptqInt3CpuKernel::Job::Job() : impl(std::make_unique<Impl>()) {}
 GptqInt3CpuKernel::Job::~Job() = default;
@@ -342,20 +350,30 @@ void GptqInt3CpuKernel::prepare(Job& j, const Layer& l, const ce::ForwardCall& c
   p.offsets[c.rows] = p.routes.size();
   p.order.resize(p.routes.size());
   std::iota(p.order.begin(), p.order.end(), 0);
-  std::stable_sort(p.order.begin(), p.order.end(), [&](int a, int b) { return p.routes[a].slot < p.routes[b].slot; });
+  // A staged job without `late` is the expert-stream host's: every slot's gate/up planes are there and its down planes
+  // land behind the gate. With `late`, a slot is all there or all late.
+  const bool by_slot = c.staged && l.params.late != nullptr;
+  const auto late = [&](int route) { return by_slot && l.params.late[p.routes[route].slot] != 0; };
+  std::stable_sort(p.order.begin(), p.order.end(), [&](int a, int b) {
+    return std::pair(late(a), p.routes[a].slot) < std::pair(late(b), p.routes[b].slot);
+  });
   p.runs.clear();
+  int early = 0;
   for (int first = 0, last; first < int(p.order.size()); first = last) {
     for (last = first + 1; last < int(p.order.size()) && last - first < kRun &&
                            p.routes[p.order[last]].slot == p.routes[p.order[first]].slot;)
       ++last;
     p.runs.emplace_back(first, last);
+    if (!late(p.order[first])) early = int(p.runs.size());
   }
+  p.ready[0] = early;
+  p.ready[1] = c.staged && !by_slot ? 0 : early;
   if (const int workers = std::max(c.team_workers, 1); workers != p.workers) {
     for (auto& shares : p.shares)
       shares = std::make_unique<Job::Impl::Share[]>(workers);
     p.workers = workers;
   }
-  for (int phase = 0; phase < 2; ++phase)
+  for (int phase = 0; phase < 4; ++phase)
     for (int w = 0; w < p.workers; ++w) {
       p.shares[phase][w].next.store(int(int64_t(p.tiles(phase)) * w / p.workers), std::memory_order_relaxed);
       p.shares[phase][w].end = int(int64_t(p.tiles(phase)) * (w + 1) / p.workers);
@@ -386,20 +404,20 @@ void GptqInt3CpuKernel::prepare(Job& j, const Layer& l, const ce::ForwardCall& c
 ce::Tasks GptqInt3CpuKernel::tasks(const Job& j, int phase) {
   const auto& p = *j.impl;
   if (p.error.load()) return {};
-  if (phase == 3) return {1, 1};
-  const int count = phase < 2 ? p.tiles(phase) : int(size_t(p.call.rows) * size_t(p.layer.hidden) / 16);
+  if (phase == 5) return {1, 1};
+  const int count = phase < 4 ? p.tiles(phase) : int(size_t(p.call.rows) * size_t(p.layer.hidden) / 16);
   // Claims of about kClaimWeights weights (~0.1 ms) instead of the static split: a decode call is a few ms over
-  // dozens of workers, and a worker the OS shares with another thread would hold its whole share up. Phase 2 tasks
+  // dozens of workers, and a worker the OS shares with another thread would hold its whole share up. Phase 4 tasks
   // are a few adds each and keep the split.
   constexpr int64_t kClaimWeights = 512 * 1024;
-  const int64_t task_weights = phase == 0 ? 2 * 16 * int64_t(p.layer.hidden) : 16 * int64_t(p.layer.intermediate);
-  return {count, 1, phase < 2 ? int(std::max<int64_t>(1, kClaimWeights / task_weights)) : 0};
+  const int64_t task_weights = phase % 2 == 0 ? 2 * 16 * int64_t(p.layer.hidden) : 16 * int64_t(p.layer.intermediate);
+  return {count, 1, phase < 4 ? int(std::max<int64_t>(1, kClaimWeights / task_weights)) : 0};
 }
 void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int worker) {
   auto& p = *j.impl;
   const auto& l = p.layer;
   const auto& c = p.call;
-  if (phase == 3) {
+  if (phase == 5) {
     // One transactional output task. Both reading an accumulation destination and publishing it must happen
     // inside kOutPhase: the window releases same-output successors when this phase ends, not at job completion.
     if (c.accumulate())
@@ -410,23 +428,26 @@ void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int worker) {
     if (!p.error.load()) std::copy(p.result.begin(), p.result.end(), c.out);
     return;
   }
-  const int width = phase == 0 ? l.intermediate : l.hidden, tiles = width / 16;
+  // Phases 0 and 2 are gate/up and 1 and 3 down; 2 and 3 take the runs whose planes were not ready, which come last.
+  const bool dots = phase < 4, gate_up = dots && phase % 2 == 0;
+  const int width = gate_up ? l.intermediate : l.hidden, tiles = width / 16;
+  const int first_run = phase < 2 ? 0 : p.ready[phase % 2];
   const auto run_tasks = [&](int begin, int end) {
     for (int task = begin; task < end; ++task) {
       const int idx = task / tiles, start = (task % tiles) * 16;
-      if (phase < 2) {
-        // `idx` is a run: up to kRun routes of one expert share every decoded weight group.
-        const auto [first, last] = p.runs[idx];
+      if (dots) {
+        // A run: up to kRun routes of one expert share every decoded weight group.
+        const auto [first, last] = p.runs[first_run + idx];
         const int count = last - first;
         const auto row = l[p.routes[p.order[first]].slot];
         const float* xs[kRun];
         for (int k = 0; k < count; ++k) {
           const int r = p.order[first + k];
-          xs[k] = phase == 0 ? p.x.data() + size_t(p.routes[r].token) * l.hidden
-                             : p.middle.data() + size_t(r) * l.intermediate;
+          xs[k] = gate_up ? p.x.data() + size_t(p.routes[r].token) * l.hidden
+                          : p.middle.data() + size_t(r) * l.intermediate;
         }
         float first_tile[kTile * kRun], second_tile[kTile * kRun];
-        if (phase == 0) {
+        if (gate_up) {
           dot_tile(row.slab[0], row.slab[1], row.slab[2], start, l.hidden, xs, count, first_tile);
           dot_tile(row.slab[0], row.slab[1], row.slab[2], start + l.intermediate, l.hidden, xs, count, second_tile);
         } else {
@@ -438,7 +459,7 @@ void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int worker) {
           for (int k = 0; k < count; ++k) {
             const size_t r = p.order[first + k];
             float v;
-            if (phase == 0) {
+            if (gate_up) {
               float gate = round_half(first_dot[k]), up = round_half(second_dot[k]);
               if (!finite(gate) || !finite(up)) p.error.store(2);
               if (l.act_limit > 0) {
@@ -465,7 +486,7 @@ void GptqInt3CpuKernel::run(Job& j, int phase, int t0, int t1, int worker) {
         }
     }
   };
-  if (phase == 2) return run_tasks(t0, t1);
+  if (!dots) return run_tasks(t0, t1);
   // [t0, t1) only says how many tasks to run. They come from this worker's share while it has any and from the other
   // shares after it, so a worker walks one contiguous stretch of an expert's rows and a slow worker's share still gets
   // done. The window hands out as many tasks as the shares hold, so one pass over the shares finds `owed` of them.
