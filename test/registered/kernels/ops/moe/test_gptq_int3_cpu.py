@@ -390,27 +390,19 @@ def test_export_reader_binds_manifest_payload_and_owner(tmp_path, bad):
             )
 
 
-@pytest.mark.parametrize("pool", ["none", "threads", "at_submit"])
-def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, pool):
+@pytest.mark.parametrize("workers", [0, 2])
+def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, workers):
     """A validated file's reload repacks straight into a cache slot while it reads, skipping the SHA and checks: it must
     write exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Expert 0
-    is reloaded after expert 1 went through the reader's buffer, and "at_submit" runs each repack range the moment it is
-    handed out: a range handed out before its codes are read repacks expert 1's. With "threads", ranges of a
+    is reloaded after expert 1 went through the reader's buffer, and without workers a reload reads a piece, repacks it
+    and reads the next: a projection repacked before its codes are read repacks expert 1's. With workers, ranges of a
     projection's rows are written by different threads and the planes must be whole on return. The two files keep their
     tensors at different offsets, and a reload must take its own file's."""
     if not NATIVE:
         pytest.skip("requires x86-64 Linux and a C++20 compiler")
-    from concurrent.futures import Executor, Future
-
     from safetensors.torch import save
 
     from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
-
-    class AtSubmit(Executor):
-        def submit(self, fn, /, *args):
-            done = Future()
-            done.set_result(fn(*args))
-            return done
 
     experts = [fixture()[0], [projection(n, k, s)[0] for n, k, s in ((128, 256, 4), (128, 256, 5), (256, 128, 6))]]
     files = {}
@@ -443,7 +435,8 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
         tmp_path,
         expected_manifest_sha256=hashlib.sha256(encoded).hexdigest(),
         repack=native.adapt,
-        repack_pool={"none": None, "threads": ThreadPoolExecutor(max_workers=2), "at_submit": AtSubmit()}[pool],
+        reload=native.reload,
+        repack_workers=workers,
     )
     references = [prepare_expert(*(prepare_projection(p) for p in canonical)) for canonical in experts]
     for expert in (0, 0, 1, 1, 0):  # An expert's first read takes load(), a later one the validated fast path.

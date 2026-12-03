@@ -14,7 +14,6 @@ import mmap
 import os
 import struct
 import threading
-from concurrent.futures import Executor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional
@@ -221,9 +220,8 @@ class _StoredProjection(msgspec.Struct, frozen=True):
     codes: int
     # [in_features // 32 * 3, out_features], int32 words.
     codes_shape: tuple[int, int]
-    scales: int
     # [in_features // 128, out_features], float16.
-    scales_shape: tuple[int, int]
+    scales: int
 
 
 class _ValidatedPayload(msgspec.Struct, frozen=True):
@@ -249,76 +247,13 @@ def _stored_projections(raw: bytes, prefix: str) -> tuple[_StoredProjection, ...
             codes=base + codes["data_offsets"][0],
             codes_shape=tuple(codes["shape"]),
             scales=base + scales["data_offsets"][0],
-            scales_shape=tuple(scales["shape"]),
         )
 
     return tuple(sorted((stored(name) for name in ("gate_proj", "up_proj", "down_proj")), key=lambda p: p.codes))
 
 
-# Ranges of output rows a pooled repack cuts each projection into. Measured on a Xeon 8280 with 16 pool threads at
-# MiMo V2.6 Pro's shapes: an expert's repack takes 4.2 ms whole, 2.1 ms in 2 ranges, 1.3 ms in 4 and 1.3 ms in 6.
-_REPACK_PARTS = 4
-
-
-def _read_repacked(
-    fd: int,
-    buffer: mmap.mmap,
-    size: int,
-    projections: tuple[_StoredProjection, ...],
-    repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
-    planes: Mapping[str, torch.Tensor],
-    pool: Optional[Executor] = None,
-) -> None:
-    """Reads a validated payload of ``size`` bytes from ``fd`` into ``buffer`` and writes ``prepare_expert``'s six
-    planes of it into ``planes``.
-
-    Each projection is repacked as soon as its codes are read, while the read goes on, so the repack adds little to
-    the read's time. Output rows are written independently: with ``pool``, each projection is cut into
-    ``_REPACK_PARTS`` ranges of them, which run on its threads.
-    """
-    view = memoryview(buffer)
-    intermediate = planes["w13_low2"].shape[0] // 2
-    targets = {
-        name: (planes["w13_low2"][rows], planes["w13_high1"][rows], planes["w13_scales"][rows])
-        for name, rows in (("gate_proj", slice(0, intermediate)), ("up_proj", slice(intermediate, 2 * intermediate)))
-    }
-    targets["down_proj"] = (planes["w2_low2"], planes["w2_high1"], planes["w2_scales"])
-
-    def tensor_at(dtype: torch.dtype, at: int, shape: tuple[int, int]) -> torch.Tensor:
-        return torch.frombuffer(buffer, dtype=dtype, count=math.prod(shape), offset=at).view(shape)
-
-    def write(codes: torch.Tensor, low: torch.Tensor, high: torch.Tensor, rows: slice) -> None:
-        repack(codes[:, rows], low[rows], high[rows])
-
-    parts = 1 if pool is None else _REPACK_PARTS
-    # Every view and range is made before the first is handed out: a torch call gives up the GIL, and between two
-    # reads this thread would wait for it behind the pool's threads while the drive sits idle.
-    handouts = []
-    for projection in projections:
-        low, high, _ = targets[projection.name]
-        codes = tensor_at(torch.int32, projection.codes, projection.codes_shape)
-        ranges = [slice(part * len(low) // parts, (part + 1) * len(low) // parts) for part in range(parts)]
-        handouts.append((projection.codes + codes.numel() * codes.element_size(), codes, low, high, ranges))
-    pending = []
-    read = 0
-    try:
-        # In the file's order, so that each projection's codes are whole as early as the drive delivers them.
-        for end, codes, low, high, ranges in handouts:
-            read = _read_until(fd, view, read, end)
-            for rows in ranges:
-                if pool is None:
-                    write(codes, low, high, rows)
-                else:
-                    pending.append(pool.submit(write, codes, low, high, rows))
-        _read_until(fd, view, read, size)
-        for projection in projections:
-            scales = tensor_at(torch.float16, projection.scales, projection.scales_shape)
-            targets[projection.name][2].copy_(scales.t())
-    finally:
-        # Also when a read fails: the pooled ranges read ``buffer``, which this thread uses again.
-        wait(pending)
-    for job in pending:
-        job.result()
+# The projections' numbers in the native reload's layout (moe_ffi.cpp, GptqInt3Moe.reload).
+_PROJECTION_ROWS = {"gate_proj": 0, "up_proj": 1, "down_proj": 2}
 
 
 class ExportedExperts:
@@ -335,13 +270,15 @@ class ExportedExperts:
         *,
         expected_manifest_sha256: str,
         repack: Optional[Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]] = None,
-        repack_pool: Optional[Executor] = None,
+        reload: Optional[Callable[..., None]] = None,
+        repack_workers: int = 0,
     ):
         self.root = Path(root).resolve()
         self.repack = repack
-        # Repacks a reloaded expert's projections, in ranges of rows, while the loading thread reads on
-        # (``load_into``). Its threads must not be the ones that call ``load_into``: a caller waits for them.
-        self.repack_pool = repack_pool
+        # ``GptqInt3Moe.reload``: reads a validated payload and writes a slot's planes from it (``load_into``), with
+        # ``repack_workers`` of its threads repacking beside the reading one; 0 keeps a reload on the calling thread.
+        self.reload = reload
+        self.repack_workers = repack_workers
         raw = self._read("export-manifest.json")
         if hashlib.sha256(raw).hexdigest() != expected_manifest_sha256:
             raise ValueError("export manifest SHA mismatch")
@@ -429,21 +366,18 @@ class ExportedExperts:
         """
         relative = f"experts/layer-{layer:02d}/expert-{expert:03d}/weights.safetensors"
         validated = self._validated.get(relative)
-        repack = self.repack
-        if repack is not None and validated is not None:
-            if self._reload_into(validated, repack, planes):
+        reload = self.reload
+        if reload is not None and validated is not None:
+            if self._reload_into(validated, reload, planes):
                 return
         row = self.load(layer, expert)
         for name in SLAB_NAMES:
             planes[name].copy_(row[name])
 
     def _reload_into(
-        self,
-        validated: _ValidatedPayload,
-        repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
-        planes: Mapping[str, torch.Tensor],
+        self, validated: _ValidatedPayload, reload: Callable[..., None], planes: Mapping[str, torch.Tensor]
     ) -> bool:
-        """Repacks a validated payload into ``planes`` while reading it through this thread's reused buffer.
+        """Has ``reload`` read a validated payload through this thread's reused buffer and write ``planes`` from it.
 
         False, with ``planes`` untouched, when the file is no longer the validated one.
         """
@@ -453,7 +387,18 @@ class ExportedExperts:
                 return False
             # The identity holds the size, which ``load`` checked against the manifest's.
             size = validated.identity[2]
-            _read_repacked(fd, self._buffer(size), size, validated.projections, repack, planes, self.repack_pool)
+            layout = torch.tensor(
+                [(_PROJECTION_ROWS[p.name], p.codes, *p.codes_shape, p.scales) for p in validated.projections],
+                dtype=torch.int64,
+            )
+            reload(
+                fd,
+                size,
+                torch.frombuffer(self._buffer(size), dtype=torch.uint8),
+                layout,
+                *(planes[name] for name in SLAB_NAMES),
+                self.repack_workers,
+            )
             return True
         finally:
             os.close(fd)

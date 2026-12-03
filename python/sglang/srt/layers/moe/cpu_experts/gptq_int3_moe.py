@@ -99,8 +99,8 @@ class GptqInt3Runtime:
             root,
             expected_manifest_sha256=manifest_sha256,
             repack=self.native.adapt,
-            # A pool of its own: a loading thread of ``pool`` waits for the two projections it hands over.
-            repack_pool=ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-repack"),
+            reload=self.native.reload,
+            repack_workers=load_threads,
         )
         self.max_rows = int(self.native.max_rows())
         self.max_routes = int(self.native.max_routes())
