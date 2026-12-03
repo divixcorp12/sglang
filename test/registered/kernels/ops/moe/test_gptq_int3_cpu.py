@@ -396,7 +396,8 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
     write exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Expert 0
     is reloaded after expert 1 went through the reader's buffer, and "at_submit" runs each repack range the moment it is
     handed out: a range handed out before its codes are read repacks expert 1's. With "threads", ranges of a
-    projection's rows are written by different threads and the planes must be whole on return."""
+    projection's rows are written by different threads and the planes must be whole on return. The two files keep their
+    tensors at different offsets, and a reload must take its own file's."""
     if not NATIVE:
         pytest.skip("requires x86-64 Linux and a C++20 compiler")
     from concurrent.futures import Executor, Future
@@ -420,7 +421,9 @@ def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(
                 prefix + n + "." + f: t
                 for n, p in zip(("gate_proj", "up_proj", "down_proj"), canonical)
                 for f, t in p.items()
-            }
+            },
+            # The export's headers differ in length too: a tensor is not at the same offset in every file.
+            metadata={"pad": "x" * (8 * expert)},
         )
         relative = f"experts/layer-01/expert-{expert:03d}/weights.safetensors"
         target = tmp_path / relative

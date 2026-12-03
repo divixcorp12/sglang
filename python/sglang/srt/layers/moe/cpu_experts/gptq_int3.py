@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.layers.moe.cpu_experts.trait import CpuExpertLayerSpec
@@ -158,9 +159,6 @@ def prepare_expert(
     )
 
 
-_SAFETENSORS_DTYPES = {"I32": torch.int32, "F16": torch.float16}
-
-
 _PAGE_BYTES = 4096
 
 
@@ -216,25 +214,45 @@ def _read_whole(path: Path, buffer: mmap.mmap) -> tuple[int, tuple[int, int, int
         os.close(fd)
 
 
+class _StoredProjection(msgspec.Struct, frozen=True):
+    """Where a payload keeps one projection's tensors, as byte offsets into the file."""
 
-def _safetensors_views(buffer: mmap.mmap, size: int) -> dict[str, torch.Tensor]:
-    """A safetensors payload in ``buffer[:size]`` as tensors viewing the buffer, nothing copied."""
-    (header_size,) = struct.unpack_from("<Q", buffer, 0)
+    name: str
+    codes: int
+    # [in_features // 32 * 3, out_features], int32 words.
+    codes_shape: tuple[int, int]
+    scales: int
+    # [in_features // 128, out_features], float16.
+    scales_shape: tuple[int, int]
+
+
+class _ValidatedPayload(msgspec.Struct, frozen=True):
+    """A payload that passed every check of ``ExportedExperts.load``, as a reload of it needs it."""
+
+    path: Path
+    # (device, inode, size, mtime) of the file that was checked.
+    identity: tuple[int, int, int, int]
+    # In the file's order.
+    projections: tuple[_StoredProjection, ...]
+
+
+def _stored_projections(raw: bytes, prefix: str) -> tuple[_StoredProjection, ...]:
+    """Where a safetensors payload keeps the three projections named under ``prefix``, in the file's order."""
+    (header_size,) = struct.unpack_from("<Q", raw, 0)
     base = 8 + header_size
-    if base > size:
-        raise ValueError("safetensors header exceeds the payload")
-    header = json.loads(bytes(buffer[8:base]))
-    header.pop("__metadata__", None)
-    views = {}
-    for name, info in header.items():
-        dtype = _SAFETENSORS_DTYPES[info["dtype"]]
-        begin, end = info["data_offsets"]
-        count = math.prod(info["shape"])
-        if end - begin != count * dtype.itemsize or not 0 <= begin <= end <= size - base:
-            raise ValueError(f"safetensors entry {name} does not fit its payload")
-        views[name] = torch.frombuffer(buffer, dtype=dtype, count=count, offset=base + begin).view(info["shape"])
-    return views
+    header = json.loads(raw[8:base])
 
+    def stored(name: str) -> _StoredProjection:
+        codes, scales = header[prefix + name + ".qweight"], header[prefix + name + ".scales"]
+        return _StoredProjection(
+            name=name,
+            codes=base + codes["data_offsets"][0],
+            codes_shape=tuple(codes["shape"]),
+            scales=base + scales["data_offsets"][0],
+            scales_shape=tuple(scales["shape"]),
+        )
+
+    return tuple(sorted((stored(name) for name in ("gate_proj", "up_proj", "down_proj")), key=lambda p: p.codes))
 
 
 # Ranges of output rows a pooled repack cuts each projection into. Measured on a Xeon 8280 with 16 pool threads at
@@ -246,13 +264,12 @@ def _read_repacked(
     fd: int,
     buffer: mmap.mmap,
     size: int,
+    projections: tuple[_StoredProjection, ...],
     repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
-    layer: int,
-    expert: int,
     planes: Mapping[str, torch.Tensor],
     pool: Optional[Executor] = None,
 ) -> None:
-    """Reads a checked payload of ``size`` bytes from ``fd`` into ``buffer`` and writes ``prepare_expert``'s six
+    """Reads a validated payload of ``size`` bytes from ``fd`` into ``buffer`` and writes ``prepare_expert``'s six
     planes of it into ``planes``.
 
     Each projection is repacked as soon as its codes are read, while the read goes on, so the repack adds little to
@@ -260,31 +277,28 @@ def _read_repacked(
     ``_REPACK_PARTS`` ranges of them, which run on its threads.
     """
     view = memoryview(buffer)
-    read = _read_until(fd, view, 0, min(size, _PAGE_BYTES))
-    (header_size,) = struct.unpack_from("<Q", buffer, 0)
-    read = _read_until(fd, view, read, min(size, 8 + header_size))
-    tensors = _safetensors_views(buffer, size)
-    # A tensor's bytes end in the file where its view ends in ``buffer``, which holds the file from its first byte.
-    origin = torch.frombuffer(buffer, dtype=torch.uint8, count=1).data_ptr()
-    prefix = f"model.layers.{layer}.mlp.experts.{expert}."
     intermediate = planes["w13_low2"].shape[0] // 2
-    targets = [
-        (name, planes["w13_low2"][rows], planes["w13_high1"][rows], planes["w13_scales"][rows])
+    targets = {
+        name: (planes["w13_low2"][rows], planes["w13_high1"][rows], planes["w13_scales"][rows])
         for name, rows in (("gate_proj", slice(0, intermediate)), ("up_proj", slice(intermediate, 2 * intermediate)))
-    ]
-    targets.append(("down_proj", planes["w2_low2"], planes["w2_high1"], planes["w2_scales"]))
+    }
+    targets["down_proj"] = (planes["w2_low2"], planes["w2_high1"], planes["w2_scales"])
+
+    def tensor_at(dtype: torch.dtype, at: int, shape: tuple[int, int]) -> torch.Tensor:
+        return torch.frombuffer(buffer, dtype=dtype, count=math.prod(shape), offset=at).view(shape)
 
     def write(codes: torch.Tensor, low: torch.Tensor, high: torch.Tensor, rows: slice) -> None:
         repack(codes[:, rows], low[rows], high[rows])
 
     parts = 1 if pool is None else _REPACK_PARTS
     pending = []
-    # In the file's order, so that each projection's codes are whole as early as the drive delivers them.
-    targets.sort(key=lambda target: tensors[prefix + target[0] + ".qweight"].data_ptr())
+    read = 0
     try:
-        for name, low, high, _ in targets:
-            codes = tensors[prefix + name + ".qweight"]
-            read = _read_until(fd, view, read, codes.data_ptr() - origin + codes.numel() * codes.element_size())
+        # In the file's order, so that each projection's codes are whole as early as the drive delivers them.
+        for projection in projections:
+            low, high, _ = targets[projection.name]
+            codes = tensor_at(torch.int32, projection.codes, projection.codes_shape)
+            read = _read_until(fd, view, read, projection.codes + codes.numel() * codes.element_size())
             for part in range(parts):
                 rows = slice(part * len(low) // parts, (part + 1) * len(low) // parts)
                 if pool is None:
@@ -292,14 +306,14 @@ def _read_repacked(
                 else:
                     pending.append(pool.submit(write, codes, low, high, rows))
         _read_until(fd, view, read, size)
-        for name, _, _, scales in targets:
-            scales.copy_(tensors[prefix + name + ".scales"].t())
+        for projection in projections:
+            scales = tensor_at(torch.float16, projection.scales, projection.scales_shape)
+            targets[projection.name][2].copy_(scales.t())
     finally:
         # Also when a read fails: the pooled ranges read ``buffer``, which this thread uses again.
         wait(pending)
     for job in pending:
         job.result()
-
 
 
 class ExportedExperts:
@@ -340,8 +354,8 @@ class ExportedExperts:
         self.files: dict = manifest["files"]
         # Payloads whose SHA matched, by the identity of the file that was hashed (``_read_identified``).
         self._verified: dict[str, tuple[int, int, int, int]] = {}
-        # Payloads that also passed every policy and shape check of ``load``, by file identity (``load_into``).
-        self._validated: dict[str, tuple[int, int, int, int]] = {}
+        # Payloads that also passed every policy and shape check of ``load``, as ``load_into`` rereads them.
+        self._validated: dict[str, _ValidatedPayload] = {}
         # Each loader thread's reusable read buffer.
         self._buffers = threading.local()
 
@@ -351,15 +365,15 @@ class ExportedExperts:
             raise ValueError("export path escapes root")
         return path.read_bytes()
 
-    def _read_identified(self, relative: str) -> tuple[bytes, tuple[int, int, int, int]]:
-        """The payload and the identity of the file it came from (device, inode, size, mtime), taken from the open file."""
+    def _read_identified(self, relative: str) -> tuple[bytes, Path, tuple[int, int, int, int]]:
+        """The payload, the resolved path of the file it came from and that file's identity (device, inode, size,
+        mtime), taken from the open file."""
         path = (self.root / relative).resolve()
         if self.root not in path.parents:
             raise ValueError("export path escapes root")
         buffer = self._buffer(self.files[relative]["bytes"])
         size, identity = _read_whole(path, buffer)
-        return buffer[:size], identity
-
+        return buffer[:size], path, identity
 
     def load(self, layer: int, expert: int) -> dict[str, torch.Tensor]:
         from safetensors.torch import load
@@ -373,7 +387,7 @@ class ExportedExperts:
             raise ValueError("invalid expert owner")
         relative = f"experts/layer-{layer:02d}/expert-{expert:03d}/weights.safetensors"
         entry = self.files[relative]
-        raw, identity = self._read_identified(relative)
+        raw, path, identity = self._read_identified(relative)
         if len(raw) != entry["bytes"]:
             raise ValueError("expert payload SHA/size mismatch")
         # The SHA (~30 ms per expert) is checked on a file's first read; a cache eviction rereads the same file, which
@@ -396,7 +410,9 @@ class ExportedExperts:
                 for n in names
             )
         )
-        self._validated[relative] = identity
+        self._validated[relative] = _ValidatedPayload(
+            path=path, identity=identity, projections=_stored_projections(raw, prefix)
+        )
         return row
 
     def load_into(self, layer: int, expert: int, planes: Mapping[str, torch.Tensor]) -> None:
@@ -404,13 +420,13 @@ class ExportedExperts:
 
         A payload's first read goes through ``load`` and all of its checks. A later read of the same file (same
         identity, so the same bytes) repacks straight into ``planes`` while it reads (``_reload_into``), without the
-        SHA, the policy checks or intermediate tensors: the bytes are ``load``'s.
+        SHA, the policy checks, the header or intermediate tensors: the bytes are ``load``'s.
         """
         relative = f"experts/layer-{layer:02d}/expert-{expert:03d}/weights.safetensors"
         validated = self._validated.get(relative)
         repack = self.repack
         if repack is not None and validated is not None:
-            if self._reload_into(relative, validated, repack, layer, expert, planes):
+            if self._reload_into(validated, repack, planes):
                 return
         row = self.load(layer, expert)
         for name in SLAB_NAMES:
@@ -418,27 +434,21 @@ class ExportedExperts:
 
     def _reload_into(
         self,
-        relative: str,
-        validated: tuple[int, int, int, int],
+        validated: _ValidatedPayload,
         repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
-        layer: int,
-        expert: int,
         planes: Mapping[str, torch.Tensor],
     ) -> bool:
         """Repacks a validated payload into ``planes`` while reading it through this thread's reused buffer.
 
         False, with ``planes`` untouched, when the file is no longer the validated one.
         """
-        path = (self.root / relative).resolve()
-        if self.root not in path.parents:
-            raise ValueError("export path escapes root")
-        fd = _open_direct(path)
+        fd = _open_direct(validated.path)
         try:
-            if _identity(os.fstat(fd)) != validated:
+            if _identity(os.fstat(fd)) != validated.identity:
                 return False
             # The identity holds the size, which ``load`` checked against the manifest's.
-            size = validated[2]
-            _read_repacked(fd, self._buffer(size), size, repack, layer, expert, planes, self.repack_pool)
+            size = validated.identity[2]
+            _read_repacked(fd, self._buffer(size), size, validated.projections, repack, planes, self.repack_pool)
             return True
         finally:
             os.close(fd)
