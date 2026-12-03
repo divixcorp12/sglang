@@ -27,9 +27,10 @@ namespace {
 namespace ce = ::sglang::cpu_experts;
 using K = GptqInt3CpuKernel;
 
-void check_cpu(const tvm::ffi::TensorView& t, const char* name, int64_t ndim, DLDataTypeCode code, int bits) {
+void check_cpu(const tvm::ffi::TensorView& t, const char* name, int64_t ndim, DLDataTypeCode code, int bits,
+               bool contiguous = true) {
   if (t.device().device_type != kDLCPU || t.ndim() != ndim || t.dtype().code != code || t.dtype().bits != bits ||
-      !t.IsContiguous())
+      (contiguous && !t.IsContiguous()))
     throw std::invalid_argument(std::string("GPTQ INT3 MoE: invalid ") + name);
 }
 
@@ -179,13 +180,18 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
 
   /// The lossless adapter's bit repacking (cpu_experts/gptq_int3.py prepare_projection): canonical qweight int32
   /// [K/32*3, N], each column a 3-bit code stream, into low2 uint8 [N, K/4] and high1 uint8 [N, K/8] planes.
+  /// `qweight` may be a range of a wider tensor's columns, with the planes' rows of that range: columns are repacked
+  /// independently, so threads can share one projection.
   void adapt(const tvm::ffi::TensorView qweight, const tvm::ffi::TensorView low, const tvm::ffi::TensorView high) {
-    check_cpu(qweight, "qweight", 2, kDLInt, 32);
+    check_cpu(qweight, "qweight", 2, kDLInt, 32, false);
     check_cpu(low, "low2 plane", 2, kDLUInt, 8);
     check_cpu(high, "high1 plane", 2, kDLUInt, 8);
     const int64_t n = qweight.size(1), k = qweight.size(0) / 3 * 32;
+    // Elements between two rows of qweight: a range of columns keeps the wider tensor's.
+    const bool whole = qweight.IsContiguous();
+    const int64_t step = whole ? n : qweight.stride(0);
     if (qweight.size(0) % 3 || k % 128 || low.size(0) != n || low.size(1) != k / 4 || high.size(0) != n ||
-        high.size(1) != k / 8)
+        high.size(1) != k / 8 || step < n || (!whole && qweight.stride(1) != 1))
       throw std::invalid_argument("GPTQ INT3 MoE: inconsistent adapter shapes");
     const auto* q = static_cast<const uint32_t*>(qweight.data_ptr());
     auto* lo = static_cast<uint8_t*>(low.data_ptr());
@@ -202,17 +208,18 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     for (int64_t c0 = 0; c0 < n; c0 += cols) {
       const int64_t c1 = std::min(n, c0 + cols), c2 = std::min(n, c1 + cols);
       for (int64_t g = 0; g < k / 32; ++g) {
-        const uint32_t* r0 = q + 3 * g * n;
+        const uint32_t* r0 = q + 3 * g * step;
         // The next block's stretch of these three rows: a block reads 3 * k / 32 short stretches, more streams than
         // the hardware prefetcher follows.
         for (int r = 0; r < 3 && c1 < c2; ++r) {
-          for (int64_t c = c1; c < c2; c += 16) _mm_prefetch(reinterpret_cast<const char*>(r0 + r * n + c), _MM_HINT_T1);
-          _mm_prefetch(reinterpret_cast<const char*>(r0 + r * n + c2 - 1), _MM_HINT_T1);
+          for (int64_t c = c1; c < c2; c += 16)
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + r * step + c), _MM_HINT_T1);
+          _mm_prefetch(reinterpret_cast<const char*>(r0 + r * step + c2 - 1), _MM_HINT_T1);
         }
         for (int64_t col = c0; col < c1; ++col) {
           uint64_t l;
           uint32_t h;
-          split_codes(uint64_t{r0[col]} | (uint64_t{r0[n + col]} << 32), r0[2 * n + col], l, h);
+          split_codes(uint64_t{r0[col]} | (uint64_t{r0[step + col]} << 32), r0[2 * step + col], l, h);
           uint8_t* low_row = staged ? stage + (col - c0) * row_bytes : lo + col * low_bytes;
           uint8_t* high_row = staged ? stage + (col - c0) * row_bytes + low_bytes : hi + col * high_bytes;
           // Little-endian: low byte b holds codes 4b..4b+3, high byte b codes 8b..8b+7, lowest bits first.

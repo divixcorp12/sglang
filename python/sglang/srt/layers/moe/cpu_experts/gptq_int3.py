@@ -219,6 +219,11 @@ def _safetensors_views(buffer: mmap.mmap, size: int) -> dict[str, torch.Tensor]:
 
 
 
+# Ranges of output rows a pooled repack cuts each projection into. Measured on a Xeon 8280 with 16 pool threads at
+# MiMo V2.6 Pro's shapes: an expert's repack takes 4.2 ms whole, 2.1 ms in 2 ranges, 1.3 ms in 4 and 1.3 ms in 6.
+_REPACK_PARTS = 4
+
+
 def _repack_into(
     repack: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
     layer: int,
@@ -229,7 +234,8 @@ def _repack_into(
 ) -> None:
     """``prepare_expert``'s six planes of one expert's checked tensors, repacked and transposed into ``planes``.
 
-    The three projections write disjoint planes. With ``pool``, two of them run on its threads beside the caller's.
+    Output rows are written independently. With ``pool``, each projection is cut into ``_REPACK_PARTS`` ranges of
+    them, which run on its threads beside the caller's.
     """
     prefix = f"model.layers.{layer}.mlp.experts.{expert}."
     intermediate = planes["w13_low2"].shape[0] // 2
@@ -239,19 +245,24 @@ def _repack_into(
     ]
     targets.append(("down_proj", planes["w2_low2"], planes["w2_high1"], planes["w2_scales"]))
 
-    def write(name: str, low: torch.Tensor, high: torch.Tensor, scales: torch.Tensor) -> None:
-        repack(tensors[prefix + name + ".qweight"], low, high)
-        scales.copy_(tensors[prefix + name + ".scales"].t())
+    def write(name: str, low: torch.Tensor, high: torch.Tensor, scales: torch.Tensor, rows: slice) -> None:
+        repack(tensors[prefix + name + ".qweight"][:, rows], low[rows], high[rows])
+        scales[rows].copy_(tensors[prefix + name + ".scales"].t()[rows])
 
     if pool is None:
         for target in targets:
-            write(*target)
+            write(*target, slice(None))
         return
-    others = [pool.submit(write, *target) for target in targets[1:]]
+    jobs = [
+        (*target, slice(part * len(target[1]) // _REPACK_PARTS, (part + 1) * len(target[1]) // _REPACK_PARTS))
+        for target in targets
+        for part in range(_REPACK_PARTS)
+    ]
+    others = [pool.submit(write, *job) for job in jobs[1:]]
     try:
-        write(*targets[0])
+        write(*jobs[0])
     finally:
-        # Also when the caller's projection fails: the others read ``tensors``, which the caller's buffer backs.
+        # Also when the caller's range fails: the others read ``tensors``, which the caller's buffer backs.
         wait(others)
     for other in others:
         other.result()

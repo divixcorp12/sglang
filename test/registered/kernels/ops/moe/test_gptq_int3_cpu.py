@@ -393,8 +393,8 @@ def test_export_reader_binds_manifest_payload_and_owner(tmp_path, bad):
 @pytest.mark.parametrize("pooled", [False, True])
 def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, pooled):
     """A validated file's reload repacks straight into a cache slot, skipping the SHA and checks: it must write
-    exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Pooled, the
-    three projections are written by different threads and the planes must be whole on return."""
+    exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Pooled, ranges
+    of each projection's rows are written by different threads and the planes must be whole on return."""
     if not NATIVE:
         pytest.skip("requires x86-64 Linux and a C++20 compiler")
     from safetensors.torch import save
