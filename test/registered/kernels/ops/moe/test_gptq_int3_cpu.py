@@ -210,7 +210,6 @@ def stand_in_runtime(*, slots, forward, load_into, record_loads=lambda count, se
         native=SimpleNamespace(forward=call, land=land),
         reader=SimpleNamespace(load_into=load_into),
         pool=ThreadPoolExecutor(max_workers=4),
-        pending_pin=None,
         no_late=torch.empty(0, dtype=torch.uint8),
         next_ticket=itertools.count(1).__next__,
         record_loads=record_loads,
@@ -657,28 +656,6 @@ def test_a_failed_load_fails_its_call_and_leaves_the_expert_out_of_the_cache(mon
     broken.clear()
     out = experts(x, SimpleNamespace(topk_ids=ids, topk_weights=weights))
     torch.testing.assert_close(out, 0.125 * (ids + 1).sum() * x)
-
-
-def test_a_loader_pool_thread_does_not_inherit_the_one_core_of_the_thread_that_starts_it():
-    """An executor starts its threads from the thread that submits to it. With the scheduler thread pinned to one core
-    (SGLANG_ENABLE_GPTQ_INT3_SCHEDULER_PIN), the loaders it starts at the first miss must still run on the server's
-    CPUs: confined to the scheduler's core, they would share it with the kernel call they load for."""
-    if platform.system() != "Linux":
-        pytest.skip("needs sched_setaffinity")
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-
-    allowed = os.sched_getaffinity(0)
-    if len(allowed) < 2:
-        pytest.skip("needs two CPUs")
-    pool = gptq_int3_moe._pool(1, "test-load", frozenset(allowed))
-    try:
-        os.sched_setaffinity(0, {min(allowed)})
-        seen = pool.submit(os.sched_getaffinity, 0).result()
-    finally:
-        os.sched_setaffinity(0, allowed)
-        pool.shutdown()
-    assert seen == allowed
-
 
 
 
