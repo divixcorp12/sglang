@@ -92,18 +92,16 @@ uint8_t* stage_buffer(size_t bytes) {
 struct GptqInt3MoeObj : public tvm::ffi::Object {
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("sgl.GptqInt3Moe", GptqInt3MoeObj, tvm::ffi::Object);
 
-  /// cores int32 [n]: worker i on cores[i] for i >= 1, and worker 0, the calling scheduler thread, takes no tasks; empty:
-  /// unpinned, every worker working. The caller keeps its own affinity: torch's intra-op threads inherit its mask, and
-  /// the Team would leave it one core.
+  /// cores int32 [n]: worker i on cores[i]; empty: unpinned. Worker 0 is the calling scheduler thread: `forward` holds
+  /// it on cores[0] for the call only. Between calls it has its own affinity, which the threads it starts inherit
+  /// (torch's intra-op threads, loader pools); the Team would leave it one core.
   GptqInt3MoeObj(int64_t threads, const tvm::ffi::TensorView cores)
       : caller_affinity_(current_affinity()),
         cores_(core_list(cores)),
         team_(std::make_unique<ce::Team>(std::span<const int>(cores_), static_cast<int>(threads), &K::warm, 0,
                                          "int3-moe")),
-        // A pinned team leaves its unpinned caller out of the work: its share ran wherever the OS put it.
-        runner_(std::make_unique<ce::JobRunner<K>>(*team_, cores_.empty())) {
-    if (!cores_.empty() && pthread_setaffinity_np(pthread_self(), sizeof(caller_affinity_), &caller_affinity_) != 0)
-      throw std::runtime_error("GPTQ INT3 MoE: cannot restore the calling thread's affinity");
+        runner_(std::make_unique<ce::JobRunner<K>>(*team_)) {
+    if (!cores_.empty()) set_affinity(caller_affinity_);
   }
 
   ~GptqInt3MoeObj() {
@@ -149,7 +147,18 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     call.weights = static_cast<const float*>(weights.data_ptr());
     call.out = static_cast<float*>(out.data_ptr());
     call.out_mode = ce::OutMode::kOverwrite;
-    runner_->run(layer, call);
+    if (cores_.empty()) return runner_->run(layer, call);
+    // The caller's share of the job runs on its own core, not wherever the OS has the scheduler thread: usually the
+    // hyperthread sibling of a worker. The mask it had comes back with the call, also when the job throws.
+    const cpu_set_t before = current_affinity();
+    if (!ce::pin_thread(cores_[0])) throw std::runtime_error("GPTQ INT3 MoE: cannot pin the calling thread to its core");
+    try {
+      runner_->run(layer, call);
+    } catch (...) {
+      set_affinity(before);
+      throw;
+    }
+    set_affinity(before);
   }
 
   /// The lossless adapter's bit repacking (cpu_experts/gptq_int3.py prepare_projection): canonical qweight int32
@@ -222,6 +231,11 @@ struct GptqInt3MoeObj : public tvm::ffi::Object {
     if (pthread_getaffinity_np(pthread_self(), sizeof(set), &set) != 0)
       throw std::runtime_error("GPTQ INT3 MoE: cannot read the calling thread's affinity");
     return set;
+  }
+
+  static void set_affinity(const cpu_set_t& set) {
+    if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0)
+      throw std::runtime_error("GPTQ INT3 MoE: cannot set the calling thread's affinity");
   }
 
   cpu_set_t caller_affinity_;

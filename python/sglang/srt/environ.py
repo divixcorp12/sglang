@@ -376,7 +376,9 @@ class Envs:
     # CPU expert worker threads, including the calling thread.
     SGLANG_GPTQ_INT3_THREADS = EnvInt(16)
     # Cores for those workers in order, as a cpulist ("1-27,28-51"). The first entry is worker 0's, the calling
-    # scheduler thread, which stays unpinned. Empty: unpinned. It must name at least SGLANG_GPTQ_INT3_THREADS cores.
+    # scheduler thread: it is held there while a call runs and has its own affinity between calls. Keep that core in
+    # the server's CPU mask, or the thread moves twice per call. Empty: unpinned. It must name at least
+    # SGLANG_GPTQ_INT3_THREADS cores.
     SGLANG_GPTQ_INT3_CORES = EnvStr("")
     # Threads that read, verify and adapt missing experts.
     SGLANG_GPTQ_INT3_LOAD_THREADS = EnvInt(16)

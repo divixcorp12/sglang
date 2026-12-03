@@ -483,6 +483,45 @@ def test_routes_of_one_expert_share_decodes_without_changing_any_bit(native):
     torch.testing.assert_close(batch, reference(decoded, x, slots, weights), atol=2e-6, rtol=0.003)
 
 
+def test_a_pinned_team_holds_its_caller_on_the_first_core_for_the_call_only():
+    """The calling thread runs its share of a pinned team's job on the team's first core. It must have its own affinity
+    back when the call returns: threads it starts later inherit that mask, and one left at a single core would confine
+    every loader and torch thread to it."""
+    if not NATIVE:
+        pytest.skip("requires x86-64 Linux and a C++20 compiler")
+    from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
+
+    allowed = os.sched_getaffinity(0)
+    if len(allowed) < 3:
+        pytest.skip("needs three CPUs")
+    away, *cores = sorted(allowed)[:3]
+    _, decoded, slab, x, slots, weights = fixture()
+    spec = GptqInt3CpuTrait(0).layer_spec(slab, 2)
+    native = gptq_int3_moe_type()(2, torch.tensor(cores, dtype=torch.int32))
+    out = torch.zeros((3, 256))
+    try:
+        # Leaves the thread on `away` and free to run anywhere: only the call can put it on the team's first core.
+        os.sched_setaffinity(0, {away})
+        os.sched_setaffinity(0, allowed)
+        native.forward(
+            spec.hidden,
+            spec.intermediate,
+            spec.capacity,
+            0.0,
+            torch.tensor([p for p, _ in spec.slabs], dtype=torch.int64),
+            torch.tensor([b for _, b in spec.slabs], dtype=torch.int64),
+            x,
+            slots,
+            weights,
+            out,
+        )
+        cpu = C.CDLL(None).sched_getcpu()
+        assert os.sched_getaffinity(0) == allowed
+    finally:
+        os.sched_setaffinity(0, allowed)
+    assert cpu == cores[0]
+    torch.testing.assert_close(out, reference(decoded, x, slots, weights), atol=2e-6, rtol=0.003)
+
 
 @pytest.mark.parametrize(
     "bad",
