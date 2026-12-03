@@ -380,6 +380,9 @@ class Envs:
     # the server's CPU mask, or the thread moves twice per call. Empty: unpinned. It must name at least
     # SGLANG_GPTQ_INT3_THREADS cores.
     SGLANG_GPTQ_INT3_CORES = EnvStr("")
+    # The scheduler thread stays on that first core from its first expert call on, instead of only while a call runs.
+    # A thread it starts later inherits the one core unless it sets its own affinity, as the expert loader pools do.
+    SGLANG_ENABLE_GPTQ_INT3_SCHEDULER_PIN = EnvBool(False)
     # Threads that read, verify and adapt missing experts.
     SGLANG_GPTQ_INT3_LOAD_THREADS = EnvInt(16)
     # Background threads that check every expert file once at startup (SHA and policy), so a decode-time miss

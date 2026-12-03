@@ -15,6 +15,7 @@ a verify step reaches these layers as one call of a few rows.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -71,6 +72,17 @@ def _slab_shapes(hidden: int, intermediate: int) -> dict[str, tuple[tuple[int, i
     )
 
 
+def _pool(threads: int, name: str, cpus: frozenset[int]) -> ThreadPoolExecutor:
+    """A pool whose threads run on ``cpus``.
+
+    An executor starts its threads from whichever thread submits to it, and they inherit that thread's affinity: under
+    a scheduler thread pinned to one core, every loader would share that core with it.
+    """
+    return ThreadPoolExecutor(
+        max_workers=threads, thread_name_prefix=name, initializer=os.sched_setaffinity, initargs=(0, cpus)
+    )
+
+
 class GptqInt3Runtime:
     """Process-wide state: the verified export reader, the native Team and the loader pool."""
 
@@ -85,6 +97,7 @@ class GptqInt3Runtime:
         verify_threads: int,
         preload: bool,
         experts_per_layer: int,
+        pin_scheduler: bool,
     ):
         from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
 
@@ -93,14 +106,19 @@ class GptqInt3Runtime:
             raise ValueError("SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER must hold at least one token's 8 routes")
         if cores and len(cores) < threads:
             raise ValueError(f"SGLANG_GPTQ_INT3_CORES names {len(cores)} cores for {threads} threads")
+        if pin_scheduler and not cores:
+            raise ValueError("SGLANG_ENABLE_GPTQ_INT3_SCHEDULER_PIN needs SGLANG_GPTQ_INT3_CORES: its first core")
+        cpus = frozenset(os.sched_getaffinity(0))
         self.native = gptq_int3_moe_type()(threads, torch.tensor(cores[:threads], dtype=torch.int32, device="cpu"))
-        self.pool = ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-load")
+        # The core the first thread to call the experts, the scheduler's, is still to be pinned to. None: no pin.
+        self.pending_pin: Optional[int] = cores[0] if pin_scheduler else None
+        self.pool = _pool(load_threads, "int3-load", cpus)
         self.reader = ExportedExperts(
             root,
             expected_manifest_sha256=manifest_sha256,
             repack=self.native.adapt,
             # A pool of its own: a loading thread of ``pool`` waits for the two projections it hands over.
-            repack_pool=ThreadPoolExecutor(max_workers=load_threads, thread_name_prefix="int3-repack"),
+            repack_pool=_pool(load_threads, "int3-repack", cpus),
         )
         self.max_rows = int(self.native.max_rows())
         self.max_routes = int(self.native.max_routes())
@@ -184,6 +202,12 @@ class GptqInt3Runtime:
     
 
 
+    def pin_caller(self) -> None:
+        """Leaves the calling thread on ``pending_pin``, the team's first core, for the rest of the process."""
+        os.sched_setaffinity(0, {self.pending_pin})
+        logger.info("GPTQ INT3 CPU experts: the scheduler thread stays on core %d", self.pending_pin)
+        self.pending_pin = None
+
     def next_ticket(self) -> int:
         """A landing's gate value for the native call: 32 bits, never 0 and never the one before it."""
         self._ticket = self._ticket % 0xFFFFFFFF + 1
@@ -265,6 +289,7 @@ def gptq_int3_runtime(config: Any) -> GptqInt3Runtime:
             verify_threads=envs.SGLANG_GPTQ_INT3_VERIFY_THREADS.get(),
             preload=envs.SGLANG_ENABLE_GPTQ_INT3_PRELOAD.get(),
             experts_per_layer=envs.SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER.get(),
+            pin_scheduler=envs.SGLANG_ENABLE_GPTQ_INT3_SCHEDULER_PIN.get(),
         )
     return _RUNTIME
 
@@ -430,6 +455,8 @@ class GptqInt3CpuExperts(nn.Module):
         rows = hidden_states.shape[0]
         if rows == 0:
             return torch.zeros_like(hidden_states)
+        if self.runtime.pending_pin is not None:
+            self.runtime.pin_caller()
         entered = time.perf_counter()
         # The first copy to the host waits for everything the device still has queued for this layer.
         x = hidden_states.to(device="cpu", dtype=torch.float16).contiguous()
