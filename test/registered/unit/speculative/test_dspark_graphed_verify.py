@@ -151,7 +151,7 @@ def _draft(name):
 
 def test_an_exl3_draft_captures_unless_disabled():
     assert draft_graph_allowed(_draft("exl3"))
-    with envs.SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH.override(True):
+    with envs.SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH.override(True):
         assert not draft_graph_allowed(_draft("exl3"))
         assert draft_graph_allowed(_draft("fp8"))
     assert draft_graph_allowed(_draft("fp8"))
@@ -205,7 +205,10 @@ def test_init_cuda_graphs_prepares_a_disabled_exl3_draft_and_keeps_it_eager(monk
 
     log = []
     monkeypatch.setattr(draft_moe, "prepare_dspark_draft_graph", lambda model: log.append("prepare") or 3)
-    with envs.SGLANG_DSPARK_FOLDED_PROPOSAL.override(False), envs.SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH.override(True):
+    with (
+        envs.SGLANG_DSPARK_FOLDED_PROPOSAL.override(False),
+        envs.SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH.override(True),
+    ):
         _worker(monkeypatch, _draft("exl3"), log).init_cuda_graphs()
     assert log == ["prepare", ("capture", False)]
 

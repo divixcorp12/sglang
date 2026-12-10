@@ -6,7 +6,7 @@ Three arms, one Engine each through trace_corpus.py, the same sessions, the hybr
   reverify  graphed, with every verify re-run eagerly (SGLANG_TEST_DSPARK_FORCE_REVERIFY): its text must equal eager's.
 Two more arms, the draft in the decode graph (plan 2026-10-05-dsv41-dspark-graph-draft-graph Task 7), both graphed at W
 miss lanes with the draft's CPU experts on:
-  draft-eager  the draft's MoE eager (SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH=1);
+  draft-eager  the draft's MoE eager (SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH=1);
   draft-graph  the draft captured in its own graph; its text is compared with draft-eager's.
 Run on divix01 from a worktree at the pushed branch, holding rowimg-disk.lock then cc-gpu.lock:
   python analysis/dsv41-drive/dspark/graphed_verify.py OUTDIR [ARM ...]
@@ -47,7 +47,7 @@ D23_ARMS = {
     "eager": ({**COMMON, **ARMS["hybrid"]}, False),
     "graphed": ({**GRAPHED, **ARMS["hybrid"]}, True),
     "reverify": ({**GRAPHED, **ARMS["hybrid"], "SGLANG_TEST_DSPARK_FORCE_REVERIFY": "1"}, True),
-    "draft-eager": ({**GRAPHED, **ARMS["hybrid"], "SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH": "1"}, True),
+    "draft-eager": ({**GRAPHED, **ARMS["hybrid"], "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH": "1"}, True),
     "draft-graph": ({**GRAPHED, **ARMS["hybrid"]}, True),
 }
 # The draft arms also dump the draft's GPU time, and read the draft CPU thread's close-time counters from the log.

@@ -627,6 +627,9 @@ class Envs:
     SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_THREADS = EnvInt(0)
     # The draft experts kept on the GPU, per stage; empty keeps none: every routed draft expert runs on the CPU.
     SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH = EnvStr("")
+    # Keeps an EXL3 DSpark draft eager (no decode graph); the draft MoE then runs the same graph-safe path eagerly.
+    # For A/B only.
+    SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH = EnvBool(False)
     # JSON object -> TraceConfig (diagnostics and captures, all off by default). Nested objects: predictor_capture,
     # job, draft_trigger, cpu_worker, preforward_readiness, route.
     SGLANG_EXPERT_STREAM_TRACE = EnvStr("")
@@ -2114,17 +2117,10 @@ class Envs:
     SGLANG_DSV41_ENGRAM_VERIFY_IN_GRAPH = EnvBool(True)
 
     # DeepSeek-V4.1 EXL3 routed experts are streamed from disk by the expert engine; every streaming knob is a
-    # SGLANG_EXPERT_STREAM_* name in the "Expert streaming engine" sections. The names below are the DSV4.1 profile's.
-    # Trace runs: a path prefix for one JSON line per request per DSpark verify step with the draft's top-1/top-2
-    # probability at each draft position (speculative/dspark_components/dspark_draft_top_prob_log.py); recomputes the
-    # draft's step logits, one extra LM-head pass per verify. Empty: nothing is computed or written.
-    SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH = EnvStr("")
+    # SGLANG_EXPERT_STREAM_* name in the "Expert streaming engine" sections.
     # Test only: test/manual/dsv41/test_bs1_build_digest.py skips, instead of failing, when nvcc or the GPU arch differs
     # from its golden's (the golden is then stale: re-record it). Off by default.
     SGLANG_TEST_BS1_DIGEST_TOOLCHAIN_ACKNOWLEDGED = EnvBool(False)
-    # Keeps an EXL3 DSpark draft eager (no decode graph); the draft MoE then runs the same graph-safe path eagerly.
-    # For A/B only.
-    SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH = EnvBool(False)
 
     # Layer-major prefill (plan 2026-09-27-dsv41-layer-major-prefill-phase1): a request whose uncached prompt suffix is
     # at least this many tokens runs every chunk through a layer before the next layer, so each layer's experts

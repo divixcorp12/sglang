@@ -30,13 +30,8 @@ def test_defaults_match_the_env_declarations():
     )
 
 
-# The DSV41-prefixed knobs that are not Dsv41Config fields: the DSV4.1 profile's own (Dsv41ProfileConfig), and the
-# Engram native-cache size, which its table reads directly.
-PROFILE_OR_DIRECT_KNOBS = {
-    "SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH",
-    "SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH",
-    "SGLANG_DSV41_ENGRAM_NATIVE_CACHE_GIB",
-}
+# The DSV41-prefixed knob that is not a Dsv41Config field: the Engram native-cache size, which its table reads directly.
+DIRECT_KNOBS = {"SGLANG_DSV41_ENGRAM_NATIVE_CACHE_GIB"}
 
 
 def test_one_field_per_knob():
@@ -45,8 +40,8 @@ def test_one_field_per_knob():
         for name in vars(type(envs))
         if name.startswith(("SGLANG_DSV41_", "SGLANG_ENABLE_DSV41_", "SGLANG_TEST_DSV41_"))
     }
-    assert PROFILE_OR_DIRECT_KNOBS <= declared
-    assert len(declared - PROFILE_OR_DIRECT_KNOBS) == len(msgspec.structs.fields(Dsv41Config))
+    assert DIRECT_KNOBS <= declared
+    assert len(declared - DIRECT_KNOBS) == len(msgspec.structs.fields(Dsv41Config))
 
 
 def test_the_config_is_frozen():

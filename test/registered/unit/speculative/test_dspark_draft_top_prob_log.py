@@ -65,10 +65,10 @@ def test_each_verify_of_a_request_gets_its_ordinal(tmp_path):
 
 def test_the_log_exists_only_when_its_path_is_set(tmp_path):
     top_prob_log.reset_for_test()
-    with envs.SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH.override(""):
+    with envs.SGLANG_EXPERT_STREAM_TRACE.override(""):
         assert top_prob_log.get_draft_top_prob_log() is None
     top_prob_log.reset_for_test()
-    with envs.SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH.override(str(tmp_path / "top")):
+    with envs.SGLANG_EXPERT_STREAM_TRACE.override(json.dumps({"draft_top_prob_path": str(tmp_path / "top")})):
         log = top_prob_log.get_draft_top_prob_log()
         assert log is not None and log is top_prob_log.get_draft_top_prob_log()
     top_prob_log.reset_for_test()

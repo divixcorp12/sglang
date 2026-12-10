@@ -749,7 +749,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if not self._hosts_draft:
             return
         # An EXL3 draft captures its decode graphs through its graph-safe MoE (prepare_dspark_draft_graph) unless
-        # SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH keeps it eager; the target keeps its decode graph either way.
+        # SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH keeps it eager; the target keeps its decode graph either way.
         capture_decode_cuda_graph = self._decode_graph_allowed and draft_graph_allowed(self.draft_model)
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,

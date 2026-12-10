@@ -510,12 +510,15 @@ class DraftConfig(_Config):
         "cores": "SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_CORES",
         "threads": "SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_THREADS",
         "resident_path": "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH",
+        "disable_graph": "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH",
     }
 
     cpu_experts: bool = False
     cores: str = ""
     threads: int = 0
     resident_path: str = ""
+    # True keeps an EXL3 draft eager (no decode graph); A/B only.
+    disable_graph: bool = False
 
 
 # --- trace (one JSON env) ---------------------------------------------------------------------------------------
@@ -572,6 +575,9 @@ class TraceConfig(_Config):
     predictor_metrics_file: str = ""
     predictor_capture: PredictorCaptureConfig = msgspec.field(default_factory=PredictorCaptureConfig)
     draft_routes_path: str = ""
+    # A path prefix: one JSON line per request per DSpark verify with the draft's top-1/top-2 probabilities
+    # (dspark_draft_top_prob_log.py); it recomputes the draft's step logits, one extra LM-head pass per verify.
+    draft_top_prob_path: str = ""
     expert_path: str = ""
     router_capture_path: str = ""
     residency_capture: bool = False
@@ -608,25 +614,8 @@ class ExpertStreamConfig(_Config):
 # --- model profiles and formats ---------------------------------------------------------------------------------
 
 
-class Dsv41TraceConfig(_Config):
-    _ENV: ClassVar[dict[str, str]] = {"draft_top_prob_path": "SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH"}
-
-    draft_top_prob_path: str = ""
-
-
 class Dsv41ProfileConfig(_Config):
-    """DSV4.1-only knobs (``Dsv41Profile.Config``)."""
-
-    # False keeps the EXL3 DSpark draft eager (the env is SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH; A/B only).
-    dspark_draft_graph: bool = True
-    trace: Dsv41TraceConfig = msgspec.field(default_factory=Dsv41TraceConfig)
-
-    @classmethod
-    def from_envs(cls) -> "Dsv41ProfileConfig":
-        return cls(
-            dspark_draft_graph=not envs.SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH.get(),
-            trace=Dsv41TraceConfig.from_envs(),
-        )
+    """DSV4.1-only knobs (``Dsv41Profile.Config``): none yet."""
 
 
 class MimoV26ProfileConfig(_Config):

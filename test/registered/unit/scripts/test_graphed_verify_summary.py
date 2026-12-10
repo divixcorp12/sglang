@@ -86,7 +86,7 @@ def test_the_draft_arms_summary(tmp_path):
 def test_the_draft_eager_arm_only_differs_by_the_switch(tmp_path):
     eager = graphed_verify.arm_environment("draft-eager", str(tmp_path))
     graph = graphed_verify.arm_environment("draft-graph", str(tmp_path))
-    assert eager.pop("SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH") == "1"
-    assert "SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH" not in graph
+    assert eager.pop("SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH") == "1"
+    assert "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH" not in graph
     assert eager.pop("SGLANG_EXPERT_STREAM_TRACE") != graph.pop("SGLANG_EXPERT_STREAM_TRACE")
     assert eager == graph

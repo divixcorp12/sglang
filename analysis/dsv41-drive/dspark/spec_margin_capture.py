@@ -251,7 +251,9 @@ def capture_env(a: argparse.Namespace) -> dict:
         trace["job"]["capacity"] = int(LONG_TRACE_CAPACITY)
         env[both_cpu_ab.TRACE] = json.dumps(trace)
     if a.draft_top_prob:
-        env["SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH"] = os.path.join(a.out_dir, "draft-top-prob")
+        trace = json.loads(env[both_cpu_ab.TRACE])
+        trace["draft_top_prob_path"] = os.path.join(a.out_dir, "draft-top-prob")
+        env[both_cpu_ab.TRACE] = json.dumps(trace)
     return env
 
 

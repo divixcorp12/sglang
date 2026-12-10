@@ -4,8 +4,8 @@
 the fused wo_a, the prefill indexer) once and returns a frozen struct, so a component reads a field instead of the
 process environment. The variables are documented where they are declared, in ``sglang.srt.environ``.
 
-The expert-streaming knobs are not here: the engine's live in ``ExpertStreamConfig`` and the DSV4.1 profile's
-(draft graph, draft top-prob log) in ``Dsv41ProfileConfig``, both in ``sglang.srt.layers.moe.expert_engine.config``.
+The expert-streaming knobs are not here: they live in ``ExpertStreamConfig``
+(``sglang.srt.layers.moe.expert_engine.config``).
 """
 
 from __future__ import annotations

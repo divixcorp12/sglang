@@ -429,8 +429,6 @@ def _expected_config(recipe: str):
     flat["tiers"]["numa_cores"] = ";".join(
         f"{node}:" + ",".join(f"{k}={plan[k]}" for k in ("ram", "cpu") if k in plan) for node, plan in sorted(cores.items())
     ) or resolved["SGLANG_EXPERT_NUMA_CORES"]
-    dsv41["dspark_draft_graph"] = not resolved["SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH"]
-    dsv41["trace"]["draft_top_prob_path"] = resolved["SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH"]
     for field, old in (("src", "SGLANG_EXL3_SRC"), ("dir", "SGLANG_EXL3_BUILD_DIR"), ("cxx", "SGLANG_EXL3_CPU_CXX")):
         exl3["build"][field] = resolved[old]
     for field, old in (("act_residual", "SGLANG_EXL3_CPU_ACT_RESIDUAL"), ("act_block", "SGLANG_EXL3_CPU_ACT_BLOCK"),
