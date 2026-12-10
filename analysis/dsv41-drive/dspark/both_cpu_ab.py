@@ -728,10 +728,11 @@ ARM_MEMORY_FLAGS.update({arm: ARM_MEMORY_FLAGS[MERGE_CHUNK_EXPSEG_ARM] for arm i
 # (server_flags) and to its probe server's.
 STS_PATH_FLAGS = ("--speculative-dspark-confidence-sts-path", arm_env.PROD_DSPARK_STS_PATH)
 BLOCK_VERIFICATION_FLAGS = ("--speculative-use-block-verification",)
-# Every production arm runs the cut on the fitted STS file, except the collect arm, which has no STS file by definition,
-# and -prod, which runs it at T=1 as production does since 2026-10-23 (ServerArgs.prod passes no STS file); the block
-# arm adds block verification.
-ARM_SPEC_FLAGS = {arm: STS_PATH_FLAGS for arm in PROD_ARMS if arm not in (STS_COLLECT_ARM, PROD_ARM)}
+# The cut arms run the cut on the fitted STS file they were measured with; -prod and the arms built on it run it at
+# T=1 as production does since 2026-10-23 (ServerArgs.prod passes no STS file), and the collect arm has no STS file by
+# definition. The block arm adds block verification.
+CUT_ARMS = (CONFIDENCE_CUT_ARM, SAMPLED_CUT_ARM, SAMPLED_CUT_BLOCK_ARM)
+ARM_SPEC_FLAGS: dict[str, tuple[str, ...]] = {arm: STS_PATH_FLAGS for arm in CUT_ARMS}
 ARM_SPEC_FLAGS[SAMPLED_CUT_BLOCK_ARM] = STS_PATH_FLAGS + BLOCK_VERIFICATION_FLAGS
 REFERENCE.update(
     {PROD_ARM: MERGE_CHUNK_EXPSEG_ARM, STS_COLLECT_ARM: PROD_ARM, CONFIDENCE_CUT_ARM: PROD_ARM,

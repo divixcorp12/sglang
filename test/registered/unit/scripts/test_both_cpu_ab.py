@@ -1309,11 +1309,11 @@ def test_the_prod_arm_is_production_with_the_arms_stated_defaults_and_takes_no_f
 
 def test_the_cut_arms_are_prod_or_its_greedy_cut_and_every_other_arm_pins_the_cut_and_the_collection_off(monkeypatch):
     """Production runs the sampled cut (arm_env.PROD_DSPARK_CUT_ENV) at T=1 without an STS file (3157590740), so every
-    production arm carries the cut, and every one but -prod the STS flag, except the collect arm, which has no STS file
+    production arm carries the cut and only the cut arms the STS file they were measured with; the collect arm has none
     (collect mode: the head built, the cut off). -confcut and -stscollect state the greedy-only cut they ran as (the
     sampled path and the draft's cost off). Every other arm states the flag 0 and the collect path empty against a
-    shell's. Mutant: an arm inherits the shell's flag or path, the collect arm or -prod passes the STS file, another
-    production arm drops it, or a greedy cut arm takes the sampled path -- red."""
+    shell's. Mutant: an arm inherits the shell's flag or path, a non-cut arm passes the STS file, a cut arm drops it,
+    or a greedy cut arm takes the sampled path -- red."""
     ab = _ab()
     monkeypatch.setenv(CONFIDENCE_CUT, "1")
     monkeypatch.setenv(STS_COLLECT, "/shell/sts")
@@ -1321,7 +1321,7 @@ def test_the_cut_arms_are_prod_or_its_greedy_cut_and_every_other_arm_pins_the_cu
         for overrides in (ab._overrides(arm, "/out"), ab._probe_overrides(arm, "/out")):
             assert overrides[CONFIDENCE_CUT] == ("1" if arm in PROD_ARMS else "0"), arm
             assert (overrides[STS_COLLECT] != "") == (arm == STS_COLLECT_ARM), arm
-        sts_arm = arm in PROD_ARMS and arm not in (STS_COLLECT_ARM, PROD_ARM)
+        sts_arm = arm in (CONFIDENCE_CUT_ARM, SAMPLED_CUT_ARM, SAMPLED_CUT_BLOCK_ARM)
         assert (STS_PATH_FLAG in ab.server_flags(arm)) == sts_arm, arm
     prod = ab.ARMS[PROD_ARM][0]
     greedy = {CONFIDENCE_CUT: "1", "SGLANG_DSPARK_CONFIDENCE_CUT_SAMPLED": "0", "SGLANG_DSPARK_CONFIDENCE_CUT_DRAFT_COST": "0"}
@@ -1488,4 +1488,4 @@ def test_the_cut_arms_probe_server_gets_the_sts_file_and_no_other_arms_does(monk
     assert BLOCK_FLAG in block and BLOCK_FLAG not in sampled and BLOCK_FLAG not in cut and BLOCK_FLAG not in prod
     assert all(a[a.index("--warmups") + 1] == "dsv41_prefill_shapes,dsv41_decode_paths" for a in argvs)
     assert STS_PATH_FLAG not in collect
-    assert len(layer_major) == len(LAYER_MAJOR_ARMS) + 2 and all(STS_PATH_FLAG in a for a in layer_major)
+    assert len(layer_major) == len(LAYER_MAJOR_ARMS) + 2 and not any(STS_PATH_FLAG in a for a in layer_major)
