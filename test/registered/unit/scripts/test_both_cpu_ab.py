@@ -672,7 +672,7 @@ def test_the_t3_arm_is_the_l2_arm_with_the_head_file_alone_and_every_other_arm_p
     for arm in ab.ARMS:
         want = ab.T3_HEAD if arm in (T3_ARM, T3_CAP2_ARM, T3_CAP3_ARM, *PROMOTE_PAIR_ARMS) else ""
         if arm in PROD_ARMS:
-            want = ab.arm_env.PROD_RAM_PREFETCH_LEARNED_HEAD  # production's checksummed copy of the same head
+            want = _flat(ab.arm_env.prod_env())[LEARNED_HEAD]  # production's head, whatever arm_env sets it to
         for overrides in (ab._overrides(arm, "/out"), ab._probe_overrides(arm, "/out")):
             assert overrides[LEARNED_HEAD] == want, arm
 
@@ -1215,7 +1215,7 @@ def test_every_arm_but_spcc13_pins_the_span_weights_unset_against_an_exported_sh
 
 def test_prod_is_the_best_served_arm_with_both_startup_calibrations_and_the_checksummed_head():
     # MERGE_PLAN_1016.md: production = -mergechunk-expseg (the best served arm, prefetch on: owner, 2026-10-16) with the
-    # table and hot-cache calibrations on (owner rule) and the prefetch head's production copy; every other key the arm
+    # table and hot-cache calibrations on (owner rule) and production's prefetch head setting; every other key the arm
     # states is at its library default.
     ab = _ab()
     arm_env = ab.arm_env
@@ -1223,7 +1223,8 @@ def test_prod_is_the_best_served_arm_with_both_startup_calibrations_and_the_chec
     best, prod = _flat(arm_env.arm_env(ab.collapse(ab.ARMS[arm][0]))), _flat(arm_env.prod_env())
     differs = {k: (best.get(k), prod.get(k)) for k in set(best) | set(prod) if best.get(k) != prod.get(k)}
     head = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD"
-    assert differs.pop(head) == (ab.T3_HEAD, arm_env.PROD_RAM_PREFETCH_LEARNED_HEAD)
+    # Production's head is off until it is refit on 1017 (1214f6397c); the best arm served the T3 head.
+    assert differs.pop(head) == (ab.T3_HEAD, prod[head])
     prefetch = set()
     stated_defaults = {
         "SGLANG_DSPARK_TOP_PROB_GATE": "0",
@@ -1290,7 +1291,8 @@ def test_the_prod_arm_is_production_with_the_arms_stated_defaults_and_takes_no_f
     assert {k: env[k] for k in ab.arm_env.PROD_DSPARK_CUT_ENV} == ab.arm_env.PROD_DSPARK_CUT_ENV
     assert env[CONFIDENCE_CUT] == "1" and env["SGLANG_DSPARK_USE_GREEDY_DRAFT"] == "0"
     assert ab.ARMS[PROD_ARM][1] is True and ab.REFERENCE[PROD_ARM] == PIN01_HICACHE_ARMS[5]
-    assert ab.server_flags(PROD_ARM) == ab.server_flags(PIN01_HICACHE_ARMS[5]) + (STS_PATH_FLAG, arm_env.PROD_DSPARK_STS_PATH)
+    # No STS file: production runs the cut at T=1 since 3157590740.
+    assert ab.server_flags(PROD_ARM) == ab.server_flags(PIN01_HICACHE_ARMS[5])
     assert all(flag in arm_env.ServerArgs.prod().argv() for flag in ab.server_flags(PROD_ARM))
     _setenv(monkeypatch, (SPLIT, "0:3,1:5"))
     for arm in PROD_ARMS:
@@ -1306,11 +1308,12 @@ def test_the_prod_arm_is_production_with_the_arms_stated_defaults_and_takes_no_f
 
 
 def test_the_cut_arms_are_prod_or_its_greedy_cut_and_every_other_arm_pins_the_cut_and_the_collection_off(monkeypatch):
-    """Production runs the sampled cut (arm_env.PROD_DSPARK_CUT_ENV) on the fitted STS file, so every production arm
-    carries the cut and the STS flag, except the collect arm, which has no STS file (collect mode: the head built, the cut
-    off). -confcut and -stscollect state the greedy-only cut they ran as (the sampled path and the draft's cost off). Every
-    other arm states the flag 0 and the collect path empty against a shell's. Mutant: an arm inherits the shell's flag or
-    path, the collect arm passes the STS file, a production arm drops it, or a greedy cut arm takes the sampled path -- red."""
+    """Production runs the sampled cut (arm_env.PROD_DSPARK_CUT_ENV) at T=1 without an STS file (3157590740), so every
+    production arm carries the cut, and every one but -prod the STS flag, except the collect arm, which has no STS file
+    (collect mode: the head built, the cut off). -confcut and -stscollect state the greedy-only cut they ran as (the
+    sampled path and the draft's cost off). Every other arm states the flag 0 and the collect path empty against a
+    shell's. Mutant: an arm inherits the shell's flag or path, the collect arm or -prod passes the STS file, another
+    production arm drops it, or a greedy cut arm takes the sampled path -- red."""
     ab = _ab()
     monkeypatch.setenv(CONFIDENCE_CUT, "1")
     monkeypatch.setenv(STS_COLLECT, "/shell/sts")
@@ -1318,7 +1321,8 @@ def test_the_cut_arms_are_prod_or_its_greedy_cut_and_every_other_arm_pins_the_cu
         for overrides in (ab._overrides(arm, "/out"), ab._probe_overrides(arm, "/out")):
             assert overrides[CONFIDENCE_CUT] == ("1" if arm in PROD_ARMS else "0"), arm
             assert (overrides[STS_COLLECT] != "") == (arm == STS_COLLECT_ARM), arm
-        assert (STS_PATH_FLAG in ab.server_flags(arm)) == (arm in PROD_ARMS and arm != STS_COLLECT_ARM), arm
+        sts_arm = arm in PROD_ARMS and arm not in (STS_COLLECT_ARM, PROD_ARM)
+        assert (STS_PATH_FLAG in ab.server_flags(arm)) == sts_arm, arm
     prod = ab.ARMS[PROD_ARM][0]
     greedy = {CONFIDENCE_CUT: "1", "SGLANG_DSPARK_CONFIDENCE_CUT_SAMPLED": "0", "SGLANG_DSPARK_CONFIDENCE_CUT_DRAFT_COST": "0"}
     for arm in (STS_COLLECT_ARM, CONFIDENCE_CUT_ARM):
@@ -1326,17 +1330,17 @@ def test_the_cut_arms_are_prod_or_its_greedy_cut_and_every_other_arm_pins_the_cu
         assert {k: v for k, v in cut.items() if k in greedy} == greedy, arm
         assert {k: v for k, v in cut.items() if k not in greedy} == {k: v for k, v in prod.items() if k not in greedy}, arm
         assert ab.ARMS[arm][1] is True and ab.REFERENCE[arm] == PROD_ARM
-    flags = ab.server_flags(CONFIDENCE_CUT_ARM)
-    assert flags == ab.server_flags(PROD_ARM)
-    assert flags[-2:] == (STS_PATH_FLAG, ab.arm_env.PROD_DSPARK_STS_PATH)
+    sts = (STS_PATH_FLAG, ab.arm_env.PROD_DSPARK_STS_PATH)
+    assert ab.server_flags(CONFIDENCE_CUT_ARM) == ab.server_flags(PROD_ARM) + sts
     assert ab.server_flags(STS_COLLECT_ARM) == ab.server_flags(PIN01_HICACHE_ARMS[5])
 
 
 def test_the_sampled_cut_arm_is_prod_and_the_block_arm_adds_block_verification_alone(monkeypatch):
-    """-confcut-sampled ran the sampled A/B (2026-10-18) as -prod plus the cut; the cut shipped, so the arm now equals
-    -prod and states arm_env.PROD_DSPARK_CUT_ENV. -confcut-sampled-block is -prod plus --speculative-use-block-verification
-    alone. The draft stays sampled: SGLANG_DSPARK_USE_GREEDY_DRAFT is 0 in every arm, whatever the shell exports. Every
-    non-production arm pins the sampled knobs off. Mutant: an arm drops a knob, turns the greedy draft on, the block arm
+    """-confcut-sampled ran the sampled A/B (2026-10-18) as -prod plus the cut; the cut shipped, so the arm's env now
+    equals -prod's and states arm_env.PROD_DSPARK_CUT_ENV, and it keeps the STS file -prod dropped.
+    -confcut-sampled-block is -confcut-sampled plus --speculative-use-block-verification alone. The draft stays sampled:
+    SGLANG_DSPARK_USE_GREEDY_DRAFT is 0 in every arm, whatever the shell exports. Every non-production arm pins the
+    sampled knobs off. Mutant: an arm drops a knob, turns the greedy draft on, the block arm
     changes env, or block verification reaches another arm -- red."""
     ab = _ab()
     for key in SAMPLED_KNOBS:
@@ -1354,11 +1358,12 @@ def test_the_sampled_cut_arm_is_prod_and_the_block_arm_adds_block_verification_a
         assert ab.ARMS[arm] == ab.ARMS[PROD_ARM], arm
         assert arm in ab.PROD_ARMS
     assert ab.REFERENCE[SAMPLED_CUT_ARM] == PROD_ARM and ab.REFERENCE[SAMPLED_CUT_BLOCK_ARM] == SAMPLED_CUT_ARM
+    # The sampled arms keep the greedy STS file they ran on; -prod runs at T=1 without it (3157590740).
     sts = (STS_PATH_FLAG, ab.arm_env.PROD_DSPARK_STS_PATH)
-    assert ab.ARM_SPEC_FLAGS[SAMPLED_CUT_ARM] == ab.ARM_SPEC_FLAGS[PROD_ARM] == sts
+    assert ab.ARM_SPEC_FLAGS[SAMPLED_CUT_ARM] == sts and PROD_ARM not in ab.ARM_SPEC_FLAGS
     assert ab.ARM_SPEC_FLAGS[SAMPLED_CUT_BLOCK_ARM] == (*sts, BLOCK_FLAG)
-    assert ab.server_flags(SAMPLED_CUT_ARM) == ab.server_flags(PROD_ARM)
-    assert ab.server_flags(SAMPLED_CUT_BLOCK_ARM) == ab.server_flags(PROD_ARM) + (BLOCK_FLAG,)
+    assert ab.server_flags(SAMPLED_CUT_ARM) == ab.server_flags(PROD_ARM) + sts
+    assert ab.server_flags(SAMPLED_CUT_BLOCK_ARM) == ab.server_flags(PROD_ARM) + sts + (BLOCK_FLAG,)
 
 
 def test_the_production_arms_prefill_layer_major_and_every_other_arm_keeps_it_off():
@@ -1477,8 +1482,9 @@ def test_the_cut_arms_probe_server_gets_the_sts_file_and_no_other_arms_does(monk
     for arm in PROD_ARMS:
         assert ab.run_probe(arm, str(tmp_path)) == 1
     prod, collect, cut, sampled, block, *layer_major = argvs
-    for argv in (prod, cut, sampled, block):
+    for argv in (cut, sampled, block):
         assert argv[argv.index(STS_PATH_FLAG) + 1] == ab.arm_env.PROD_DSPARK_STS_PATH
+    assert STS_PATH_FLAG not in prod  # T=1, as production runs (3157590740)
     assert BLOCK_FLAG in block and BLOCK_FLAG not in sampled and BLOCK_FLAG not in cut and BLOCK_FLAG not in prod
     assert all(a[a.index("--warmups") + 1] == "dsv41_prefill_shapes,dsv41_decode_paths" for a in argvs)
     assert STS_PATH_FLAG not in collect
