@@ -26,6 +26,8 @@ def test_the_argv_parses_as_the_measured_launch():
     assert float(ns.mem_fraction_static) == 0.88
     assert (ns.context_length, ns.max_total_tokens, ns.max_running_requests) == (4096, 8192, 1)
     assert (ns.offload_group_size, ns.offload_num_in_group, ns.offload_prefetch_step) == (5, 3, 2)
+    # The grouped offloader is chosen only without a whole-layer budget.
+    assert float(ns.cpu_offload_gb) == 0
     assert ns.language_model_only is True
     # The host input embedding refuses CUDA graphs.
     assert recipe.base_env()["SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING"] == "1"

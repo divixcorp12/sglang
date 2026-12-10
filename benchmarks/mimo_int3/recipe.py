@@ -95,9 +95,10 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--disable-radix-cache",
             "--sleep-on-idle",
             # The grouped offloader: o_proj of three layers in every five in host RAM, its copy overlapping the CPU
-            # experts' call.
+            # experts' call. Any nonzero --cpu-offload-gb selects the whole-layer offloader instead
+            # (utils/offloader.py), which ignores the group flags.
             "--cpu-offload-gb",
-            "12",
+            "0",
             "--offload-group-size",
             "5",
             "--offload-num-in-group",
