@@ -233,8 +233,9 @@ def test_stop_with_a_read_in_flight_joins_and_reports_the_pool(tmp_path, capfd):
     trigger(rig)
     assert _until(lambda: rig.host.counters()["spec_issued"] == 1)
     rig.host.stop()
-    lines = [l for l in capfd.readouterr().err.splitlines() if l.startswith("exl3 RAM miss thread counters ")]
-    counters = json.loads(lines[-1].removeprefix("exl3 RAM miss thread counters "))
+    prefix = f"{rig.host.format_name} RAM miss thread counters "
+    lines = [l for l in capfd.readouterr().err.splitlines() if l.startswith(prefix)]
+    counters = json.loads(lines[-1].removeprefix(prefix))
     assert (counters["spec_issued"], counters["spec_landed"]) == (1, 1)
     assert _spec_tids() == []
 

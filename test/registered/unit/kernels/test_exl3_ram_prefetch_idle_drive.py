@@ -289,8 +289,9 @@ def test_an_idle_drive_read_with_every_drive_busy_is_abandoned_and_its_entry_lef
         assert idle(rig.host.drive_load())
     finally:
         rig.host.stop()
-    lines = [l for l in capfd.readouterr().err.splitlines() if l.startswith("exl3 RAM miss thread counters ")]
-    counters = json.loads(lines[-1].removeprefix("exl3 RAM miss thread counters "))
+    prefix = f"{rig.host.format_name} RAM miss thread counters "
+    lines = [l for l in capfd.readouterr().err.splitlines() if l.startswith(prefix)]
+    counters = json.loads(lines[-1].removeprefix(prefix))
     assert counters["spec_abandoned"] == 1 and counters["spec_deferred"] >= 1
 
 

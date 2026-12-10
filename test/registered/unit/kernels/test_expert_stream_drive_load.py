@@ -217,9 +217,10 @@ def test_stop_logs_the_drive_load_line(tmp_path, capfd):
     load(rig, 0, [2])
     want = rig.host.drive_load()
     rig.host.stop()
-    lines = [line for line in capfd.readouterr().err.splitlines() if line.startswith("exl3 RAM miss drive load ")]
+    prefix = f"{rig.host.format_name} RAM miss drive load "
+    lines = [line for line in capfd.readouterr().err.splitlines() if line.startswith(prefix)]
     assert len(lines) == 1, lines
-    logged = json.loads(lines[0][len("exl3 RAM miss drive load "):])
+    logged = json.loads(lines[0][len(prefix):])
     assert [root["demand_bytes"] for root in logged["roots"]] == [root["demand_bytes"] for root in want["roots"]]
     # The tail fields decode into each root's dict after the original ones, which keep their order.
     assert list(logged["roots"][0])[:11] == list(DRIVE_FIELDS) and "fill_bytes" in logged["roots"][0]

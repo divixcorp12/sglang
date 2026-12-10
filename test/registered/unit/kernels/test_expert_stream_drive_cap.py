@@ -261,8 +261,9 @@ def test_the_tier_chooses_demand_and_speculative_roots_and_logs_its_redirects(tm
         want = rig.host.drive_load()
     finally:
         rig.host.stop()
-    lines = [line for line in capfd.readouterr().err.splitlines() if line.startswith("exl3 RAM miss drive load ")]
-    logged = json.loads(lines[-1][len("exl3 RAM miss drive load "):])
+    prefix = f"{rig.host.format_name} RAM miss drive load "
+    lines = [line for line in capfd.readouterr().err.splitlines() if line.startswith(prefix)]
+    logged = json.loads(lines[-1][len(prefix):])
     assert field(logged, "moved_from") == field(want, "moved_from")
     assert field(logged, "moved_to") == field(want, "moved_to")
 
