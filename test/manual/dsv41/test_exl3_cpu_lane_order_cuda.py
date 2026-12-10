@@ -466,7 +466,7 @@ def test_a_verify_records_cpu_lanes_run_one_forward_of_its_tokens(tmp_path, toke
             want_weights = [float(weights[t, routes[t].index(e)]) if e in routes[t] else 0.0 for e in planned]
             assert call["slots"] == want_slots, (t, call)
             assert call["weights"] == pytest.approx(want_weights), (t, call)
-            # Since 283f3cf884 the kernel overwrites a job's rows (OutMode::kOverwrite); the engine no longer zeroes them.
+            # Since 283f3cf884 the kernel overwrites a job's rows (OutMode::kOverwrite); the engine zeroes none.
             assert not call["accumulate"], "a verify's per-token job overwrites its rows"
             partial = sum(w * (s + 1) for s, w in zip(want_slots, want_weights))
             assert torch.allclose(out_rows[row, 0, t], torch.full((HIDDEN,), partial), atol=1e-4), t
