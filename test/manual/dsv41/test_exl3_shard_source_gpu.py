@@ -39,6 +39,19 @@ def _same(a, b):
     return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
+@pytest.fixture
+def bound_service():
+    """The service bound as quant_hook.attach binds it when the first streamed layer loads; released after."""
+    from sglang.srt.layers.moe.expert_engine import service as service_module
+    from sglang.test.dsv41_ram_miss_fixtures import dsv41_exl3_pairing
+
+    service_module.ExpertEngineService._instance = None
+    service = service_module.ExpertEngineService.bind(**dsv41_exl3_pairing())
+    yield service
+    service.shutdown()
+    service_module.ExpertEngineService._instance = None
+
+
 def _streamer(ckpt):
     from sglang.srt.layers.moe.expert_stream import ExpertStreamer
 
@@ -90,7 +103,7 @@ def test_chunked_gather_of_more_rows_than_the_pinned_tier(tmp_path):
     assert streamer.last_gather_stats.miss_rows == NUM_EXPERTS
 
 
-def test_the_managers_build_inclusive_tiers(tmp_path):
+def test_the_managers_build_inclusive_tiers(tmp_path, bound_service):
     """The production startup path: both tier managers over two EXL3 layers."""
     from sglang.srt.layers.moe.expert_hot_cache import ExpertHotCacheManager
     from sglang.srt.layers.moe.expert_stream import (
