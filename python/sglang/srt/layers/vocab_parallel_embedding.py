@@ -35,6 +35,9 @@ from sglang.srt.layers.quantization.base_config import (
     method_has_implemented_embedding,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -465,6 +468,14 @@ class VocabParallelEmbedding(torch.nn.Module):
             and self.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
         )
 
+    # A table kept in host memory (SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING): gather where the weight is. In a
+    # breakable CUDA graph this runs between captured segments, eagerly on every replay.
+    @eager_on_graph
+    def _embed_from_host(self, input_: torch.Tensor) -> torch.Tensor:
+        rows = self.quant_method.embedding(self, input_.to(self.weight.device).long())
+        return rows.to(input_.device)
+
+
     def _embed_local_shard(self, input_: torch.Tensor) -> torch.Tensor:
         """Embed against the local vocab shard; out-of-shard rows are zero
         (identity when tp_size == 1).
@@ -478,9 +489,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         if self.tp_size == 1:
             if self.weight.device != input_.device:
-                # A table kept in host memory (SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING): gather where the weight is.
-                rows = self.quant_method.embedding(self, input_.to(self.weight.device).long())
-                output_parallel = rows.to(input_.device)
+                output_parallel = self._embed_from_host(input_)
             else:
                 with symm_alloc:
                     output_parallel = self.quant_method.embedding(self, input_.long())

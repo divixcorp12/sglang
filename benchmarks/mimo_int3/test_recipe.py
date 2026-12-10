@@ -34,6 +34,21 @@ def test_the_argv_parses_as_the_measured_launch():
     assert ns.disable_cuda_graph is True
 
 
+def test_the_breakable_graph_launch_graphs_decode_at_bs_1_and_keeps_prefill_eager():
+    from sglang.srt.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    eager = recipe.ServerArgs().argv()
+    graph = recipe.ServerArgs(breakable_graph=True).argv()
+    assert "--cuda-graph-backend-decode" not in eager
+    ns = parser.parse_args(graph[3:])
+    assert ns.cuda_graph_backend_decode == "breakable"
+    assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
+    assert ns.disable_cuda_graph is True
+    assert graph[: len(eager)] == eager
+
+
 def test_every_setting_is_a_registered_live_name():
     from sglang.srt.environ import Envs
     from sglang.srt.layers.moe.expert_engine.removed_env import REMOVED_ENV

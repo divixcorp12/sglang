@@ -580,12 +580,18 @@ class OffloaderV2(BaseOffloader):
                     )
                 )
 
+        graph_onload = _BreakableGraphOnload(
+            offloaders=self.offloaders,
+            prefetch_step=self.prefetch_step,
+            alt_stream=alt_stream,
+        )
         for index, module in enumerate(offload_submodules):
             _hook_module_forward_for_offloader(
                 index=index,
                 module=module,
                 offloaders=self.offloaders,
                 prefetch_step=self.prefetch_step,
+                graph_onload=graph_onload,
             )
 
         return all_modules
@@ -602,17 +608,28 @@ class OffloaderV2(BaseOffloader):
         return self.mode == "cpu"
 
 
-def _hook_module_forward_for_offloader(index, module, offloaders, prefetch_step):
+def _hook_module_forward_for_offloader(
+    index, module, offloaders, prefetch_step, graph_onload: _BreakableGraphOnload
+):
+    following = (index + prefetch_step) % len(offloaders)
+
     def _on_forward_end():
-        offloaders[(index + prefetch_step) % len(offloaders)].start_onload()
+        if graph_onload.capturing():
+            graph_onload.start(following)
+            return
+        offloaders[following].start_onload()
         offloaders[index].offload()
+
+    def _get_parameter_and_buffer_dicts():
+        if graph_onload.capturing():
+            graph_onload.wait(index)
+            return graph_onload.device_tensors(index)
+        return offloaders[index].wait_and_get_device_tensors()
 
     _hook_module_forward_raw(
         module,
         on_forward_end=_on_forward_end,
-        get_parameter_and_buffer_dicts=lambda: offloaders[
-            index
-        ].wait_and_get_device_tensors(),
+        get_parameter_and_buffer_dicts=_get_parameter_and_buffer_dicts,
     )
 
 
@@ -629,6 +646,106 @@ def _hook_module_forward_raw(module, on_forward_end, get_parameter_and_buffer_di
         return output
 
     module.forward = forward
+
+
+
+class _BreakableGraphOnload:
+    """V2's onloads inside a breakable CUDA graph capture.
+
+    Captured, an onload would be a memcpy inside a segment, and the next eager break (a CPU expert call) would wait
+    for it. Here each onload is an eager break instead: on every replay it copies the pinned host weights on the
+    offload stream into one of ``prefetch_step + 1`` static device buffers and records an event, which a second
+    break makes the replay stream wait on just before the module's forward. The copy overlaps whatever runs eagerly
+    in between, as V2's eager path does. Only mode "cpu" (pinned host copies) is supported.
+    """
+
+    _ALIGN = 256
+
+    def __init__(self, offloaders: List["_ModuleOffloader"], prefetch_step: int, alt_stream: torch.cuda.Stream):
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            eager_on_graph,
+            is_in_breakable_cuda_graph,
+        )
+
+        self._offloaders = offloaders
+        self._alt_stream = alt_stream
+        self._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
+        count = len(offloaders)
+        # Offloader j's copy starts once offloader j - prefetch_step has run, so it may reuse that one's buffer but
+        # none of the prefetch_step - 1 in between, which are loaded and waiting (cyclically: the last ones prefetch
+        # the next forward's first). The smallest ring of j % ring that keeps them apart; count buffers always do.
+        ring = min(prefetch_step + 1, count)
+        while any(
+            j % ring == ((j - back) % count) % ring
+            for j in range(count)
+            for back in range(1, min(prefetch_step, count))
+        ):
+            ring += 1
+        self._slot = [j % ring for j in range(count)]
+        self._events = [torch.cuda.Event() for _ in range(count)]
+        self._buffers: Optional[List[torch.Tensor]] = None
+        self._views: List[dict] = []
+        self.start = eager_on_graph(self._start)
+        self.wait = eager_on_graph(self._wait)
+
+    def capturing(self) -> bool:
+        return self._is_in_breakable_cuda_graph() and torch.cuda.is_current_stream_capturing()
+
+    def device_tensors(self, index: int) -> dict:
+        """The static device views a captured forward of offloader ``index``'s module reads."""
+        self._ensure_buffers()
+        return self._views[index]
+
+    def _host_params(self, index: int) -> dict:
+        offloader = self._offloaders[index]
+        for param_offloader in offloader._param_offloaders.values():
+            if not isinstance(param_offloader, _CpuParamOffloader):
+                raise NotImplementedError(
+                    f"breakable CUDA graph offload supports mode 'cpu' only, not {offloader.mode!r}"
+                )
+        return {name: p._param.data for name, p in offloader._param_offloaders.items()}
+
+    def _ensure_buffers(self) -> None:
+        # Allocated outside any capture (the first break that needs them), so they are not graph-pool memory.
+        if self._buffers is not None:
+            return
+        assert not torch.cuda.is_current_stream_capturing()
+        layouts = []
+        for index in range(len(self._offloaders)):
+            offset, layout = 0, {}
+            for name, host in self._host_params(index).items():
+                layout[name] = (offset, host)
+                offset += -(-host.numel() * host.element_size() // self._ALIGN) * self._ALIGN
+            layouts.append((offset, layout))
+        sizes = [0] * (max(self._slot) + 1)
+        for index, (nbytes, _) in enumerate(layouts):
+            sizes[self._slot[index]] = max(sizes[self._slot[index]], nbytes)
+        device = self._offloaders[0].device
+        self._buffers = [torch.empty(size, dtype=torch.uint8, device=device) for size in sizes]
+        for index, (_, layout) in enumerate(layouts):
+            buffer = self._buffers[self._slot[index]]
+            self._views.append(
+                {
+                    name: buffer[offset : offset + host.numel() * host.element_size()]
+                    .view(host.dtype)
+                    .view(host.shape)
+                    for name, (offset, host) in layout.items()
+                }
+            )
+
+    def _start(self, index: int) -> None:
+        self._ensure_buffers()
+        hosts = self._host_params(index)
+        # The buffer may hold the weights of a module the replay stream has queued but not yet run.
+        self._alt_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._alt_stream):
+            for name, view in self._views[index].items():
+                view.copy_(hosts[name], non_blocking=True)
+            self._events[index].record()
+
+    def _wait(self, index: int) -> None:
+        self._ensure_buffers()
+        torch.cuda.current_stream().wait_event(self._events[index])
 
 
 class _ModuleOffloader(ABC):

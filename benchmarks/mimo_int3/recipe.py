@@ -70,6 +70,9 @@ def base_env() -> dict[str, str]:
 class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     port: int = PORT
     host: str = "127.0.0.1"
+    # Decode in the breakable CUDA graph at batch size 1, the CPU expert call and the host embedding gather as its
+    # eager breaks; prefill stays eager (--disable-cuda-graph still sets it, the decode flag wins for decode).
+    breakable_graph: bool = False
 
     def argv(self, *, python: str = PYTHON) -> list[str]:
         """`sglang.launch_server` with the measured flags."""
@@ -126,6 +129,18 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "1",
             "--speculative-num-draft-tokens",
             str(SPEC_STEPS + 1),
+            *(
+                [
+                    "--cuda-graph-backend-decode",
+                    "breakable",
+                    "--cuda-graph-bs-decode",
+                    "1",
+                    "--cuda-graph-max-bs-decode",
+                    "1",
+                ]
+                if self.breakable_graph
+                else []
+            ),
         ]
 
     def command(self, *, python: str = PYTHON) -> list[str]:
