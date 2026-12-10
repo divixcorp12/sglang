@@ -387,6 +387,7 @@ class TestBreakGraphHelper(CustomTestCase):
         self.assertTrue(torch.allclose(y, torch.full((4,), 13.0, device=self.device)))
 
 
+@unittest.skip("Needs Qwen/Qwen3-8B, not on divix01, which runs offline.")
 class TestBreakableCudaGraph(CustomTestCase):
     """Integration: Qwen3-8B with --cuda-graph-backend-prefill=breakable on mgsm_en."""
 
