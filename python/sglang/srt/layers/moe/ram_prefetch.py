@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Mapping, Optional, Sequence
 import torch
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.expert_engine.config import Dsv41ProfileConfig
+    from sglang.srt.layers.moe.expert_engine.config import RamPrefetchConfig
     from sglang.srt.layers.moe.ram_prefetch_learned_head import LearnedHeadFile
 
 # The host's bounds: host/gate_scorer.h GateScorer::kDepth and kMaxPerLayer, host/ram_prefetch.h SpecPool::kMaxShare.
@@ -30,7 +30,7 @@ MAX_HORIZON = 4
 
 # prefetch.ram.scorer's values.
 SCORERS = ("cpu", "gpu")
-# The GPU scorer's margin floors when SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS is unset (the file says what it was fit on).
+# The GPU scorer's margin floors when prefetch.ram.margin_floors_path is unset (the file says what it was fit on).
 MARGIN_FLOORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ram_prefetch_margin_floors.json")
 
 
@@ -205,7 +205,7 @@ class GpuScorer:
 
 
 def read_margin_floors(path: str) -> dict[int, float]:
-    """The ``min_margin`` table of a margin-floors file (``SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS``): target row ->
+    """The ``min_margin`` table of a margin-floors file (``prefetch.ram.margin_floors_path``): target row ->
     the least margin the GPU scorer's candidates need to be read. ``Infinity`` reads nothing for that row."""
     with open(path) as f:
         table = json.load(f).get("min_margin")
@@ -219,14 +219,14 @@ def read_margin_floors(path: str) -> dict[int, float]:
     return floors
 
 
-def margin_floors_path(scorer: str, *, dsv41: Optional[Dsv41ProfileConfig] = None) -> Optional[str]:
-    """The floors file ``scorer`` runs with: ``SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS`` when set (empty: none), else
-    the packaged table for the GPU scorer and none for the CPU scorer. ``dsv41`` defaults to the process's
-    ``resolved_config().dsv41``."""
-    from sglang.srt.layers.moe.expert_engine.config import resolved_config
+def margin_floors_path(scorer: str, *, ram: Optional[RamPrefetchConfig] = None) -> Optional[str]:
+    """The floors file ``scorer`` runs with: ``SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS`` when set (empty:
+    none), else the packaged table for the GPU scorer and none for the CPU scorer. ``ram`` defaults to the process's
+    ``stream_config().prefetch.ram``."""
+    from sglang.srt.layers.moe.expert_engine.config import stream_config
 
-    dsv41 = resolved_config().dsv41 if dsv41 is None else dsv41
-    floors = dsv41.ram_prefetch.margin_floors_path
+    ram = stream_config().prefetch.ram if ram is None else ram
+    floors = ram.margin_floors_path
     if floors is None:
         return MARGIN_FLOORS if scorer == "gpu" else None
     return floors or None

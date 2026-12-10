@@ -12,6 +12,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import contextlib
 import logging
 import math
 import re
@@ -182,12 +183,14 @@ def load_mimo_v2_qkv_proj_weight(
 
 def _get_ckpt_qkv_shard_sizes(config, layer_name, ckpt_tp):
     m = re.search(r"layers\.(\d+)\.", layer_name)
-    if m is None:
+    if m is not None:
+        pattern = getattr(config, "hybrid_layer_pattern", None)
+        is_swa = pattern is not None and pattern[int(m.group(1))] == 1
+    elif ".mtp_block." in layer_name:
+        # MiMoV2MTPLayer builds its attention from the sliding-window settings.
+        is_swa = True
+    else:
         return None
-    layer_id = int(m.group(1))
-
-    pattern = getattr(config, "hybrid_layer_pattern", None)
-    is_swa = pattern is not None and pattern[layer_id] == 1
 
     if is_swa:
         nh = config.swa_num_attention_heads
@@ -1203,13 +1206,16 @@ class MiMoV2Model(nn.Module):
         self.layers_to_capture = []
 
         if self.pp_group.is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                use_attn_tp_group=is_dp_attention_enabled(),
-                prefix=add_prefix("embed_tokens", prefix),
-            )
+            # Built on the host, the table is loaded and stays there; its forward gathers rows where the weight is.
+            host_table = envs.SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING.get()
+            with torch.device("cpu") if host_table else contextlib.nullcontext():
+                self.embed_tokens = VocabParallelEmbedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                    quant_config=quant_config,
+                    use_attn_tp_group=is_dp_attention_enabled(),
+                    prefix=add_prefix("embed_tokens", prefix),
+                )
         else:
             self.embed_tokens = PPMissingLayer()
 
@@ -1225,6 +1231,11 @@ class MiMoV2Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(decoder_layer_type.stage_facts, config),
+            # Grouped offload (--offload-group-size) takes a layer's largest tensor: 192 MiB of BF16 on V2.6 Pro.
+            offloader_kwargs=dict(
+                submodule_accessor=lambda layer: layer.self_attn.o_proj,
+                whitelist_param_names_creator=lambda module: ["weight"],
+            ),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)

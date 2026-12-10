@@ -29,6 +29,8 @@ def _updater(width: int, experts: int, capacity: int, state: dict, streamer):
         capacity,
     )
     u.device = torch.device("cuda")
+    # Every lane may take a victim: what __init__ sets with SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES unset.
+    u.victim_lanes = width
     u.streamers = [streamer]
     u.gather_lanes = torch.arange(width, dtype=torch.long, device="cuda")
     u._pending_commit = None

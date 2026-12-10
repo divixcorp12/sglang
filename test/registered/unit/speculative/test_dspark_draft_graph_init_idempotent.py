@@ -1,6 +1,6 @@
 """DSparkWorkerV2.init_cuda_graphs may run twice: the startup hot-cache calibration's trial capture
-(SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP) calls it before the real capture. The folded-proposal draft sampler must be
-built once and its capture hook appended once, so the real capture records the same graph as a single call does.
+(SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION) calls it before the real capture. The folded-proposal draft sampler must
+be built once and its capture hook appended once, so the real capture records the same graph as a single call does.
 
 `DSparkWorkerV2` cannot be constructed on CPU, so the method runs unbound on a stand-in carrying the attributes it
 reads, with the module's GPU predicates patched.

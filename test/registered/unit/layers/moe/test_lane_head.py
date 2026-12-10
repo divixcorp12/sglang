@@ -1,4 +1,4 @@
-"""The gather-time lane head (SGLANG_OPT_LANE_HEAD_PATH): its file, its Python definition against the training
+"""The gather-time lane head (SGLANG_EXPERT_STREAM_LANE_HEAD_PATH): its file, its Python definition against the training
 pipeline (analysis/dsv41-drive/dspark/next_verify_head.py), and its device state (CPU).
 
 The definition must serve what training saw. ``LaneHeadReference`` replays a verify sequence and is compared, row for

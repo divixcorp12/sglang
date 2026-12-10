@@ -1,5 +1,5 @@
 """Expert hot cache tensors on CUDA VMM memory, so trailing slot rows can be released after allocation
-(SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP).
+(SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION).
 
 Each tensor gets its own virtual-address reservation, backed one granule (the device's recommended VMM granularity,
 2 MiB on the RTX 5090) per physical handle. ``release_tail`` unmaps and frees the granules that lie wholly past a kept

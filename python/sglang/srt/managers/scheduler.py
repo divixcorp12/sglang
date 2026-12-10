@@ -1116,7 +1116,7 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        with startup_memory_probe("target graph capture"):  # logs only under SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP
+        with startup_memory_probe("target graph capture"):  # logs only with SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION
             self.tp_worker.init_cuda_graphs()
         if self.draft_worker is not None:
             with startup_memory_probe("draft graph capture"):
@@ -1127,7 +1127,7 @@ class Scheduler(
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
-        with startup_memory_probe("draft load"):  # logs only under SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP
+        with startup_memory_probe("draft load"):  # logs only with SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION
             self.maybe_init_draft_worker()
 
         # Prepare KV cache pools for all workers
@@ -1141,7 +1141,7 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
-        # SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP: size the hot cache from a measured prefill before capture.
+        # SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION: size the hot cache from a measured prefill before capture.
         self.hot_cache_calibration = maybe_calibrate_hot_cache(
             self.tp_worker.model_runner, draft_worker=self.draft_worker
         )

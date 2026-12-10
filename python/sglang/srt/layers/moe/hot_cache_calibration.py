@@ -1,4 +1,4 @@
-"""Size the expert hot cache at startup from a measured prefill peak (SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP, step 3).
+"""Size the expert hot cache at startup from a measured prefill peak (SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION, step 3).
 
 After the KV pools and attention backends exist and before any CUDA graph is captured, the scheduler's hook calls
 ``maybe_calibrate_hot_cache``. It replays the HTTP warm-up's prefill sizes as dummy EXTEND prefills, then repeats the
@@ -304,11 +304,11 @@ def bounded_upper_capacities(
 
 @contextlib.contextmanager
 def startup_memory_probe(stage: str) -> Iterator[None]:
-    """Under SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP, log free device memory and torch allocated/reserved across a
+    """Under SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION, log free device memory and torch allocated/reserved across a
     startup stage (the draft load), so a change there is attributed to torch or to memory outside it."""
-    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.expert_engine.config import stream_config
 
-    if not envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.get() or not torch.cuda.is_available():
+    if not stream_config().hot_cache.calibrate_at_startup or not torch.cuda.is_available():
         yield
         return
 
@@ -491,9 +491,9 @@ def maybe_calibrate_hot_cache(model_runner, draft_worker=None, *, strict: bool =
     leaves the device or the hot cache unusable (a sticky CUDA error, or holders that disagree after the cleanup).
     Anything else is logged with its traceback, cleaned up (the trial's routes reset, graph-path state dropped) and
     the launch starts at the configured size. ``strict`` (tests) re-raises everything."""
-    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.expert_engine.config import stream_config
 
-    if not envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.get():
+    if not stream_config().hot_cache.calibrate_at_startup:
         return None
     manager = getattr(model_runner, "expert_hot_cache_manager", None)
     if manager is None or not manager.caches:

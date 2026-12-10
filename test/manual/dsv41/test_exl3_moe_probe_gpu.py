@@ -28,7 +28,8 @@ import torch.nn.functional as F
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-EXL3_DIR = os.environ.get("DSV41_EXL3_DIR", "/mnt/nvme2/DeepSeek-V4.1-Flash-EXL3-3.0bpw")
+# Production's expert export (arm_env.EXPERT_DIR) since 2026-10-23; the 3.0 bpw export was deleted.
+EXL3_DIR = os.environ.get("DSV41_EXL3_DIR", "/mnt/nvme0/dsv41-1071/dsv41-1017")
 LAYER = int(os.environ.get("DSV41_PROBE_LAYER", "3"))
 OUT = os.environ.get("DSV41_PROBE_OUT")
 EXPERTS = list(range(0, 384, 32))  # 12 experts -> 12 slots

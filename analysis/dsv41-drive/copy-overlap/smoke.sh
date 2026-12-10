@@ -4,8 +4,8 @@
 # stages.jsonl and responses.jsonl to $OUT/<tag>-<arm>. Derived from analysis/dsv41-drive/row-images/smoke.sh.
 #
 # Usage: smoke.sh <off|on> <tag> <worktree> [nsys-graph]
-#   off  arm_env defaults with SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM=0
-#   on   arm_env defaults with SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM=1
+#   off  arm_env defaults with SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM=0
+#   on   arm_env defaults with SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM=1
 #   nsys-graph|nsys-node  wrap the server in an nsys capture of that graph-trace mode (trace.nsys-rep next to the logs)
 #
 # Takes cc-gpu.lock and rowimg-disk.lock. Refuses when production (port 7867) is up. Never starts production.
@@ -31,7 +31,7 @@ case $ARM in
   on)  FLAG=1 ;;
   *) echo "arm must be off|on"; exit 2 ;;
 esac
-OVR="{'SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM': '$FLAG'}"
+OVR="{'SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM': '$FLAG'}"
 
 # Disk lock, then GPU lock: the order every driver on divix01 uses (.claude/rules/divix01-run-protocol.md).
 exec 8>/data/models/slang/nvfp4-work/rowimg-disk.lock
@@ -55,7 +55,7 @@ for k, v in e.items(): print(f'{k}={v}')
 ")
 [ ${#ENV[@]} -gt 0 ] || { say "arm_env failed"; exit 1; }
 printf '%s\n' "${ENV[@]}" > $OUT/env.txt
-grep -q "^SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM=$FLAG$" $OUT/env.txt || { say "flag missing from env; refusing"; exit 1; }
+grep -q "^SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM=$FLAG$" $OUT/env.txt || { say "flag missing from env; refusing"; exit 1; }
 mapfile -t ARGV < <(PYTHONPATH=$H $PY -c "
 import arm_env
 print(*arm_env.ServerArgs(port=$PORT).argv(), sep='\n')

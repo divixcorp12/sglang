@@ -780,11 +780,11 @@ SGLang supports various environment variables that can be used to configure its 
 
 ## MoE Expert Streaming
 
-These variables control streaming routed-expert weights from host memory or NVMe, the GPU hot-expert cache, and expert prefetch. They apply to ModelOpt NVFP4 checkpoints (`SGLANG_MOE_EXPERT_STREAM`) and to the EXL3 DeepSeek V4.1 path (`SGLANG_DSV41_EXPERT_STREAM`, see [DeepSeek V4.1](#deepseek-v41)). `--moe-offload-preset graph-gather` fills 22 variables when unset (the 18 listed here plus four Qwen4 PLE and draft-model options), and an explicitly set variable always wins. Most are validated at startup, and an invalid combination is refused with an error that names the variable.
+These variables control the expert-streaming engine: streaming routed-expert weights from host memory or NVMe, the pinned host tier, the GPU hot-expert cache, the copy path, CPU experts and expert prefetch. The engine serves ModelOpt NVFP4 and EXL3 checkpoints (the EXL3 [DeepSeek V4.1](#deepseek-v41) path included) under one set of `SGLANG_EXPERT_STREAM_*` names, switched on with `SGLANG_EXPERT_STREAM_ENABLE`; the EXL3 format's own build and CPU-kernel options are `SGLANG_EXL3_*`. Six of the names each take one JSON object instead of a single value: `SGLANG_EXPERT_STREAM_URING`, `SGLANG_EXPERT_STREAM_MIRROR`, `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH`, `SGLANG_EXPERT_STREAM_CPU_SPLIT`, `SGLANG_EXPERT_STREAM_CPU_TWO_STAGE` and `SGLANG_EXPERT_STREAM_TRACE`. A row named as one of them plus a key documents that key of the object; a key the object leaves out keeps its default, and an unknown key is refused. `--moe-offload-preset graph-gather` fills 22 variables when unset (the 18 listed here plus four Qwen4 PLE and draft-model options), and an explicitly set variable always wins. Most are validated at startup, and an invalid combination is refused with an error that names the variable. The names these variables had before the engine's rename are no longer read: a launch that still sets one is refused at startup (see [Deprecated and removed](#deprecated-and-removed)).
 
 ### Core streaming and expert reads
 
-Where the expert rows live, how they are read, and how they reach the GPU.
+Where the expert rows live, how they are read, and how they reach the GPU. `SGLANG_EXPERT_STREAM_MIRROR` and `SGLANG_EXPERT_STREAM_URING` each take a JSON object whose keys are the rows marked "key", for example `SGLANG_EXPERT_STREAM_URING='{"mode": "sqpoll", "queue_depth": 256}'`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -801,32 +801,32 @@ Where the expert rows live, how they are read, and how they reach the GPU.
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_STREAM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Stream ModelOpt NVFP4 routed experts from host memory instead of holding them in VRAM; required for the hot cache. The launch gate also checks the literal value <code>1</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Stream the routed experts from host memory and disk through the expert engine instead of holding them in VRAM. The one switch for NVFP4 and EXL3 checkpoints; required for the hot cache. With an EXL3 checkpoint (eager or breakable graph only) the loader skips the routed experts and each MoE layer gathers the experts it routes to.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_FILE_DIR</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_FILE_CACHE_DIR</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Directory of the NVFP4 expert file cache. When set with streaming on, the offloader uses the file-backed parameter set instead of host memory.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_FILE_READER</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_FILE_READER</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How expert rows are read from files: <code>mmap</code>, <code>uring</code> or <code>uring_direct</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>mmap</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_ROW_SOURCE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ROW_SOURCE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where host expert rows come from: <code>auto</code> (each format's default), <code>files</code>, <code>tensor</code>, or a kind the expert format defines.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>auto</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_MIRROR_DIRS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_MIRROR</code> key <code>dirs</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>os.pathsep</code>-separated roots, each a byte-identical copy of the EXL3 checkpoint on its own drive. When non-empty, every row is read from all roots at once.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_MIRROR_WEIGHTS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_MIRROR</code> key <code>weights</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Colon-separated relative read shares, one per mirror root; <code>0</code> drops a root. Empty means equal shares.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
@@ -836,32 +836,32 @@ Where the expert rows live, how they are read, and how they reach the GPU.
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>128</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_HOST_ARENA</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Copy all host expert rows into registered memory, replacing the pinned LRU tier. Mutually exclusive with <code>SGLANG_MOE_PINNED_HOST_MB</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_HOST_ARENA</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Copy all host expert rows into registered memory, replacing the pinned LRU tier. Mutually exclusive with <code>SGLANG_EXPERT_STREAM_PINNED_HOST_MB</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_COPY_BACKEND</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Backend for host-to-device expert copies: <code>gpu</code> (SM gather kernel) or <code>dma</code> (copy engine). Other values are refused at startup.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>gpu</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_COPY_MODE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>What moves a RAM-resident expert row into its VRAM slot: <code>sm_copy</code> (the in-graph SM copy kernel), <code>dma</code> (the legacy streamer's CUDA copy engine on a copy stream) or <code>copy_engine</code> (the native engine's own copy thread, <code>cuMemcpyAsync</code>, whose completion the captured decode graph waits for; armed after 16 decode forwards and requires <code>CUDA_MODULE_LOADING=EAGER</code>). Other values are refused at startup.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>sm_copy</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_GRAPH_GATHER</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve decode-sized expert gathers without host syncs so CUDA graphs can capture them. Requires <code>SGLANG_MOE_HOT_GPU_MB</code> and either the host arena or the pinned tier.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve decode-sized expert gathers without host syncs so CUDA graphs can capture them. Requires <code>SGLANG_EXPERT_STREAM_HOT_GPU_MB</code> and either the host arena or the pinned tier.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_FUSED_PLAN</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_FUSED_PLAN</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Plan a graph gather's batch-size-1, unique-ID, <code>top_k &lt;= 32</code> routes with one fused CUDA kernel; other shapes fall back to the generic planner. Requires graph gather.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_GRAPH_GATHER_SCRATCH_ROWS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_GRAPH_GATHER_SCRATCH_ROWS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Speculative decoding only: cap each layer's graph-gather scratch rows below one per verify route. <code>0</code> keeps that bound. Startup rejects a cap below one request's routes and any value without speculative decoding.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_PREFETCH_MAX_CANDIDATES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_LEGACY_PREFETCH_MAX_CANDIDATES</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum prefetch candidates per layer in the NVFP4 prefetch path. A nonzero value is refused together with graph gather and the EXL3 gate.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
@@ -876,9 +876,9 @@ Where the expert rows live, how they are read, and how they reach the GPU.
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_SLAB_ARENA</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>1</code> places all pinned-tier slabs in one registered allocation with page-aligned starts, for fixed-buffer vectored I/O experiments. Any other value than <code>0</code> or <code>1</code> raises.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>slab_arena</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code> places all pinned-tier slabs in one registered allocation with page-aligned starts, for fixed-buffer vectored I/O experiments. A JSON boolean; any other value is refused.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS</code></td>
@@ -900,7 +900,7 @@ Where the expert rows live, how they are read, and how they reach the GPU.
 
 ### io_uring reader options
 
-Parsed by the native expert-stream reader (`UringOptions::from_env`). An unrecognized value throws at startup.
+`SGLANG_EXPERT_STREAM_URING` takes one JSON object holding the io_uring options of the expert-stream NVMe readers, and each row below is one of its keys, for example `SGLANG_EXPERT_STREAM_URING='{"mode": "sqpoll", "queue_depth": 256}'`. A key the object leaves out keeps its default; an unknown key or an unrecognized value is refused at startup. Its `slab_arena` key is listed under Core streaming and expert reads, and the SQPOLL thread's core is the `sq` key of `SGLANG_EXPERT_STREAM_NUMA_CORES`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -917,48 +917,43 @@ Parsed by the native expert-stream reader (`UringOptions::from_env`). An unrecog
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_QUEUE_DEPTH</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>queue_depth</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>io_uring queue depth of the expert-stream reader, 0 to 32768. <code>0</code> keeps the reader's credit limit of 16 per part.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_MODE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>mode</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ring setup mode: <code>default</code>, <code>iopoll</code> (completion polling), <code>sqpoll</code> (kernel submission thread) or <code>sqpoll_iopoll</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>default</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_FIXED_FILES</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>1</code> registers the shard files with the ring as fixed files.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>fixed_files</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code> registers the shard files with the ring as fixed files.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_READ_MODE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>read_mode</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How reads are issued: <code>normal</code>, <code>fixed</code> (registered buffers, one iovec per SQE) or <code>readv_fixed</code> (scattered iovec array per SQE, needs liburing 2.10).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>normal</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_WAIT_MODE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>wait_mode</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How the reader waits for completions: <code>block</code> (sleep in the kernel) or <code>spin</code> (poll the completion queue).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>block</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_SQ_THREAD_IDLE_MS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>sq_thread_idle_ms</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Idle time in ms before the SQPOLL submission thread sleeps.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>10000</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_SQ_THREAD_CPU</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CPU the SQPOLL thread is pinned to; <code>-1</code> leaves it unpinned. Requires a <code>sqpoll</code> mode.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>-1</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>diagnostics</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code> turns on the reader's io_uring diagnostics.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_DIAGNOSTICS</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>1</code> turns on the reader's io_uring diagnostics.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING_READ_CUTS</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Whether reads are cut into legs the block device takes whole: <code>auto</code> (follows IOPOLL), <code>0</code> or <code>1</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_URING</code> key <code>read_cuts</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Whether reads are cut into legs the block device takes whole: <code>auto</code> (follows IOPOLL), <code>0</code> or <code>1</code>, each written as a JSON string.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>auto</code></td>
     </tr>
   </tbody>
@@ -983,13 +978,13 @@ A RAM tier of expert rows between NVMe and VRAM.
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_PINNED_HOST_MB</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_PINNED_HOST_MB</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Size in MiB of the pinned host tier of expert rows. <code>0</code> disables it (EXL3 then reads shards on every VRAM miss and warns). Mutually exclusive with the host arena.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_PINNED_HOST_NUMA_MB</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Per-NUMA-node split of the pinned tier as <code>node:MiB,node:MiB</code>, summing to <code>SGLANG_MOE_PINNED_HOST_MB</code>. Startup refuses a node without the memory. Empty keeps first-touch placement.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_PINNED_HOST_NUMA_MB</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Per-NUMA-node split of the pinned tier as <code>node:MiB,node:MiB</code>, summing to <code>SGLANG_EXPERT_STREAM_PINNED_HOST_MB</code>. Startup refuses a node without the memory. Empty keeps first-touch placement.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
   </tbody>
@@ -997,7 +992,7 @@ A RAM tier of expert rows between NVMe and VRAM.
 
 ### GPU hot cache and residency
 
-The hot cache keeps popular experts in VRAM; residency settings decide which experts stay.
+The hot cache keeps popular experts in VRAM; residency settings decide which experts stay. The metrics file is a key of `SGLANG_EXPERT_STREAM_TRACE`, which takes a JSON object, for example `SGLANG_EXPERT_STREAM_TRACE='{"hot_metrics_file": "/tmp/hot-metrics.jsonl"}'`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1014,97 +1009,92 @@ The hot cache keeps popular experts in VRAM; residency settings decide which exp
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_GPU_MB</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_GPU_MB</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Size in MiB of the GPU hot expert cache. It counts against <code>--mem-fraction-static</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_SEED</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_SEED</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Path of the startup residency seed, a JSON object with a <code>count</code> matrix. Empty starts with no seeded residency.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_DYNAMIC</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_HOT_DYNAMIC</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Update hot-cache residency while serving instead of keeping the seed. Requires the expert distribution recorder in <code>stat</code> or <code>per_pass</code> mode.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_UPDATE_PREFILL_TOKENS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_UPDATE_PREFILL_TOKENS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Minimum prefill tokens for a prefill to trigger a dynamic residency update (at least 1).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1024</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_UPDATE_DECODE_FORWARDS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_UPDATE_DECODE_FORWARDS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Also update dynamic residency every this many decode forwards. <code>0</code> leaves updates to qualifying prefills. Insert-on-miss needs <code>1</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_MIN_RESIDENCE_FORWARDS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_MIN_RESIDENCE_FORWARDS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Forwards a promoted expert must stay resident before it can be replaced (at least 0).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>8</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_BENEFIT_RATIO</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_BENEFIT_RATIO</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Score ratio a candidate must exceed over the expert it replaces to be promoted.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_DECAY_TOKENS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_DECAY_TOKENS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Decay residency scores by 0.95 once per this many routed tokens instead of once per boundary. <code>0</code> keeps per-boundary decay.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_PROMOTION_SIGMAS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_PROMOTION_SIGMAS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Standard deviations of routing-count noise a candidate must lead the expert it replaces by, on top of the benefit ratio.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_ASYNC_PROMOTIONS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Return from a residency boundary once promotion copies are submitted and publish the slots on a later forward. Refused by the EXL3 gate.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_ASYNC_RESIDENCY_SCORES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_ASYNC_RESIDENCY_SCORES</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Copy CPU-policy scores to a pinned host buffer at residency boundaries and apply decisions once a nonblocking CUDA event query succeeds.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_GPU_RESIDENCY_UPDATE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the decode residency update as device ops inside the captured decode graph. Requires <code>SGLANG_MOE_HOT_DYNAMIC</code> and graph gather.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the decode residency update as device ops inside the captured decode graph. Requires <code>SGLANG_EXPERT_STREAM_ENABLE_HOT_DYNAMIC</code> and graph gather.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_GPU_RESIDENCY_MAX_PROMOTIONS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_GPU_RESIDENCY_MAX_PROMOTIONS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Most experts one layer promotes at a decode boundary on the GPU residency path.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>64</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_INSERT_ON_MISS_STAGE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve decode misses out of residency instead of promoting host rows: <code>0</code> off, <code>1</code> scratch, <code>2</code> direct (copies misses straight into victim slots). Requires GPU residency update and <code>SGLANG_MOE_HOT_UPDATE_DECODE_FORWARDS=1</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve decode misses out of residency instead of promoting host rows: <code>0</code> off, <code>1</code> scratch, <code>2</code> direct (copies misses straight into victim slots). Requires GPU residency update and <code>SGLANG_EXPERT_STREAM_HOT_UPDATE_DECODE_FORWARDS=1</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_INSERT_ON_MISS</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Deprecated: legacy boolean that selects stage <code>1</code>. Use <code>SGLANG_MOE_HOT_INSERT_ON_MISS_STAGE</code>.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>unset</code></td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_INSERT_ON_MISS_DECAY</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_DECAY</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Per-token decay of the scores that choose insert-on-miss victims.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.98</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_FUSED_INSERT</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_HOT_FUSED_INSERT</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run stage 1's boundary insert copies through a fused masked Triton kernel. Byte-identical; refused on any other stage.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_LOG_INTERVAL</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_HOT_LOG_INTERVAL</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Residency log interval in boundaries (at least 1).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>100</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_HOT_METRICS_FILE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>hot_metrics_file</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>File the hot-cache residency metrics are written to. Empty disables.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
@@ -1113,7 +1103,7 @@ The hot cache keeps popular experts in VRAM; residency settings decide which exp
 
 ### Expert prefetch
 
-Prefetch scoring is shadow-only unless a pull mode is set.
+Prefetch scoring is shadow-only unless a pull mode is set. `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH` takes one JSON object, and each row below is one of its keys, for example `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH='{"predictor": "apex", "candidates": 16}'`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1130,47 +1120,42 @@ Prefetch scoring is shadow-only unless a pull mode is set.
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_PREDICTOR</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>predictor</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>In-graph prefetch candidate scoring: empty, <code>llapor</code> or <code>apex</code>. Raises if a pull mode is set while this is empty.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_MODEL_DIR</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>model_dir</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Directory of the predictor's model files.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_CANDIDATES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>candidates</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Candidates per target layer kept in the device bank (the predictor's width).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>16</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_BUDGET</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>budget</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Rows per layer the shadow budget-recall metric credits.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>3</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_APEX_TAU</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>apex_tau</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Tau parameter of the <code>apex</code> predictor.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.95</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_PULL_MODE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>pull_mode</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Delivery mode of the in-graph prefetch pull: <code>off</code>, <code>count_zero</code> or <code>always</code>. Needs the predictor and a hot cache with a trailing dedicated prefetch row. The EXL3 gate refuses any value but <code>off</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>off</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_PULL</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Deprecated: legacy boolean read as <code>always</code> (true) or <code>off</code> (false) when the pull mode is unset. Use <code>SGLANG_MOE_EXPERT_PREFETCH_PULL_MODE</code>.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_SHADOW_RECALL</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>shadow_recall</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep the budget-recall observer's device work on. Set false so matched performance arms exclude it.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_FUSED_TOP1</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>fused_top1</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serving-only batch-size-1 fp32 candidate selection. Disabled, or with any recall, calibration or analysis consumer active, the reference top-W candidate bank is used.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
@@ -1179,7 +1164,7 @@ Prefetch scoring is shadow-only unless a pull mode is set.
 
 ### Debugging, tracing and profiling
 
-Not for production serving.
+Not for production serving. `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH` and `SGLANG_EXPERT_STREAM_TRACE` each take one JSON object whose keys are the rows below. A dotted key is a nested object: `route.dir` and `route.max_tokens` are set with `SGLANG_EXPERT_STREAM_TRACE='{"route": {"dir": "/tmp/routes", "max_tokens": 4096}}'`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1196,94 +1181,94 @@ Not for production serving.
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_CALIBRATION</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>calibration</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Profiling only: graph-captured score and margin histograms.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_CALIBRATION_FILE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>calibration_file</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Output file of the prefetch calibration histograms.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREFETCH_CALIBRATION_PROVENANCE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>calibration_provenance</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Provenance string recorded with the calibration output.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Comma list of registered expert predictors (for example <code>affinity,popularity</code>) to shadow-score against native routes. Empty installs no hooks or buffers.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>predictors</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON list of registered expert predictors (for example <code>["affinity", "popularity"]</code>) to shadow-score against native routes. Empty installs no hooks or buffers.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_CANDIDATES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>predictor_candidates</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum candidates per shadow predictor.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>16</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_SCORE_INTERVAL</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>score_interval</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Score and update predictors on every Nth eligible forward; raise it to cut shadow-scoring host overhead.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_MAX_ROWS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_SHADOW_PREFETCH</code> key <code>max_rows</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Rows per tap buffer. <code>0</code> uses decode CUDA-graph max batch size times tokens per request.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_LOG_INTERVAL</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>predictor_log_interval</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Log interval of the shadow predictor metrics.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>100</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_METRICS_FILE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>predictor_metrics_file</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>File the shadow predictor metrics are written to. Empty disables.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_CAPTURE_DIR</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>predictor_capture.dir</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Directory that routing capture shards are written to. Empty disables capture.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_CAPTURE_MAX_GB</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>predictor_capture.max_gb</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Size cap in GB of the capture directory.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>500</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_CAPTURE_SHARD_ROWS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>predictor_capture.shard_rows</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Rows per capture shard file.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>4096</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_PREDICTOR_CAPTURE_FRAMES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>predictor_capture.frames</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Capture frames kept in flight.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_ROUTE_TRACE_DIR</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>route.dir</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Write Qwen4-Exp MoE routing tensors of eager decode forwards to this directory. Empty disables.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_ROUTE_TRACE_MAX_TOKENS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>route.max_tokens</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Token cap of the route trace (at least 1). Ignored unless the trace directory is set.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2048</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_ROUTE_TRACE_SPECULATIVE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>route.speculative</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Trace verify forwards and MTP draft hidden states under eager NEXTN. Requires <code>--speculative-eagle-topk 1</code>, prefill CUDA graph disabled and <code>--disable-flashinfer-autotune</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_PREFORWARD_READINESS_DIAGNOSTIC</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>1</code> enables the pre-forward readiness diagnostic of async residency scores. Only active with <code>SGLANG_MOE_ASYNC_RESIDENCY_SCORES</code> and a readiness path.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>unset</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>preforward_readiness.enabled</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code> enables the pre-forward readiness diagnostic of async residency scores. Only active with <code>SGLANG_EXPERT_STREAM_ENABLE_ASYNC_RESIDENCY_SCORES</code> and a readiness path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_PREFORWARD_READINESS_PATH</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>preforward_readiness.path</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Output path of the pre-forward readiness diagnostic bins.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>unset</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_MOE_EXPERT_DOORBELL</code></td>
@@ -1293,12 +1278,9 @@ Not for production serving.
   </tbody>
 </table>
 
-
-## DeepSeek V4.1
-
-These variables configure DeepSeek V4.1: streaming EXL3 routed experts from disk through a pinned RAM tier and a GPU hot cache, the DMA copy engine, CPU experts, Engram tables, and the V4 attention and KV-cache options. Tier sizes come from the [MoE Expert Streaming](#moe-expert-streaming) variables `SGLANG_MOE_PINNED_HOST_MB` and `SGLANG_MOE_HOT_GPU_MB`. Variables that describe a combination (for example the copy engine needing `CUDA_MODULE_LOADING=EAGER`) are checked at startup, and an invalid combination fails with an error that names the variable.
-
 ### Expert streaming and the RAM-miss service
+
+The expert trace, the router and residency captures and the NVTX switch are keys of `SGLANG_EXPERT_STREAM_TRACE`, which takes a JSON object, for example `SGLANG_EXPERT_STREAM_TRACE='{"expert_path": "/tmp/expert-trace.jsonl", "residency_capture": true}'`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1315,12 +1297,7 @@ These variables configure DeepSeek V4.1: streaming EXL3 routed experts from disk
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_EXPERT_STREAM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Stream EXL3 routed experts from disk (eager or breakable graph only): the loader skips them and each MoE layer gathers the experts it routes to.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_EXPERT_DIR</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_EXPERT_DIR</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Directory whose EXL3 shards the streamed experts are read from. Required when streaming.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
@@ -1335,61 +1312,61 @@ These variables configure DeepSeek V4.1: streaming EXL3 routed experts from disk
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>~/.cache/sglang/exl3_ext</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_RAM_MISS_TIMEOUT_MS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_RAM_MISS_TIMEOUT_MS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How long the in-graph wait for the RAM-miss thread may take per MoE layer before the process fails stop. The thread watchdog aborts after the larger of 30 s and three times this.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2000</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_RAM_MISS_SPIN_CORE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The RAM thread's core on its NUMA node, busy-polled. Refused unless it is outside cores 64-71 and the server affinity, on a node of the pinned tier, and its physical core is the thread's own. Unset derives each node's core when there are several nodes or CPU experts; otherwise the thread inherits the server affinity.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_NUMA_CORES</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Per-node thread plans replacing the derived ones, for example <code>1:ram=51,cpu=28-43,sq=50;0:ram=26</code>: nodes separated by <code>;</code>, each with the keys <code>ram</code> (the RAM-miss thread's core), <code>cpu</code> (the CPU expert pool's cores) and <code>sq</code> (the io_uring SQPOLL thread's core), each a taskset list. Validated like a derived plan; a refused plan stops the start. Empty derives every node's plan.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_ENABLE_PREFILL_SHARE</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>During prefill, limit a layer's pinned-tier admissions to one gather chunk of rows; beyond that they evict the prefill's own LRU row rather than one of decode's.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_RAM_PREFETCH_PROMOTE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Defer each row's map delta to the previous row's next record and fold landed prefetch-pool rows into it, so the GPU types them as RAM hits. Needs <code>SGLANG_DSV41_RAM_PREFETCH=1</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_PROMOTE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Defer each row's map delta to the previous row's next record and fold landed prefetch-pool rows into it, so the GPU types them as RAM hits. Needs <code>SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=1</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the shared expert and the direct residency commit on one side stream, joined before the shared-expert add. Read once per process.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_EXPERT_TRACE_PATH</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>expert_path</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Append one JSON line per streamed MoE layer call (forward, layer, tokens, expert and route counts, VRAM and RAM misses, read and split time) for offline tier simulation with <code>scripts/dsv41/tier_sim.py</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_ROUTER_CAPTURE_PATH</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>router_capture_path</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With the trace on and EXL3 graph decode, also capture every graph forward's per-layer router input and top-k weights into binary side files at this prefix (about 410 KB per token). Refused without the trace.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_RESIDENCY_CAPTURE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With the router capture on, also record per layer the RAM residency of the next four layers' experts and each routed lane's demand kind into side files at the same prefix. Refused without <code>SGLANG_DSV41_ROUTER_CAPTURE_PATH</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>residency_capture</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With the router capture on, also record per layer the RAM residency of the next four layers' experts and each routed lane's demand kind into side files at the same prefix. Refused without the <code>router_capture_path</code> key.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_TEST_DSV41_RAM_MISS_FAULT</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Test only: <code>&lt;demands&gt;:&lt;seconds&gt;</code> makes the RAM-miss thread sleep before every demand read once that many demands have read rows, forcing a timeout after capture.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_SYNC_WAIT_NVTX</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>1</code> emits NVTX ranges around the host's synchronous waits in the expert-stream, hot-cache and RAM-miss modules, for Nsight traces. Read once at import.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>unset</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_TRACE</code> key <code>sync_wait_nvtx</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code> emits NVTX ranges around the host's synchronous waits in the expert-stream, hot-cache and RAM-miss modules, for Nsight traces.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
   </tbody>
 </table>
 
 ### Copy engine
 
-The copy engine moves RAM-resident rows to VRAM with DMA on its own thread instead of an in-graph SM copy.
+The copy engine moves RAM-resident rows to VRAM with DMA on its own thread instead of an in-graph SM copy. `SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine` selects it (see Core streaming and expert reads).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1406,17 +1383,12 @@ The copy engine moves RAM-resident rows to VRAM with DMA on its own thread inste
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_ENABLE_RAM_MISS_COPY_ENGINE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The RAM-miss service copies each decode layer's RAM-resident rows with the DMA engine (<code>cuMemcpyAsync</code> on its own thread). Captured decode graphs only; armed after 16 decode forwards. Requires <code>CUDA_MODULE_LOADING=EAGER</code>.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_RAM_HIT_COPY</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_RAM_HIT_COPY</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>What moves a captured decode post's RAM hits once the copy engine is armed: <code>ce</code> (DMA) or <code>sm</code> (in-graph SM copy, no host thread on the hit path).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>ce</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_ENABLE_RAM_MISS_SM_SMALL_COPIES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_SM_SMALL_COPIES</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The copy engine copies only each RAM-hit row's two trellis tensors, and the copy wait reads the four small ones (44.5 KB per row) with SM loads. Needs the copy engine.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
@@ -1430,7 +1402,7 @@ The copy engine moves RAM-resident rows to VRAM with DMA on its own thread inste
 
 ### CPU experts
 
-Decode computes a layer's RAM-tier experts on the CPU, in place over the pinned tier, instead of copying them over the link. The split between CPU and DMA lanes is calibrated once when the copy engine arms.
+Decode computes a layer's RAM-tier experts on the CPU, in place over the pinned tier, instead of copying them over the link. The split between CPU and DMA lanes is calibrated once when the copy engine arms. `SGLANG_EXPERT_STREAM_CPU_SPLIT` takes one JSON object whose keys are the rows marked "key", for example `SGLANG_EXPERT_STREAM_CPU_SPLIT='{"calibration": false, "cpu_ms": 0.52}'`. The pool's cores are the `cpu` key of `SGLANG_EXPERT_STREAM_NUMA_CORES`, listed under Expert streaming and the RAM-miss service.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1447,62 +1419,57 @@ Decode computes a layer's RAM-tier experts on the CPU, in place over the pinned 
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Compute RAM-tier experts on the CPU instead of copying them over the link. Batch-size-1 decode only.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_CORES</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Optional override of the CPU expert pool's cores, a taskset list on one node such as <code>36-47,50</code>, at least two. Empty derives each node's pool from its free physical cores.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_THREADS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_EXPERTS_THREADS</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Worker threads of the CPU expert pool, at most one per core. <code>0</code> takes one per core.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_SPLIT</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CPU lanes per n resident lanes (n = 0 to 8) as 9 comma-separated counts. Empty computes the table from the three cost variables below.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>table</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CPU lanes per n resident lanes (n = 0 to 8) as 9 comma-separated counts. Empty computes the table from the three cost keys below.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>empty</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_CPU_MS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>cpu_ms</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cost model input: ms per expert on the CPU pool.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.52</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_LINK_MS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>link_ms</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cost model input: ms per resident row copied over the link.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_HANDOFF_MS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>handoff_ms</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cost model input: ms per layer handoff between the GPU and CPU lanes.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.02</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_RETUNE_BATCHES</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>retune_batches</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Batches between re-tunes of the split from the CPU's measured cost per expert. <code>0</code> keeps the startup table.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_ENABLE_CPU_EXPERTS_CALIBRATION</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Measure the split once when the copy engine arms (CPU alone, link alone, and both together on the loaded model), print the grid and keep the result. Off falls back to the cost variables and the retune. Skipped when <code>SGLANG_DSV41_CPU_EXPERTS_SPLIT</code> is set.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>calibration</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Measure the split once when the copy engine arms (CPU alone, link alone, and both together on the loaded model), print the grid and keep the result. <code>false</code> falls back to the cost keys and the retune. Skipped when the <code>table</code> key is set.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_CALIBRATION_REPS</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_CPU_SPLIT</code> key <code>calibration_reps</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Timed runs per calibration cell, after one discarded warm-up.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>10</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_CPU_EXPERTS_MISSES</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The CPU also computes NVMe misses: a missed expert is computed from its staging slot once its read lands. Needs <code>SGLANG_DSV41_CPU_EXPERTS</code>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS_MISSES</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The CPU also computes NVMe misses: a missed expert is computed from its staging slot once its read lands. Needs <code>SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>EXL3_MOE_CPU_PIN</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_EXL3_MOE_CPU_PIN</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Must be <code>0</code> when CPU experts are on, or startup raises, because the kernel would otherwise pin its workers to the first cores.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>unset</code></td>
     </tr>
@@ -1523,6 +1490,10 @@ Decode computes a layer's RAM-tier experts on the CPU, in place over the pinned 
     </tr>
   </tbody>
 </table>
+
+## DeepSeek V4.1
+
+These variables configure DeepSeek V4.1 itself: the Engram tables and the V4 attention and KV-cache options. Streaming its EXL3 routed experts from disk through a pinned RAM tier and a GPU hot cache, the copy engine and CPU experts are the generic expert-streaming engine's, which serves NVFP4 and EXL3 checkpoints under one set of `SGLANG_EXPERT_STREAM_*` names: see [MoE Expert Streaming](#moe-expert-streaming), where the tier sizes are `SGLANG_EXPERT_STREAM_PINNED_HOST_MB` and `SGLANG_EXPERT_STREAM_HOT_GPU_MB`. Variables that describe a combination are checked at startup, and an invalid combination fails with an error that names the variable.
 
 ### Engram tables
 
@@ -1669,7 +1640,7 @@ Decode computes a layer's RAM-tier experts on the CPU, in place over the pinned 
 
 ### Deprecated and removed
 
-Setting any of these only logs a warning and is ignored. Unset them.
+Setting any of these only logs a warning and is ignored. Unset them. A name removed by the expert-engine rename is different: a launch that sets one is refused at startup, and the message names the replacement (`python/sglang/srt/layers/moe/expert_engine/removed_env.py`). Those are the earlier names of the [MoE Expert Streaming](#moe-expert-streaming) variables.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>

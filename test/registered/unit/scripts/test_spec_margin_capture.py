@@ -94,12 +94,13 @@ def test_the_capture_runs_any_ab_arm_and_leaves_its_scorer_alone_unless_asked():
     assert off["SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH"] == "0" and "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER" not in off
     floors = cap.server_env("/out", False, arm="dspark-both-prefetch-gpu-floors")
     assert floors["SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER"] == "gpu"
-    assert floors["SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"].endswith("ram_prefetch_margin_floors.json")
+    assert floors["SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"].endswith("ram_prefetch_margin_floors.json")
     from sglang.srt.layers.moe.ram_prefetch import MARGIN_FLOORS
 
-    assert floors["SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"] == MARGIN_FLOORS
+    assert floors["SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"] == MARGIN_FLOORS
     gpu = cap.server_env("/out", False, arm="dspark-both-prefetch-gpu")
-    assert gpu["SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER"] == "gpu" and gpu["SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"] == ""
+    assert gpu["SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER"] == "gpu"
+    assert gpu["SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"] == ""
     assert _trace(off)["job"]["prefix"] == "/out/events"
 
 

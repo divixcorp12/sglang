@@ -408,7 +408,8 @@ def test_the_native_cells_time_cpu_jobs_dma_and_reads_and_feed_the_fit_moments(t
     names = dict(zip(CPU_FIT_MOMENTS, hit))
     assert names["n"] == 3 * (reps + 1) and names["k"] == 7 * (reps + 1)
     assert names["p"] == (1 * 1 + 2 * 6 + 4 * 2) * (reps + 1)
-    assert names["y"] >= names["k"] * FORWARD_NS
+    # y is the workers' time over the team (a0c7e4ed0e): the fake spins k * FORWARD_NS on one of _host's 2 workers.
+    assert names["y"] >= names["k"] * FORWARD_NS // 2
     assert dict(zip(CPU_FIT_MOMENTS, miss))["p"] == 3 * (reps + 1) and miss[0] == reps + 1
 
 

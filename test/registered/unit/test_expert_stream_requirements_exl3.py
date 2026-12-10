@@ -834,7 +834,7 @@ def test_the_prefetch_off_with_nothing_set_passes_with_or_without_the_copy_engin
     args = _launch(model_dir, cuda_graph_config=BREAKABLE_BS1)
     assert expert_stream_requirements_for(args, args).label == "EXL3"
     assert not envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.is_set()
-    assert not envs.SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS.is_set()
+    assert not envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS.is_set()
     _gate(args, **CPU_EXPERTS_ENV)
     _gate(args, SGLANG_EXPERT_STREAM_COPY_MODE="copy_engine")
     _gate(args, SGLANG_EXPERT_STREAM_COPY_MODE="sm_copy")
@@ -879,18 +879,18 @@ def test_margin_floors_need_the_gpu_scorer_and_a_readable_file(model_dir, tmp_pa
     path = tmp_path / "floors.json"
     path.write_text('{"min_margin": {"1": 0.25}}')
     gpu = dict(**CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True, SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER="gpu")
-    _gate(args, **gpu, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS=str(path))
+    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS=str(path))
     cpu = dict(**CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True, SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER="cpu")
-    with pytest.raises(ValueError, match="SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu"):
-        _gate(args, **cpu, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS=str(path))
+    with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu"):
+        _gate(args, **cpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS=str(path))
     # Unset, the floors are the GPU scorer's packaged table alone; empty, none.
     _gate(args, **cpu)
-    _gate(args, **gpu, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS="")
+    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS="")
     _gate(args, **CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True)
-    with pytest.raises(ValueError, match="SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS needs SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=1"):
-        _gate(args, **CPU_EXPERTS_ENV, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS=str(path))
-    with pytest.raises(ValueError, match="SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"):
-        _gate(args, **gpu, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS=str(tmp_path / "missing.json"))
+    with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS needs SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=1"):
+        _gate(args, **CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS=str(path))
+    with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"):
+        _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS=str(tmp_path / "missing.json"))
 
 
 def test_idle_drive_speculative_reads_default_off_with_a_4_ms_deadline():
@@ -962,7 +962,7 @@ def test_the_prefetch_horizon_is_bounded_on_every_launch_and_needs_the_prefetch_
     args = _launch(model_dir, cuda_graph_config=BREAKABLE_BS1)
     on = dict(**CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True)
     for horizon in (1, 4):
-        _gate(args, **on, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS="", SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=horizon)
+        _gate(args, **on, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS="", SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=horizon)
     _gate(args, **CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=1)
     for env in (on, CPU_EXPERTS_ENV):
         for horizon in (0, 5):
@@ -984,8 +984,8 @@ def test_a_horizon_above_one_is_refused_with_the_packaged_gpu_floors(model_dir, 
     gpu = dict(**CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True, SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER="gpu")
     with pytest.raises(ValueError, match="packaged margin floors were fit for horizon 1"):
         _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2)
-    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS="")
-    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2, SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS=str(path))
+    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS="")
+    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2, SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS=str(path))
     cpu = dict(**CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True, SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER="cpu")
     _gate(args, **cpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2)
 

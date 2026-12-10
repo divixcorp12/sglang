@@ -27,7 +27,7 @@ REPO = Path(__file__).resolve().parents[4]
 FIXTURE = json.loads((Path(__file__).parent / "golden" / "expert_stream_base_config.json").read_text())
 sys.path.insert(0, str(REPO / "benchmarks" / "dsv41_baseline"))
 
-NEW_PREFIXES = ("SGLANG_EXPERT_STREAM_", "SGLANG_EXL3_MOE_")
+NEW_PREFIXES = ("SGLANG_EXPERT_STREAM_", "SGLANG_EXL3_MOE_", "SGLANG_TEST_EXPERT_STREAM_")
 OLD_PREFIXES = ("SGLANG_DSV41_", "SGLANG_MOE_", "SGLANG_EXL3_", "SGLANG_EXPERT_", "SGLANG_DRAFT_", "SGLANG_CPU_EXPERT_",
                 "SGLANG_DSPARK_DEBUG", "EXL3_MOE_", "NVFP4_CPU_")
 
@@ -429,14 +429,6 @@ def _expected_config(recipe: str):
     flat["tiers"]["numa_cores"] = ";".join(
         f"{node}:" + ",".join(f"{k}={plan[k]}" for k in ("ram", "cpu") if k in plan) for node, plan in sorted(cores.items())
     ) or resolved["SGLANG_EXPERT_NUMA_CORES"]
-    for old, name in (
-        ("SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM", "moe_side_stream"),
-    ):
-        dsv41[name] = resolved[old]
-    dsv41["ram_prefetch"]["margin_floors_path"] = resolved["SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"]
-    dsv41["ram_prefetch"]["learned_head_path"] = resolved["SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD"]
-    dsv41["dspark_draft_graph"] = not resolved["SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH"]
-    dsv41["trace"]["draft_top_prob_path"] = resolved["SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH"]
     for field, old in (("src", "SGLANG_EXL3_SRC"), ("dir", "SGLANG_EXL3_BUILD_DIR"), ("cxx", "SGLANG_EXL3_CPU_CXX")):
         exl3["build"][field] = resolved[old]
     for field, old in (("act_residual", "SGLANG_EXL3_CPU_ACT_RESIDUAL"), ("act_block", "SGLANG_EXL3_CPU_ACT_BLOCK"),

@@ -1,4 +1,4 @@
-"""Export a learned L+2 checkpoint as the one folded-head file the serving hook loads (SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD).
+"""Export a learned L+2 checkpoint as the one folded-head file the serving hook loads (SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD).
 
 Folds the checkpoint (l2_fast_torch.fold) over the serving rows of the dev and calib groups, stores it in the kernels'
 precision (bf16 matrices, fp32 biases and tables), and writes one safetensors file with the checkpoint sha256, the F109

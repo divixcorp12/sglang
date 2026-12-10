@@ -141,10 +141,11 @@
   "SGLANG_MOE_PREFETCH_MAX_CANDIDATES": 0,
   "SGLANG_MOE_ROUTE_TRACE_DIR": "",
   "SGLANG_MOE_ROUTE_TRACE_MAX_TOKENS": 2048,
-  "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false
+  "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false,
+  "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": false
  },
  "git_commit": "570958cb715988afad232fef89fdeb1f02948d26",
- "note": "Resolved values of the F145 in-scope env names at the base commit, from benchmarks/dsv41_baseline/parity/config_snapshot.py; 'defaults' is a clean env. Enum values are names, tuples lists. Amended at the 2026-10-22 merge of master for master's intended production change only: prod's pinned tier (a fully pinned model holds back no staging), hot insert decay 0.999, eager counts off and probation on (SGLANG_ENABLE_HOT_INSERT_EAGER_COUNTS / _PROBATION, defaults true / false). Amended 2026-10-23 for the DeepSeek-V4.1-Flash-1017 switch only: the expert dir /mnt/nvme0/dsv41-1071/dsv41-1017 in every recipe, and prod's pinned tier 188900 MiB (0:94450,1:94450; its K2 layers' rows are smaller; was 197086, 0:98543,1:98543).",
+ "note": "Resolved values of the F145 in-scope env names at the base commit, from benchmarks/dsv41_baseline/parity/config_snapshot.py; 'defaults' is a clean env. Enum values are names, tuples lists. Amended at the 2026-10-22 merge of master for master's intended production change only: prod's pinned tier (a fully pinned model holds back no staging), hot insert decay 0.999, eager counts off and probation on (SGLANG_ENABLE_HOT_INSERT_EAGER_COUNTS / _PROBATION, defaults true / false). Amended 2026-10-23 for the DeepSeek-V4.1-Flash-1017 switch only: the expert dir /mnt/nvme0/dsv41-1071/dsv41-1017 in every recipe, and prod's pinned tier 188900 MiB (0:94450,1:94450; its K2 layers' rows are smaller; was 197086, 0:98543,1:98543). Amended 2026-12-09 when six more names moved into the engine config: SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP is added with the base commit's values (default false; prod's recipe set it to 1 there), no existing value changed. Amended 2026-12-09 (owner) for the learned head only: prod's SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD is the empty string in raw and resolved, as the recipe has set it since the 1017 switch (owner 2026-10-23: off until a head is refit on 1017); it was /data/models/slang/prod-assets/ram-prefetch/t3-f109-calib-b075.f0d7a1b1.safetensors.",
  "recipes": {
   "base": {
    "raw": {
@@ -326,7 +327,8 @@
     "SGLANG_MOE_PREFETCH_MAX_CANDIDATES": 0,
     "SGLANG_MOE_ROUTE_TRACE_DIR": "",
     "SGLANG_MOE_ROUTE_TRACE_MAX_TOKENS": 2048,
-    "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false
+    "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false,
+    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": false
    }
   },
   "dspark": {
@@ -514,7 +516,8 @@
     "SGLANG_MOE_PREFETCH_MAX_CANDIDATES": 0,
     "SGLANG_MOE_ROUTE_TRACE_DIR": "",
     "SGLANG_MOE_ROUTE_TRACE_MAX_TOKENS": 2048,
-    "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false
+    "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false,
+    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": false
    }
   },
   "prod": {
@@ -547,7 +550,7 @@
     "SGLANG_DSV41_RAM_PREFETCH_IDLE_DRIVE": "1",
     "SGLANG_DSV41_RAM_PREFETCH_IDLE_PIECES": "2",
     "SGLANG_DSV41_RAM_PREFETCH_IDLE_SPREAD": "1",
-    "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": "/data/models/slang/prod-assets/ram-prefetch/t3-f109-calib-b075.f0d7a1b1.safetensors",
+    "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": "",
     "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
     "SGLANG_DSV41_RAM_PREFETCH_PER_LAYER": "2",
     "SGLANG_DSV41_RAM_PREFETCH_PER_TOKEN": "1",
@@ -583,7 +586,8 @@
     "SGLANG_MOE_PINNED_HOST_FULL_LAYERS": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39",
     "SGLANG_MOE_PINNED_HOST_MB": "188900",
     "SGLANG_MOE_PINNED_HOST_NUMA_MB": "0:94450,1:94450",
-    "SGLANG_MOE_PREFETCH_MAX_CANDIDATES": "0"
+    "SGLANG_MOE_PREFETCH_MAX_CANDIDATES": "0",
+    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": "1"
    },
    "resolved": {
     "SGLANG_DSPARK_DEBUG_DRAFT_ROUTES_PATH": "",
@@ -643,7 +647,7 @@
     "SGLANG_DSV41_RAM_PREFETCH_IDLE_DRIVE": true,
     "SGLANG_DSV41_RAM_PREFETCH_IDLE_PIECES": 2,
     "SGLANG_DSV41_RAM_PREFETCH_IDLE_SPREAD": true,
-    "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": "/data/models/slang/prod-assets/ram-prefetch/t3-f109-calib-b075.f0d7a1b1.safetensors",
+    "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": "",
     "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
     "SGLANG_DSV41_RAM_PREFETCH_PER_LAYER": 2,
     "SGLANG_DSV41_RAM_PREFETCH_PER_TOKEN": 1,
@@ -768,7 +772,8 @@
     "SGLANG_MOE_PREFETCH_MAX_CANDIDATES": 0,
     "SGLANG_MOE_ROUTE_TRACE_DIR": "",
     "SGLANG_MOE_ROUTE_TRACE_MAX_TOKENS": 2048,
-    "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false
+    "SGLANG_MOE_ROUTE_TRACE_SPECULATIVE": false,
+    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": true
    }
   }
  }

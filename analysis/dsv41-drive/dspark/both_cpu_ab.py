@@ -90,7 +90,7 @@ DRAFT_ONLY = {
     "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES": "0",
 }
 # Every arm but the prefetch's states the RAM prefetch off, so a shell that exports it cannot carry it into an arm.
-PREFETCH_OFF = {"SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH": "0", "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": ""}
+PREFETCH_OFF = {"SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH": "0", "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": ""}
 # Every arm but the miss cut's states the CPU split's miss cut off, likewise.
 MISS_CUT_OFF = {member(CPU_SPLIT, "miss_cut"): 0, member(CPU_SPLIT, "miss_cut_max"): 3}
 MISS_CUT_ON = {member(CPU_SPLIT, "miss_cut"): 1, member(CPU_SPLIT, "miss_cut_max"): 3}
@@ -112,7 +112,7 @@ ARMS = {
             "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SPEC_SHARE": "2",
             "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_TOP_K_ONLY": "0",
             "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER": "cpu",
-            "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
+            "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": "",
             **MISS_CUT_OFF,
         },
         True,
@@ -167,7 +167,7 @@ ARMS["dspark-both-prefetch-gpu-topk"] = (
 )
 # The GPU arm reading only the candidates at or over their target row's margin floor.
 ARMS["dspark-both-prefetch-gpu-floors"] = (
-    {**ARMS["dspark-both-prefetch-gpu"][0], "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": MARGIN_FLOORS},
+    {**ARMS["dspark-both-prefetch-gpu"][0], "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": MARGIN_FLOORS},
     True,
 )
 # The GPU-prefetch arm with the miss-aware split cut on: does the prefetch add to the cut.
@@ -216,7 +216,7 @@ HORIZON_DEFAULT = {"SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON": "1"}
 for _overrides_of_arm, _ in ARMS.values():
     _overrides_of_arm.update(HORIZON_DEFAULT)
 # The learned L+2 head file is unset in every arm but the T3 one, so a shell that exports it cannot carry it into one.
-LEARNED_HEAD_OFF = {"SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": ""}
+LEARNED_HEAD_OFF = {"SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD": ""}
 for _overrides_of_arm, _ in ARMS.values():
     _overrides_of_arm.update(LEARNED_HEAD_OFF)
 # The GPU-prefetch miss-cut arm with each group's speculative reads on a reader of its own, one piece at a time from a
@@ -238,7 +238,7 @@ ARMS["dspark-both-prefetch-gpu-misscut-idle2"] = (
 # idle2 with the packaged margin floors (DSV41_REFERENCE.md 33.22): the floors halved the wasted reads but saved nothing
 # while their reads fought demand reads; idle2 keeps speculative reads off a busy drive.
 ARMS["dspark-both-prefetch-gpu-misscut-idle2-floors"] = (
-    {**ARMS["dspark-both-prefetch-gpu-misscut-idle2"][0], "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": MARGIN_FLOORS},
+    {**ARMS["dspark-both-prefetch-gpu-misscut-idle2"][0], "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": MARGIN_FLOORS},
     True,
 )
 # idle2 with the gate of layer T+2 scored on layer T's hidden state and no floors (the packaged ones were fit at L+1).
@@ -246,7 +246,7 @@ ARMS["dspark-both-prefetch-gpu-misscut-idle2-l2"] = (
     {
         **ARMS["dspark-both-prefetch-gpu-misscut-idle2"][0],
         "SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON": "2",
-        "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
+        "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": "",
     },
     True,
 )
@@ -254,7 +254,7 @@ ARMS["dspark-both-prefetch-gpu-misscut-idle2-l2"] = (
 T3_HEAD = "/data/models/slang/nvfp4-work/ram-prefetch/l2-t3-head/t3-f109-calib-b075.safetensors"
 # The L+2 arm with the learned T3 scorer served on the prefetch side stream; the head file is the only change.
 ARMS["dspark-both-prefetch-gpu-misscut-idle2-l2-t3"] = (
-    {**ARMS["dspark-both-prefetch-gpu-misscut-idle2-l2"][0], "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": T3_HEAD},
+    {**ARMS["dspark-both-prefetch-gpu-misscut-idle2-l2"][0], "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD": T3_HEAD},
     True,
 )
 # The L+2 and T3 arms at two speculative rows per layer (DSV41_REFERENCE.md 33.33: cap 1 covers ~14 of ~88 misses per
@@ -543,7 +543,7 @@ ARMS[MERGE_CHUNK_EXPSEG_ARM] = (
 # and the bit-identical prefill transient cuts: A1 indexer score budget 32, A2 per-chunk FlashMLA kernels with A3
 # merge budget 32. Its fraction and KV pin are -expseg's; the calibration sizes the hot cache from there. Every other arm
 # states the calibration and the chunk kernels off against a shell's.
-CALIBRATE = "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP"
+CALIBRATE = "SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION"
 CHUNK_KERNELS = "SGLANG_SM120_TRITON_FLASHMLA_CHUNK_KERNELS"
 INDEXER_BUDGET = "SGLANG_DSV41_TORCH_PREFILL_INDEXER_SCORE_BUDGET_MB"
 for _overrides_of_arm, _ in ARMS.values():
@@ -728,9 +728,11 @@ ARM_MEMORY_FLAGS.update({arm: ARM_MEMORY_FLAGS[MERGE_CHUNK_EXPSEG_ARM] for arm i
 # (server_flags) and to its probe server's.
 STS_PATH_FLAGS = ("--speculative-dspark-confidence-sts-path", arm_env.PROD_DSPARK_STS_PATH)
 BLOCK_VERIFICATION_FLAGS = ("--speculative-use-block-verification",)
-# Every production arm runs the cut on the fitted STS file, as production does (ServerArgs.prod), except the collect arm,
-# which has no STS file by definition; the block arm adds block verification.
-ARM_SPEC_FLAGS = {arm: STS_PATH_FLAGS for arm in PROD_ARMS if arm != STS_COLLECT_ARM}
+# The cut arms run the cut on the fitted STS file they were measured with; -prod and the arms built on it run it at
+# T=1 as production does since 2026-10-23 (ServerArgs.prod passes no STS file), and the collect arm has no STS file by
+# definition. The block arm adds block verification.
+CUT_ARMS = (CONFIDENCE_CUT_ARM, SAMPLED_CUT_ARM, SAMPLED_CUT_BLOCK_ARM)
+ARM_SPEC_FLAGS: dict[str, tuple[str, ...]] = {arm: STS_PATH_FLAGS for arm in CUT_ARMS}
 ARM_SPEC_FLAGS[SAMPLED_CUT_BLOCK_ARM] = STS_PATH_FLAGS + BLOCK_VERIFICATION_FLAGS
 REFERENCE.update(
     {PROD_ARM: MERGE_CHUNK_EXPSEG_ARM, STS_COLLECT_ARM: PROD_ARM, CONFIDENCE_CUT_ARM: PROD_ARM,

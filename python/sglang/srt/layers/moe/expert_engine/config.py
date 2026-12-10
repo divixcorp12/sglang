@@ -242,6 +242,8 @@ class CopyConfig(_Config):
         "graph_gather_scratch_rows": "SGLANG_EXPERT_STREAM_GRAPH_GATHER_SCRATCH_ROWS",
         "graph_gather_miss_lanes": "SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES",
         "graph_gather_victim_lanes": "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES",
+        "moe_side_stream": "SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM",
+        "ram_miss_fault": "SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT",
     }
 
     mode: CopyMode = CopyMode.SM_COPY
@@ -257,6 +259,10 @@ class CopyConfig(_Config):
     graph_gather_scratch_rows: int = 0
     graph_gather_miss_lanes: int = 0
     graph_gather_victim_lanes: int = 0
+    # The shared expert and the DIRECT residency commit run on one side stream (layers/moe/moe_side_stream.py).
+    moe_side_stream: bool = False
+    # Test only: "<demands>:<seconds>", the RAM-miss thread's injected sleep (service.parse_fault); "" is off.
+    ram_miss_fault: str = ""
     prefill: PrefillConfig = msgspec.field(default_factory=PrefillConfig)
     gpu_drip: GpuDripConfig = msgspec.field(default_factory=GpuDripConfig)
 
@@ -294,12 +300,15 @@ class HotCacheConfig(_Config):
         "gpu_mb": "SGLANG_EXPERT_STREAM_HOT_GPU_MB",
         "seed_path": "SGLANG_EXPERT_STREAM_HOT_SEED",
         "log_interval": "SGLANG_EXPERT_STREAM_HOT_LOG_INTERVAL",
+        "calibrate_at_startup": "SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION",
     }
 
     gpu_mb: int = 0
     # A startup residency JSON, {"count": [[...]]}.
     seed_path: str = ""
     log_interval: int = 100
+    # Size the cache at startup from a measured prefill peak, on CUDA VMM memory (layers/moe/hot_cache_calibration.py).
+    calibrate_at_startup: bool = False
 
 
 class ResidencyConfig(_Config):
@@ -320,6 +329,7 @@ class ResidencyConfig(_Config):
         "fused_insert": "SGLANG_EXPERT_STREAM_ENABLE_HOT_FUSED_INSERT",
         "insert_eager_counts": "SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_EAGER_COUNTS",
         "insert_probation": "SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_PROBATION",
+        "lane_head_path": "SGLANG_EXPERT_STREAM_LANE_HEAD_PATH",
     }
 
     dynamic: bool = False
@@ -341,6 +351,9 @@ class ResidencyConfig(_Config):
     # A slot a DIRECT gather inserted into ranks first for eviction until a later forward routes it again; needs
     # insert_on_miss_stage DIRECT.
     insert_probation: bool = False
+    # A lane-head file (layers/moe/lane_head.py) that keys the miss lanes at each graph gather; None or "" keeps the
+    # residency-ranking key.
+    lane_head_path: Optional[str] = None
 
 
 # --- prefetch ---------------------------------------------------------------------------------------------------
@@ -363,6 +376,8 @@ class RamPrefetchConfig(_Config):
         "promote": "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_PROMOTE",
         "pool_serve": "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_POOL_SERVE",
         "horizon": "SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON",
+        "margin_floors_path": "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS",
+        "learned_head_path": "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD",
     }
 
     enabled: bool = False
@@ -379,6 +394,10 @@ class RamPrefetchConfig(_Config):
     promote: bool = False
     pool_serve: bool = False
     horizon: int = 1
+    # None is the packaged table (fit for horizon 1), "" no floors, a path a floors file.
+    margin_floors_path: Optional[str] = None
+    # A folded learned L+2 head replacing the native candidate select; None or "" is the native select.
+    learned_head_path: Optional[str] = None
 
     def __post_init__(self):
         _choice(self._ENV["scorer"], self.scorer, ("cpu", "gpu"))
@@ -491,12 +510,15 @@ class DraftConfig(_Config):
         "cores": "SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_CORES",
         "threads": "SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_THREADS",
         "resident_path": "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH",
+        "disable_graph": "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH",
     }
 
     cpu_experts: bool = False
     cores: str = ""
     threads: int = 0
     resident_path: str = ""
+    # True keeps an EXL3 draft eager (no decode graph); A/B only.
+    disable_graph: bool = False
 
 
 # --- trace (one JSON env) ---------------------------------------------------------------------------------------
@@ -553,6 +575,9 @@ class TraceConfig(_Config):
     predictor_metrics_file: str = ""
     predictor_capture: PredictorCaptureConfig = msgspec.field(default_factory=PredictorCaptureConfig)
     draft_routes_path: str = ""
+    # A path prefix: one JSON line per request per DSpark verify with the draft's top-1/top-2 probabilities
+    # (dspark_draft_top_prob_log.py); it recomputes the draft's step logits, one extra LM-head pass per verify.
+    draft_top_prob_path: str = ""
     expert_path: str = ""
     router_capture_path: str = ""
     residency_capture: bool = False
@@ -589,43 +614,8 @@ class ExpertStreamConfig(_Config):
 # --- model profiles and formats ---------------------------------------------------------------------------------
 
 
-class Dsv41RamPrefetchConfig(_Config):
-    _ENV: ClassVar[dict[str, str]] = {
-        "margin_floors_path": "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS",
-        "learned_head_path": "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD",
-    }
-
-    # None is the packaged table (fit for horizon 1), "" no floors, a path a floors file.
-    margin_floors_path: Optional[str] = None
-    # A folded learned L+2 head replacing the native candidate select; None or "" is the native select.
-    learned_head_path: Optional[str] = None
-
-
-class Dsv41TraceConfig(_Config):
-    _ENV: ClassVar[dict[str, str]] = {"draft_top_prob_path": "SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH"}
-
-    draft_top_prob_path: str = ""
-
-
 class Dsv41ProfileConfig(_Config):
-    """DSV4.1-only knobs (``Dsv41Profile.Config``)."""
-
-    _ENV: ClassVar[dict[str, str]] = {"moe_side_stream": "SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM"}
-
-    moe_side_stream: bool = False
-    ram_prefetch: Dsv41RamPrefetchConfig = msgspec.field(default_factory=Dsv41RamPrefetchConfig)
-    # False keeps the EXL3 DSpark draft eager (the env is SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH; A/B only).
-    dspark_draft_graph: bool = True
-    trace: Dsv41TraceConfig = msgspec.field(default_factory=Dsv41TraceConfig)
-
-    @classmethod
-    def from_envs(cls) -> "Dsv41ProfileConfig":
-        return cls(
-            moe_side_stream=envs.SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM.get(),
-            ram_prefetch=Dsv41RamPrefetchConfig.from_envs(),
-            dspark_draft_graph=not envs.SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH.get(),
-            trace=Dsv41TraceConfig.from_envs(),
-        )
+    """DSV4.1-only knobs (``Dsv41Profile.Config``): none yet."""
 
 
 class MimoV26ProfileConfig(_Config):

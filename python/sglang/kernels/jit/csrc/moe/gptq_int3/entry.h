@@ -6,6 +6,10 @@
 namespace sglang::gptq_int3 {
 struct Params {
   int32_t group_size = 128;
+  // A staged job's late slots, uint8 [capacity], nonzero: the slot's planes are still landing when the job is admitted
+  // and are read only behind its gate. Null: every slot's down planes are, as the expert-stream host stages a job.
+  // An unstaged job ignores it.
+  const uint8_t* late = nullptr;
 };
 // Six slabs per slot: gate/up low2, high1, FP16 scales, then down low2, high1, FP16 scales.
 // Projections are row-major [output][input]; gate rows precede up rows. No requantization.
@@ -30,7 +34,9 @@ struct __attribute__((visibility("hidden"))) GptqInt3CpuKernel {
     Job(const Job&) = delete;
     Job& operator=(const Job&) = delete;
   };
-  static constexpr int kPhases = 4, kGatePhase = 1, kOutPhase = 3;
+  // Gate/up then down from the planes that are there, the same two from the late ones behind the gate, each row's sum,
+  // out.
+  static constexpr int kPhases = 6, kGatePhase = 2, kOutPhase = 5;
   static void prepare(Job&, const Layer&, const ::sglang::cpu_experts::ForwardCall&);
   static ::sglang::cpu_experts::Tasks tasks(const Job&, int);
   static void run(Job&, int, int, int, int);

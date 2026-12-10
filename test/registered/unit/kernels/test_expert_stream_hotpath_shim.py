@@ -260,10 +260,6 @@ def test_the_service_and_copy_threads_take_no_lock_and_never_wait_on_a_condvar(s
         assert counts[thread]["sleep"] == 0 and counts[thread]["futex"] == 0, counts
     # The service thread's drive-load clock reads (host/drive_load.h), in both builds.
     drive = counts["drive_clock_reads"]
+    # InstrBuild's service split (97789e4e22) reads the clock per record and per drain-loop turn; only prod has a count.
     if variant == "prod":
         assert counts["service"]["clock"] == drive and counts["copy"]["clock"] == 0, counts
-    else:
-        # InstrBuild's metrics, and nothing else: copy_latency_ns's submit stamp on the service thread (one per job),
-        # and on the copy thread copy_issue_ns's pair plus copy_latency_ns's completion stamp (three per job).
-        assert counts["service"]["clock"] == counts["copy_jobs"] + drive, counts
-        assert counts["copy"]["clock"] == 3 * counts["copy_jobs"], counts

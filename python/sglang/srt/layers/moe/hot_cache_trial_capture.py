@@ -1,4 +1,4 @@
-"""A throwaway CUDA graph capture that measures what the real one will cost (SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP).
+"""A throwaway CUDA graph capture measuring what the real one will cost (SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION).
 
 The calibration sizes the hot cache before capture, and nothing can shrink after it (the graphs bake the slot count),
 so it needs capture's cost up front. An eager dummy forward under-reads it (calib6/7: 30 MiB against 214 measured):

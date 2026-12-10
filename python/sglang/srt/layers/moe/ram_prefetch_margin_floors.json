@@ -1,5 +1,5 @@
 {
- "about": "Per-target-row margin floors for the GPU-scored RAM prefetch (SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS). spec_margin.py's per-layer min margin rule at floor 0.3, alpha 20, fit on every read of the GPU-scorer capture. Cross-check (fit on the CPU capture, scored on this one): 89.5% of used reads kept, wasted reads 3119 -> 1882, precision 0.448 -> 0.546.",
+ "about": "Per-target-row margin floors for the GPU-scored RAM prefetch (SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS). spec_margin.py's per-layer min margin rule at floor 0.3, alpha 20, fit on every read of the GPU-scorer capture. Cross-check (fit on the CPU capture, scored on this one): 89.5% of used reads kept, wasted reads 3119 -> 1882, precision 0.448 -> 0.546.",
  "fit": "divix01:/data/models/slang/nvfp4-work/ram-prefetch/margin-gpu-20261009-035316 (8 sessions, 5650 reads); admission-sweep-20261009/fit-gpu-all.json",
  "floor": 0.3,
  "alpha": 20,

@@ -1,5 +1,5 @@
 """Retire the trailing slots of each layer's expert hot cache before CUDA graph capture
-(SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP, step 2).
+(SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION, step 2).
 
 ``retire_hot_slots`` is the one place a hot cache's capacity is lowered. Per layer it evicts whatever the retired
 slots hold (their experts fall back to the RAM tier or NVMe, as any miss does), lowers every capacity holder in

@@ -159,14 +159,14 @@ LAUNCH_ENV = {
     "SGLANG_EXPERT_STREAM_COPY_MODE": "copy_engine",
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER": "gpu",
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON": 2,
-    "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
+    "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": "",
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_LAYER": 1,
 }  # fmt: skip
 
 
 def _gate(path: str, **changes) -> None:
     with ExitStack() as stack:
-        stack.enter_context(envs.SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD.override(path))
+        stack.enter_context(envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD.override(path))
         for name, value in {**LAUNCH_ENV, **changes}.items():
             stack.enter_context(getattr(envs, name).override(value))
         _check_ram_prefetch()
@@ -204,8 +204,8 @@ def test_gate_refuses_the_head_with_a_floors_table(tmp_path):
     """Mutant: the floors condition is dropped; a floors file set alongside the head would pass."""
     floors = tmp_path / "floors.json"
     floors.write_text('{"min_margin": {"1": 0.25}}')
-    with pytest.raises(ValueError, match="LEARNED_HEAD needs SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"):
-        _gate(_write(tmp_path), SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS=str(floors))
+    with pytest.raises(ValueError, match="LEARNED_HEAD needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"):
+        _gate(_write(tmp_path), SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS=str(floors))
 
 
 def test_gate_takes_per_layer_up_to_the_heads_picks(tmp_path):
@@ -219,14 +219,14 @@ def test_gate_takes_per_layer_up_to_the_heads_picks(tmp_path):
 
 def test_gate_refuses_an_unreadable_head_file(tmp_path):
     """Mutant: the gate stops reading the file; a bad path would only fail at service start."""
-    with pytest.raises(ValueError, match="SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD: .*nope.safetensors"):
+    with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD: .*nope.safetensors"):
         _gate(str(tmp_path / "nope.safetensors"))
 
 
 def test_gate_refuses_a_head_file_of_another_format_version(tmp_path):
     """Mutant: the version check is dropped from the gate's read; a future file would be accepted."""
     path = _write(tmp_path, meta=_meta(format_version=head_file.HEAD_FORMAT_VERSION + 1))
-    with pytest.raises(ValueError, match="SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD: .*format_version"):
+    with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD: .*format_version"):
         _gate(path)
 
 
@@ -249,8 +249,8 @@ def _enable(path: str, host) -> GpuScorer:
             for name, value in (
                 ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER", "gpu"),
                 ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON", 2),
-                ("SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS", ""),
-                ("SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD", path),
+                ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS", ""),
+                ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD", path),
             ):
                 stack.enter_context(getattr(envs, name).override(value))
             return expert_engine_service.ExpertEngineService._enable_ram_prefetch(host, [0, 1, 2], numa, cpu)

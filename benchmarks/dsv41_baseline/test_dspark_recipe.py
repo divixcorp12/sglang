@@ -63,7 +63,7 @@ PROD_DSPARK_SETTINGS = {
     "SGLANG_SM120_TRITON_FLASHMLA_MERGE_BUDGET_MB": "128",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "SGLANG_EXPERT_STREAM_HOT_GPU_MB": "12623",
-    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": "1",
+    "SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION": "1",
     "SGLANG_SM120_TRITON_FLASHMLA_CHUNK_KERNELS": "0",
     "SGLANG_DSV41_TORCH_PREFILL_INDEXER_SCORE_BUDGET_MB": "128",
     "SGLANG_DSPARK_CONFIDENCE_CUT": "1",
@@ -110,8 +110,8 @@ def test_prod_prefills_layer_major_under_dspark_and_the_arms_do_not():
 def test_prod_leaves_the_pending_and_held_flags_off():
     env = arm_env.prod_env()
     # The side stream waits on its own A/B; the lane head is held; the rest measured neutral or not served.
-    for held in ("SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM", "SGLANG_OPT_LANE_HEAD_PATH", "SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS",
-                 "SGLANG_DSPARK_TOP_PROB_GATE",
+    for held in ("SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM", "SGLANG_EXPERT_STREAM_LANE_HEAD_PATH",
+                 "SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS", "SGLANG_DSPARK_TOP_PROB_GATE",
                  "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS_STORE_OUT", "SGLANG_OPT_EMPTY_CACHE_ON_LARGER_PREFILL",
                  "SGLANG_DSV41_ENABLE_MIRROR_WEIGHT_CALIBRATION"):
         assert held not in env, held
@@ -154,7 +154,7 @@ SERVED_PREFETCH = {
     "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_IDLE_DRIVE": "1",
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH_IDLE_PIECES": "2",
     "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_IDLE_SPREAD": "1",
-    "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
+    "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": "",
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_LAYER": "2",
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_TOKEN": "1",
     "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_POOL_SERVE": "1",
@@ -165,18 +165,17 @@ SERVED_PREFETCH = {
     "SGLANG_EXPERT_STREAM_LEGACY_PREFETCH_MAX_CANDIDATES": "0",
 }
 
-# The served prefetch keys, by name prefix (the learned head and margin floors keep their SGLANG_DSV41 names).
+# The served prefetch keys, by name prefix.
 PREFETCH_PREFIXES = (
     "SGLANG_EXPERT_STREAM_RAM_PREFETCH",
     "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH",
-    "SGLANG_DSV41_RAM_PREFETCH",
 )
 
 
 def test_prod_serves_the_best_arms_prefetch_with_the_head_off_until_refit():
     env = arm_env.prod_env()
     prefetch = {k: v for k, v in env.items() if k.startswith(PREFETCH_PREFIXES)}
-    head = prefetch.pop("SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD")
+    head = prefetch.pop("SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD")
     legacy = "SGLANG_EXPERT_STREAM_LEGACY_PREFETCH_MAX_CANDIDATES"
     assert {**prefetch, legacy: env[legacy]} == SERVED_PREFETCH
     # The head was trained on the pre-1017 model's routes; "" is the native candidate select.

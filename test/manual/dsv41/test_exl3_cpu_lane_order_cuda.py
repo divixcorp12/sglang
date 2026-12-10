@@ -420,7 +420,7 @@ def test_a_verify_records_cpu_lanes_run_one_forward_of_its_tokens(tmp_path, toke
     forward of `tokens` rows: row t names a lane's RAM slot only where token t routes its expert (-1 elsewhere, Review
     Focus 4) with t's own weight, and its output row is t's partial alone, over stale bytes (7.0). One token in 4-token
     rows reads the table too. Mutations: every row the record's summed weight; the slot kept where t does not route;
-    no zeroing of a non-accumulating job's rows."""
+    the job accumulating into its rows' stale bytes."""
     from sglang.kernels.ops.moe.expert_cache_transfer import copy_expert_row_segments_gpu
 
     row, experts, tokens_max = 0, [3, 5, 7], 4
@@ -466,9 +466,12 @@ def test_a_verify_records_cpu_lanes_run_one_forward_of_its_tokens(tmp_path, toke
             want_weights = [float(weights[t, routes[t].index(e)]) if e in routes[t] else 0.0 for e in planned]
             assert call["slots"] == want_slots, (t, call)
             assert call["weights"] == pytest.approx(want_weights), (t, call)
-            assert call["accumulate"], "a per-token job accumulates into the rows the engine zeroed"
+            # Since 283f3cf884 the kernel overwrites a job's rows (OutMode::kOverwrite); the engine zeroes none.
+            assert not call["accumulate"], "a verify's per-token job overwrites its rows"
             partial = sum(w * (s + 1) for s, w in zip(want_slots, want_weights))
-            assert torch.allclose(out_rows[row, 0, t], torch.full((HIDDEN,), partial), atol=1e-4), t
+            # An overwriting fake writes column j as j + its partial (fake_kernel.h), none of the stale 7.0.
+            want = torch.arange(HIDDEN, dtype=torch.float32) + partial
+            assert torch.allclose(out_rows[row, 0, t], want, atol=1e-4), t
     finally:
         c.close()
 

@@ -47,9 +47,15 @@ from sglang.srt.models.mimo_v2 import (
     MiMoV2Attention,
     MiMoV2ForCausalLM,
     MiMoV2MLP,
+    _resolve_deferred_qkv_scale_inv,
     load_mimo_v2_qkv_proj_weight,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.draft_shared_weights import (
+    build_with_target_weight,
+    shared_target_embed,
+    shared_target_head,
+)
 from sglang.srt.utils import add_prefix
 
 MiMoV2Config = None
@@ -165,11 +171,15 @@ class MiMoV2ModelNextN(nn.Module):
 
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
-            prefix=add_prefix("embed_tokens", prefix),
+        self.embed_tokens = build_with_target_weight(
+            lambda: VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                use_attn_tp_group=is_dp_attention_enabled(),
+                prefix=add_prefix("embed_tokens", prefix),
+            ),
+            shared_target_embed(),
+            "embed_tokens",
         )
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.layernorm_epsilon)
@@ -244,16 +254,27 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         nn.Module.__init__(self)
         self.config = config
         self.quant_config = quant_config
+        # The hybrid GPTQ INT3 export keeps the MTP layers with its other unchanged tensors, under nonexpert/.
+        from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
+            declares_gptq_int3_experts,
+        )
+
+        if declares_gptq_int3_experts(config):
+            self.allow_patterns_overrides = ["nonexpert/*/weights.safetensors"]
 
         self.model = MiMoV2ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("lm_head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
+        self.lm_head = build_with_target_weight(
+            lambda: ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("lm_head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            ),
+            shared_target_head(),
+            "lm_head",
         )
         self.logits_processor = LogitsProcessor(config)
 
@@ -286,8 +307,17 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         ]
 
         params_dict = dict(self.named_parameters())
+        expected_fused_tp_size = get_mimo_v2_fused_qkv_expected_tp_size(self.config)
+        # Block scales of a fused checkpoint served at a smaller TP size, resolved once the weights are in.
+        deferred_qkv_scale_inv: dict[str, torch.Tensor] = {}
+        # A weight bound to the target's at construction is the target's tensor: the checkpoint's copy is already in it.
+        bound_to_target = {
+            f"{module_name}.weight"
+            for module_name, module in self.named_modules()
+            if getattr(module, "shares_target_weight", False)
+        }
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name or "projector" in name:
+            if "rotary_emb.inv_freq" in name or "projector" in name or name in bound_to_target:
                 continue
             if "rotary_emb.cos_cached" in name or "rotary_emb.sin_cached" in name:
                 # Models trained using ColossalAI may include these tensors in
@@ -307,9 +337,8 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                         name,
                         param,
                         loaded_weight,
-                        expected_fused_tp_size=get_mimo_v2_fused_qkv_expected_tp_size(
-                            self.config
-                        ),
+                        expected_fused_tp_size=expected_fused_tp_size,
+                        deferred_scale_inv=deferred_qkv_scale_inv,
                         qkv_proj=self.get_submodule(name.rsplit(".", 1)[0]),
                     )
                 continue
@@ -358,6 +387,15 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                         weight_loader(param, loaded_weight)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
+
+        if deferred_qkv_scale_inv:
+            _resolve_deferred_qkv_scale_inv(
+                params_dict,
+                deferred_qkv_scale_inv,
+                expected_fused_tp_size,
+                config=self.config,
+                model=self,
+            )
 
     def map_model_name_to_mtp_param_name(self, name: str) -> str:
         import re

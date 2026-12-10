@@ -392,7 +392,7 @@ def spawn_child(
     to abort, or dies when its test is red, is not held up writing one. The pytest process's own limit is untouched.
 
     ``env`` must not change what picks the child's default build (``SGLANG_EXPERT_STREAM_TRACE``'s ``expert_path``,
-    ``SGLANG_TEST_DSV41_RAM_MISS_FAULT``): the warm-up reads this process's."""
+    ``SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT``): the warm-up reads this process's."""
     warm_host_modules(variant, lanes=lanes, nodes=nodes, layout=layout)
     return subprocess.run(
         [sys.executable, "-c", NO_CORE_DUMP + script, *map(str, args)],

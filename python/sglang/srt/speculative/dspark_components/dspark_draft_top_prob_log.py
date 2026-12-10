@@ -1,4 +1,4 @@
-"""A trace run's per-verify draft confidence log (``SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH``).
+"""A trace run's per-verify draft confidence log (``SGLANG_EXPERT_STREAM_TRACE``'s ``draft_top_prob_path``).
 
 One JSON line per request per DSpark verify step, in step order: ``rid``, ``k`` (its verifies before this one, the
 ordinal verify_accept_log.py also writes, so the two join on ``(rid, k)``), and per draft position ``top_prob`` and
@@ -146,9 +146,9 @@ def get_draft_top_prob_log() -> Optional[DraftTopProbLog]:
     """The process's log, opened on first use when the path is set; None otherwise."""
     global _log, _resolved
     if not _resolved:
-        from sglang.srt.layers.moe.expert_engine.config import resolved_config
+        from sglang.srt.layers.moe.expert_engine.config import stream_config
 
-        prefix = resolved_config().dsv41.trace.draft_top_prob_path
+        prefix = stream_config().trace.draft_top_prob_path
         _log = DraftTopProbLog(prefix) if prefix else None
         if _log is not None:
             atexit.register(_log.close)

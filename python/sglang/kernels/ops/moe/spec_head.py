@@ -1,6 +1,6 @@
 """Python wrapper of the fused learned block head (csrc/moe/expert_stream/spec_head.cuh).
 
-Offline use plus the opt-in serving path behind ``SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD``
+Offline use plus the opt-in serving path behind ``SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD``
 (``run_spec_head_serving``). It is its own JIT module (``expert_stream_spec_head``), so the
 production expert-stream device module's build key is untouched.
 

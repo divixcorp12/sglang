@@ -1,13 +1,11 @@
 """The DeepSeek-V4.1 runtime knobs outside expert streaming, resolved from the environment into one value.
 
 ``Dsv41Config.from_envs`` reads the model's own ``SGLANG_*DSV41*`` environment variables (reasoning effort, Engram,
-the fused wo_a, the prefill indexer, the RAM-miss fault test hook) once and returns a frozen struct, so a component
-reads a field instead of the process environment. The variables are documented where they are declared, in
-``sglang.srt.environ``.
+the fused wo_a, the prefill indexer) once and returns a frozen struct, so a component reads a field instead of the
+process environment. The variables are documented where they are declared, in ``sglang.srt.environ``.
 
-The expert-streaming knobs are not here: the engine's live in ``ExpertStreamConfig`` and the DSV4.1 profile's
-(MoE side stream, draft graph, prefetch margin floors and learned head, draft top-prob log) in
-``Dsv41ProfileConfig``, both in ``sglang.srt.layers.moe.expert_engine.config``.
+The expert-streaming knobs are not here: they live in ``ExpertStreamConfig``
+(``sglang.srt.layers.moe.expert_engine.config``).
 """
 
 from __future__ import annotations
@@ -34,7 +32,6 @@ class Dsv41Config(msgspec.Struct, frozen=True):
     engram_host_node_cache_uring: bool
     enable_engram_device_wait: bool
     engram_verify_in_graph: bool
-    ram_miss_fault: str
     torch_prefill_indexer: bool
     torch_prefill_indexer_score_budget_mb: int
     fused_wo_a: bool
@@ -52,7 +49,6 @@ class Dsv41Config(msgspec.Struct, frozen=True):
             engram_host_node_cache_uring=envs.SGLANG_DSV41_ENGRAM_HOST_NODE_CACHE_URING.get(),
             enable_engram_device_wait=envs.SGLANG_DSV41_ENABLE_ENGRAM_DEVICE_WAIT.get(),
             engram_verify_in_graph=envs.SGLANG_DSV41_ENGRAM_VERIFY_IN_GRAPH.get(),
-            ram_miss_fault=envs.SGLANG_TEST_DSV41_RAM_MISS_FAULT.get(),
             torch_prefill_indexer=envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get(),
             torch_prefill_indexer_score_budget_mb=envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER_SCORE_BUDGET_MB.get(),
             fused_wo_a=envs.SGLANG_DSV41_FUSED_WO_A.get(),

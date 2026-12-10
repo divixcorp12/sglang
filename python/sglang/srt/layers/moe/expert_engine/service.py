@@ -160,7 +160,7 @@ def watchdog_wait_s(timeout_ms: int) -> float:
 
 
 def parse_fault(spec: str) -> Optional[tuple[int, float]]:
-    """Parse ``Dsv41Config.ram_miss_fault``, ``"<demands>:<seconds>"``.
+    """Parse ``CopyConfig.ram_miss_fault``, ``"<demands>:<seconds>"``.
 
     The fault delays each demand read by ``seconds`` once ``demands`` demands have read
     rows. An empty spec means no fault (``None``).
@@ -561,8 +561,6 @@ class ExpertEngineService:
                 "exl3 RAM miss: SGLANG_EXPERT_STREAM_TRACE's residency_capture needs its router_capture_path: the "
                 "residency capture is written beside the router capture"
             )
-        # The DSV4.1 knob outside the engine config: the test fault.
-        cfg = Dsv41Config.from_envs()
         streamers = {
             layer_id: table.streamer_of()
             for layer_id, table in sorted(self.tables.items())
@@ -626,7 +624,7 @@ class ExpertEngineService:
         # were switched on (the cached trace object or the config, not only their env
         # vars). That way it never loads the production build and then calls an entry
         # point production refuses.
-        fault = parse_fault(cfg.ram_miss_fault)
+        fault = parse_fault(stream.copy.ram_miss_fault)
         instrumented = get_exl3_stream_trace().enabled or fault is not None
         host = ExpertStreamHost(
             tables,
@@ -896,7 +894,7 @@ class ExpertEngineService:
         top_k_only = ram.top_k_only
         hidden = cpu_experts.services[0].hidden
         cores = [list(plan.spec) for plan in numa.plans]
-        floors = margin_floors_path(scorer, dsv41=config.dsv41)
+        floors = margin_floors_path(scorer, ram=ram)
         horizon = ram.horizon
         idle = dict(
             idle_drive=ram.idle_drive,
@@ -911,7 +909,7 @@ class ExpertEngineService:
             candidates = new_candidate_page(pin=pin)
             min_margin = load_margin_floors(floors, len(layer_ids)) if floors else None
             learned = None
-            head_path = config.dsv41.ram_prefetch.learned_head_path
+            head_path = ram.learned_head_path
             if head_path:
                 from sglang.srt.layers.moe.ram_prefetch_learned_head import load_learned_head
 
@@ -1101,8 +1099,8 @@ class ExpertEngineService:
         cache = streamer.hot_cache
         if self.cpu_experts is None and getattr(manager, "lane_head", None) is not None:
             raise ValueError(
-                "SGLANG_OPT_LANE_HEAD_PATH orders the CPU experts' miss lanes; this launch has no CPU experts "
-                "(SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS)"
+                "SGLANG_EXPERT_STREAM_LANE_HEAD_PATH orders the CPU experts' miss lanes; this launch has no CPU "
+                "experts (SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS)"
             )
         if self.cpu_experts is not None:
             # The fused plan sorts this layer's miss lanes by residency key, highest
@@ -1111,7 +1109,7 @@ class ExpertEngineService:
             direct = manager.gpu_residency
             lane_head = getattr(manager, "lane_head", None)
             if lane_head is not None:
-                # SGLANG_OPT_LANE_HEAD_PATH: the head writes this layer's keys at each gather, before the plan.
+                # SGLANG_EXPERT_STREAM_LANE_HEAD_PATH: the head writes the layer's keys at each gather, before the plan.
                 from sglang.srt.layers.moe.lane_head import LaneHeadGather
 
                 streamer._plan_miss_keys = lane_head.keys[streamer.residency_row]

@@ -17,7 +17,7 @@ import run_locks
 
 def diagnostic_key(key):
     # Every trace/diagnostic member lives in the one SGLANG_EXPERT_STREAM_TRACE group env now.
-    return key in ("SGLANG_EXPERT_STREAM_TRACE", "SGLANG_TEST_DSV41_RAM_MISS_FAULT")
+    return key in ("SGLANG_EXPERT_STREAM_TRACE", "SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT")
 
 
 def main():

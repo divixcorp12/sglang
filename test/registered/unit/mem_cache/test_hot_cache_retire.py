@@ -366,7 +366,7 @@ def _calibrate_on_fakes(monkeypatch, manager, service, *, strict=True, calibrate
         expert_hot_cache_manager=manager, max_total_num_tokens=None, model=None, forward=lambda *a, **k: None,
         spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
     )
-    with envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.override(True):
+    with envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION.override(True):
         return hc.maybe_calibrate_hot_cache(runner, strict=strict)
 
 
@@ -456,7 +456,7 @@ def test_calibration_survives_a_grow_oom_and_reports_the_slots_it_got(monkeypatc
         expert_hot_cache_manager=manager, max_total_num_tokens=None, model=None, forward=lambda *a, **k: None,
         spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
     )
-    with envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.override(True):
+    with envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION.override(True):
         result = hc.maybe_calibrate_hot_cache(runner, strict=True)
     # room = (2420 - 1500 regrow) - 400 margin = 520 MiB at 1 MiB a slot: both layers planned up to their bound 26.
     assert result.retire.short == {7: 6} and result.keep == {3: 26, 7: C}

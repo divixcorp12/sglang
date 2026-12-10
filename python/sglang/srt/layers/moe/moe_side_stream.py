@@ -1,4 +1,4 @@
-"""The DSV4 MoE layer's side stream (SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM).
+"""The DSV4 MoE layer's side stream (SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM).
 
 Work that neither reads the routed experts' rows nor feeds the routed MoE kernel is forked onto one process-wide
 side stream, and the MoE layer joins it before it adds the shared expert. Every fork in a layer is joined in that
@@ -12,7 +12,7 @@ from typing import Callable, Optional, Sequence, TypeVar
 
 import torch
 
-from sglang.srt.environ import envs
+from sglang.srt.layers.moe.expert_engine.config import stream_config
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ _fork_logged = False
 def enable_if_requested() -> None:
     """Create the side stream once, at model construction: creating one during graph capture is refused."""
     global _stream
-    if _stream is None and envs.SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM.get() and torch.cuda.is_available():
+    if _stream is None and stream_config().copy.moe_side_stream and torch.cuda.is_available():
         _stream = torch.cuda.Stream()
         logger.info("MoE side stream enabled")
 

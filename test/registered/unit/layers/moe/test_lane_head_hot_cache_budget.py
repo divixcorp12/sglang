@@ -1,5 +1,5 @@
-"""The lane head (SGLANG_OPT_LANE_HEAD_PATH) with the startup hot-cache calibration (SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP)
-on together (CPU; the deferred both-flags check, MERGE_PLAN_1016.md).
+"""The lane head (SGLANG_EXPERT_STREAM_LANE_HEAD_PATH) with the startup hot-cache calibration
+(SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION) on together (CPU; the deferred both-flags check, MERGE_PLAN_1016.md).
 
 The two meet in the hot-cache budget: the head's device bytes (~57.5 MB at 40 layers) come out of
 SGLANG_EXPERT_STREAM_HOT_GPU_MB before the cache is sized, and the head is allocated in from_model, at model load, so the
@@ -65,16 +65,16 @@ def _model():
 
 
 def _sized_slots(monkeypatch, head: bool) -> tuple[int, list]:
-    """The slots from_model gives the caches with SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP on, with or without a head."""
-    monkeypatch.setenv("SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP", "1")
+    """The slots from_model gives the caches with the startup calibration on, with or without a head."""
+    monkeypatch.setenv("SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION", "1")
     model = _model()
     slot = model.get_submodule("0")._nvfp4_expert_streamer.bytes_per_expert
     if head:
-        monkeypatch.setenv("SGLANG_OPT_LANE_HEAD_PATH", "/nonexistent/head.safetensors")
+        monkeypatch.setenv("SGLANG_EXPERT_STREAM_LANE_HEAD_PATH", "/nonexistent/head.safetensors")
         monkeypatch.setattr(lane_head, "read_lane_head_meta", lambda path: object())
         monkeypatch.setattr(lane_head, "lane_head_device_bytes", lambda meta: HEAD_SLOTS * slot)
     else:
-        monkeypatch.delenv("SGLANG_OPT_LANE_HEAD_PATH", raising=False)
+        monkeypatch.delenv("SGLANG_EXPERT_STREAM_LANE_HEAD_PATH", raising=False)
     _RecordingHotCache.made = []
     with (
         patch.object(expert_hot_cache, "ExpertHotCache", _RecordingHotCache),
@@ -113,7 +113,7 @@ def test_with_both_flags_the_hot_cache_is_sized_from_the_budget_less_the_heads_b
 
 
 def test_a_head_that_leaves_no_budget_is_refused(monkeypatch):
-    monkeypatch.setenv("SGLANG_OPT_LANE_HEAD_PATH", "/nonexistent/head.safetensors")
+    monkeypatch.setenv("SGLANG_EXPERT_STREAM_LANE_HEAD_PATH", "/nonexistent/head.safetensors")
     monkeypatch.setattr(lane_head, "read_lane_head_meta", lambda path: object())
     monkeypatch.setattr(lane_head, "lane_head_device_bytes", lambda meta: 1 << 40)
     with patch.object(expert_hot_cache, "ExpertHotCache", _RecordingHotCache):

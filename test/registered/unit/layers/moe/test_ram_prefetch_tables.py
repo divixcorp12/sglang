@@ -140,7 +140,7 @@ def test_the_service_enables_the_host_with_the_registered_gates_options_and_spar
     assert targets.tolist() == [[1, 0], [-1, -1]] and torch.equal(gates[0], gate.weight)
     assert kw == dict(
         top_k=6, per_token=1, per_layer=2, cores=[[0, 1]], top_k_only=False, idle_drive=False, idle_deadline_s=0.004,
-        idle_spread=False, idle_pieces=1, promote=False,
+        idle_spread=False, idle_pieces=1, promote=False, pool_serve=False,
     )
     with envs.SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_TOP_K_ONLY.override(True):
         module.ExpertEngineService._enable_ram_prefetch(host, [0, 1], numa, cpu)
@@ -171,7 +171,10 @@ def test_the_gpu_scorer_enables_the_host_with_a_candidate_page_and_no_host_gate_
     calls = []
     host = SimpleNamespace(enable_ram_prefetch=lambda *a, **kw: calls.append((a, kw)))
     cpu = SimpleNamespace(services=[SimpleNamespace(hidden=8)])
-    with envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.override("gpu"), envs.SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS.override(""):
+    with (
+        envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.override("gpu"),
+        envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS.override(""),
+    ):
         scorer = module.ExpertEngineService._enable_ram_prefetch(host, [0, 1], _numa(), cpu)
     (targets, gates, bias), kw = calls[0]
     assert targets.tolist() == [[1, 0], [-1, -1]] and gates is None and bias is None
@@ -179,7 +182,7 @@ def test_the_gpu_scorer_enables_the_host_with_a_candidate_page_and_no_host_gate_
     assert page.dtype == torch.uint8 and page.numel() == CAND_PAGE_BYTES and not page.is_pinned()
     assert kw == dict(
         top_k=6, per_token=1, per_layer=1, cores=[[0, 1]], top_k_only=False, min_margin=None, idle_drive=False,
-        idle_deadline_s=0.004, idle_spread=False, idle_pieces=1, promote=False,
+        idle_deadline_s=0.004, idle_spread=False, idle_pieces=1, promote=False, pool_serve=False,
     )
     assert scorer.candidates is page and scorer.picked.gates[0].weight is gate.weight
     assert (scorer.per_token, scorer.top_k_only, scorer.picked.top_k) == (1, False, 6)
@@ -211,7 +214,7 @@ def test_the_service_builds_both_scorers_tables_at_the_configured_horizon(caplog
         host = SimpleNamespace(enable_ram_prefetch=lambda *a, **kw: calls.append((a, kw)))
         caplog.clear()
         with envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.override(scorer), \
-                envs.SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS.override(""), \
+                envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS.override(""), \
                 envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON.override(horizon), caplog.at_level(logging.INFO):
             result = module.ExpertEngineService._enable_ram_prefetch(host, [0, 1, 2], _numa(), cpu)
         (args, kw) = calls[0]
@@ -317,8 +320,9 @@ def test_the_gpu_scorer_passes_the_margin_floors_file_to_the_host(tmp_path):
     host = SimpleNamespace(enable_ram_prefetch=lambda *a, **kw: calls.append((a, kw)))
     cpu = SimpleNamespace(services=[SimpleNamespace(hidden=8)])
     path = _floors_file(tmp_path, {"1": 0.5})
-    with envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.override("gpu"), envs.SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS.override(
-        path
+    with (
+        envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.override("gpu"),
+        envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS.override(path),
     ):
         module.ExpertEngineService._enable_ram_prefetch(host, [0, 1], _numa(), cpu)
     assert calls[0][1]["min_margin"].tolist() == [float("-inf"), 0.5]
@@ -329,7 +333,7 @@ def test_the_prefetch_alone_runs_the_gpu_scorer_with_the_packaged_margin_floors(
     import os
 
     assert envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER.get() == "gpu"
-    assert not envs.SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS.is_set()
+    assert not envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS.is_set()
     assert os.path.dirname(MARGIN_FLOORS) == os.path.dirname(ram_prefetch.__file__) and os.path.isfile(MARGIN_FLOORS)
     gate = _gate()
     register_router_gate(1, gate.weight, gate.bias, 6)
@@ -350,7 +354,7 @@ def test_empty_margin_floors_read_every_candidate_and_the_cpu_scorer_has_none(ca
     calls = []
     host = SimpleNamespace(enable_ram_prefetch=lambda *a, **kw: calls.append((a, kw)))
     cpu = SimpleNamespace(services=[SimpleNamespace(hidden=8)])
-    with envs.SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS.override(""):
+    with envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS.override(""):
         assert margin_floors_path("gpu") is None
         module.ExpertEngineService._enable_ram_prefetch(host, [0, 1], _numa(), cpu)
     assert calls[0][1]["min_margin"] is None

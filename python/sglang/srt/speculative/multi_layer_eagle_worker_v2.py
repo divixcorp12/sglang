@@ -78,7 +78,13 @@ from sglang.srt.speculative.multi_layer_eagle_utils import (
     rotate_input_ids,
     stash_append_boundary_state_triton,
 )
-from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative.draft_shared_weights import (
+    draft_shares_target_embed_and_head,
+)
+from sglang.srt.speculative.pp_draft_embedding import (
+    resolve_draft_embed_and_head,
+    resolve_target_embed_and_head,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -160,11 +166,20 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             self.speculative_num_steps * self.topk, self.speculative_num_draft_tokens
         )
 
+        # init_lm_head binds these same tensors into every draft; a target with a draft-specific embedding getter
+        # binds something else there, so it offers nothing.
+        target_model = target_worker.model_runner.model
+        shared_embed, shared_head = (
+            (None, None)
+            if hasattr(target_model, "get_embed_and_head_for_draft")
+            else resolve_target_embed_and_head(target_model)
+        )
         # Load draft model weights only.
         with (
             draft_pp_context(),
             speculative_moe_backend_context(),
             draft_model_build_scope(),
+            draft_shares_target_embed_and_head(shared_embed, shared_head),
         ):
             self.draft_worker = TpModelWorker(
                 server_args=server_args,

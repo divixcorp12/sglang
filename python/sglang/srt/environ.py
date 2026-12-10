@@ -373,10 +373,24 @@ class Envs:
     SGLANG_GPTQ_INT3_MANIFEST_SHA256 = EnvStr(None)
     # Adapted experts kept in host memory per MoE layer (about 14.7 MB each for MiMo V2.6 Pro).
     SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER = EnvInt(64)
-    # CPU expert worker threads, including the calling thread (unpinned).
+    # CPU expert worker threads, including the calling thread.
     SGLANG_GPTQ_INT3_THREADS = EnvInt(16)
+    # Cores for those workers in order, as a cpulist ("1-27,28-51"). The first entry is worker 0's, the calling
+    # scheduler thread: it is held there while a call runs and has its own affinity between calls. Keep that core in
+    # the server's CPU mask, or the thread moves twice per call. Empty: unpinned. It must name at least
+    # SGLANG_GPTQ_INT3_THREADS cores.
+    SGLANG_GPTQ_INT3_CORES = EnvStr("")
     # Threads that read, verify and adapt missing experts.
     SGLANG_GPTQ_INT3_LOAD_THREADS = EnvInt(16)
+    # Background threads that check every expert file once at startup (SHA and policy), so a decode-time miss
+    # takes the validated fast path instead of hashing. 0: files are checked on their first miss.
+    SGLANG_GPTQ_INT3_VERIFY_THREADS = EnvInt(4)
+    # That startup pass keeps the experts it checks in each layer's free slots, so the first requests find most of
+    # their experts resident. The slots' memory is committed during startup instead of as requests arrive.
+    SGLANG_ENABLE_GPTQ_INT3_PRELOAD = EnvBool(False)
+    # MiMo's input embedding table stays in host memory (1.75 GiB of VRAM on V2.6 Pro) and a forward gathers its rows
+    # there, for a card the dense weights do not fit. Needs CUDA graphs off: the gather leaves the device.
+    SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING = EnvBool(False)
 
     # ===================================================================
     # Expert streaming engine: master switch and tiers
@@ -442,6 +456,9 @@ class Envs:
     SGLANG_EXPERT_STREAM_RAM_MISS_IDLE_SPIN_US = EnvInt(5000)
     # How long the idle copy-engine thread polls before it sleeps on a futex until the next copy job. -1: never sleep.
     SGLANG_EXPERT_STREAM_COPY_IDLE_SPIN_US = EnvInt(5000)
+    # Test only: "<demands>:<seconds>" makes the RAM-miss thread sleep before every demand read once that many
+    # demands have read rows (forces an Engine-level timeout after capture). Empty: off.
+    SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT = EnvStr("")
     # Serve decode-sized expert gathers without host syncs so CUDA graphs capture them; requires HOT_GPU_MB.
     SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER = EnvBool(False)
     # Plan a graph-gather's BS1, unique-ID, top_k<=32 routes with one fused CUDA kernel launch; requires GRAPH_GATHER.
@@ -455,6 +472,10 @@ class Envs:
     # Spill: only the first V of a gather's miss lanes in plan order take a VRAM victim and a staging slot; every later
     # lane is a CPU lane. 0: every miss lane may take a victim. 1 <= V < the routes.
     SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES = EnvInt(0)
+    # MoE side stream (plan 2026-09-25-dsv41-copy-compute-overlap, 1a): the shared expert and the DIRECT residency
+    # commit run on one side stream, joined before the shared-expert add, so they overlap the RAM-miss copies and the
+    # routed MoE kernel instead of running in line. Read once per process. Only the DeepSeek MoE layer creates it.
+    SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM = EnvBool(False)
     # A prefill's pinned-tier admissions own at most one gather chunk of rows per layer, then evict their own LRU row.
     SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE = EnvBool(False)
     # With the prefill share on: a fixed share in rows per layer instead of the computed one, for A/B arms. Unset uses
@@ -475,6 +496,10 @@ class Envs:
     # Startup residency, a {"count": [[...]]} JSON file.
     SGLANG_EXPERT_STREAM_HOT_SEED = EnvStr("")
     SGLANG_EXPERT_STREAM_HOT_LOG_INTERVAL = EnvInt(100)
+    # Size the expert hot cache at startup from a measured prefill peak: its tensors go on CUDA VMM memory
+    # (layers/moe/hot_cache_vmm.py) so slots past the calibrated capacity can be retired and their memory released
+    # before CUDA graph capture.
+    SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION = EnvBool(False)
     SGLANG_EXPERT_STREAM_ENABLE_HOT_DYNAMIC = EnvBool(False)
     SGLANG_EXPERT_STREAM_HOT_UPDATE_PREFILL_TOKENS = EnvInt(1024)
     # Also update dynamic residency every this many decode forwards; 0 leaves updates to qualifying prefills only.
@@ -513,6 +538,13 @@ class Envs:
     SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_PROBATION = EnvBool(False)
     # Run stage 1's boundary insert copies through the fused masked Triton kernel (byte-identical, one pass).
     SGLANG_EXPERT_STREAM_ENABLE_HOT_FUSED_INSERT = EnvBool(False)
+    # Path of a lane-head file (analysis/dsv41-drive/dspark/export_lane_head.py): a per-layer head run at each
+    # graph gather, between the router and the fused route plan, that keys the miss lanes by how likely each routed
+    # expert is to be routed again by the next verify, so the GPU copies (and the VRAM hot cache keeps) those and the
+    # CPU computes the rest. Unset or empty keeps the residency-ranking key. Needs DIRECT residency, CPU experts and
+    # the fused plan; its device bytes (~29 MB with a bf16 PCA) come out of HOT_GPU_MB before the cache is sized. A
+    # missing or mismatched file is a ValueError at startup.
+    SGLANG_EXPERT_STREAM_LANE_HEAD_PATH = EnvStr(None)
 
     # ===================================================================
     # Expert streaming engine: prefetch
@@ -544,9 +576,18 @@ class Envs:
     SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_PROMOTE = EnvBool(False)
     # Serve a GPU miss whose row landed in the prefetch pool straight from the pool slot. Needs RAM_PREFETCH.
     SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_POOL_SERVE = EnvBool(False)
-    # How many layers ahead the speculative scorer targets (1 to 4). Above 1 needs the profile's margin floors set,
+    # How many layers ahead the speculative scorer targets (1 to 4). Above 1 needs RAM_PREFETCH_MARGIN_FLOORS set,
     # since the packaged floors were fit for 1.
     SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON = EnvInt(1)
+    # The GPU scorer's margin floors: a JSON file {"min_margin": {"<target row>": floor}} from spec_margin.py's
+    # admission sweep. A candidate whose margin is under its target row's floor is not read and does not count toward
+    # the layer's budget; a row the file omits keeps every candidate. Unset: the GPU scorer's packaged table
+    # (layers/moe/ram_prefetch_margin_floors.json, fit on a DeepSeek-V4.1 capture), the CPU scorer none. Empty: no
+    # floors.
+    SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS = EnvStr(None)
+    # Path of a folded learned L+2 head file (analysis/dsv41-drive/prefetch-replay/l2_head_export.py) that replaces
+    # the native candidate select. Unset or empty means the native select.
+    SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD = EnvStr(None)
     # The older GPU-side next-layer prefetch (rejected by the preset); mutually exclusive with the shadow predictor.
     SGLANG_EXPERT_STREAM_LEGACY_PREFETCH_MAX_CANDIDATES = EnvInt(0)
     # JSON object -> PrefetchConfig.shadow: predictor, model_dir, candidates, budget, apex_tau, pull_mode (off |
@@ -586,6 +627,9 @@ class Envs:
     SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_THREADS = EnvInt(0)
     # The draft experts kept on the GPU, per stage; empty keeps none: every routed draft expert runs on the CPU.
     SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH = EnvStr("")
+    # Keeps an EXL3 DSpark draft eager (no decode graph); the draft MoE then runs the same graph-safe path eagerly.
+    # For A/B only.
+    SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH = EnvBool(False)
     # JSON object -> TraceConfig (diagnostics and captures, all off by default). Nested objects: predictor_capture,
     # job, draft_trigger, cpu_worker, preforward_readiness, route.
     SGLANG_EXPERT_STREAM_TRACE = EnvStr("")
@@ -1518,10 +1562,6 @@ class Envs:
     # any before it, so the startup warm-up's growing shapes do not strand reserve sized for the smaller ones (1.9 GB
     # above the live peak, /mnt/nvme1/prefill-merge/peaklog). Allocator-only: no math changes.
     SGLANG_OPT_EMPTY_CACHE_ON_LARGER_PREFILL = EnvBool(False)
-    # Size the expert hot cache at startup from a measured prefill peak: its tensors go on CUDA VMM memory
-    # (layers/moe/hot_cache_vmm.py) so slots past the calibrated capacity can be retired and their memory released
-    # before CUDA graph capture.
-    SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP = EnvBool(False)
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
@@ -2077,40 +2117,10 @@ class Envs:
     SGLANG_DSV41_ENGRAM_VERIFY_IN_GRAPH = EnvBool(True)
 
     # DeepSeek-V4.1 EXL3 routed experts are streamed from disk by the expert engine; every streaming knob is a
-    # SGLANG_EXPERT_STREAM_* name in the "Expert streaming engine" sections. The names below are the DSV4.1 profile's.
-    # Trace runs: a path prefix for one JSON line per request per DSpark verify step with the draft's top-1/top-2
-    # probability at each draft position (speculative/dspark_components/dspark_draft_top_prob_log.py); recomputes the
-    # draft's step logits, one extra LM-head pass per verify. Empty: nothing is computed or written.
-    SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH = EnvStr("")
-    # Test only: "<demands>:<seconds>" makes the RAM-miss thread sleep before every
-    # demand read once that many demands have read rows (forces an Engine-level
-    # timeout after capture). Empty: off.
-    SGLANG_TEST_DSV41_RAM_MISS_FAULT = EnvStr("")
-    # DSV4 MoE side stream (plan 2026-09-25-dsv41-copy-compute-overlap, 1a): the shared expert and the DIRECT
-    # residency commit run on one side stream, joined before the shared-expert add, so they overlap the RAM-miss
-    # copies and the routed MoE kernel instead of running in line. Read once per process. Off by default.
-    SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM = EnvBool(False)
+    # SGLANG_EXPERT_STREAM_* name in the "Expert streaming engine" sections.
     # Test only: test/manual/dsv41/test_bs1_build_digest.py skips, instead of failing, when nvcc or the GPU arch differs
     # from its golden's (the golden is then stale: re-record it). Off by default.
     SGLANG_TEST_BS1_DIGEST_TOOLCHAIN_ACKNOWLEDGED = EnvBool(False)
-    # Keeps an EXL3 DSpark draft eager (no decode graph); the draft MoE then runs the same graph-safe path eagerly.
-    # For A/B only.
-    SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH = EnvBool(False)
-    # The GPU scorer's margin floors: a JSON file {"min_margin": {"<target row>": floor}} from spec_margin.py's admission
-    # sweep. A candidate whose margin is under its target row's floor is not read and does not count toward the layer's
-    # budget; a row the file omits keeps every candidate. Unset: the GPU scorer's packaged table
-    # (layers/moe/ram_prefetch_margin_floors.json), the CPU scorer none. Empty: no floors.
-    SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS = EnvStr(None)
-    # Path of a folded learned L+2 head file (analysis/dsv41-drive/prefetch-replay/l2_head_export.py) that replaces
-    # the native candidate select. Unset or empty means the native select.
-    SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD = EnvStr(None)
-    # Path of a lane-head file (analysis/dsv41-drive/dspark/export_lane_head.py): a per-layer head run at each
-    # graph gather, between the router and the fused route plan, that keys the miss lanes by how likely each routed
-    # expert is to be routed again by the next verify, so the GPU copies (and the VRAM hot cache keeps) those and the
-    # CPU computes the rest. Unset or empty keeps the residency-ranking key. Needs DIRECT residency, CPU experts and
-    # the fused plan; its device bytes (~29 MB with a bf16 PCA) come out of SGLANG_EXPERT_STREAM_HOT_GPU_MB before the
-    # cache is sized. A missing or mismatched file is a ValueError at startup.
-    SGLANG_OPT_LANE_HEAD_PATH = EnvStr(None)
 
     # Layer-major prefill (plan 2026-09-27-dsv41-layer-major-prefill-phase1): a request whose uncached prompt suffix is
     # at least this many tokens runs every chunk through a layer before the next layer, so each layer's experts

@@ -298,7 +298,7 @@ def test_cpu_experts_attach_gives_every_pinned_layer_its_row_of_the_miss_keys(ti
 
 
 def test_with_a_lane_head_each_layer_plans_by_the_heads_keys_and_runs_its_hook(tiers, monkeypatch):
-    """SGLANG_OPT_LANE_HEAD_PATH: the fused plan reads the head's row of keys (a view the hook writes in the graph)
+    """SGLANG_EXPERT_STREAM_LANE_HEAD_PATH: the fused plan reads the head's row of keys (a view the hook writes in the graph)
     instead of the residency ranking's, and the gather calls the layer's hook. Mutation: keeping updater.miss_keys."""
     from sglang.srt.layers.moe.lane_head import LaneHeadGather
 
@@ -336,7 +336,7 @@ def test_a_lane_head_without_cpu_experts_is_refused(tiers):
     service.ensure_started()
     manager = _manager()
     manager.lane_head = SimpleNamespace()
-    with pytest.raises(ValueError, match="SGLANG_OPT_LANE_HEAD_PATH orders the CPU experts"):
+    with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_LANE_HEAD_PATH orders the CPU experts"):
         _attach(service, streamers[0], 1, manager)
 
 

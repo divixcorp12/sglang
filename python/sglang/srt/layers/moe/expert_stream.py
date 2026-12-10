@@ -1604,8 +1604,8 @@ class ExpertStreamer:
         # int64 [num_experts]: the fused plan sorts its miss lanes by it, highest
         # first (CPU experts). None: off.
         self._plan_miss_keys = None
-        # lane_head.LaneHeadGather when SGLANG_OPT_LANE_HEAD_PATH is set: writes _plan_miss_keys at each gather,
-        # right before the fused plan reads them. None: the keys are the residency ranking's.
+        # lane_head.LaneHeadGather when SGLANG_EXPERT_STREAM_LANE_HEAD_PATH is set: writes _plan_miss_keys at each
+        # gather, right before the fused plan reads them. None: the keys are the residency ranking's.
         self.lane_head_hook = None
         # A verify's dead rows ([max_rows, 1] bool, layers/moe/verify_dead_rows.py) during Exl3MoEMethod._apply_graph's
         # gather: the fused plan leaves their routes out of the residency route counts. None: every row is live.
