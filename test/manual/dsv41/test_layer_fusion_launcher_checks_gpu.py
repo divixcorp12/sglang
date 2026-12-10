@@ -3,7 +3,7 @@
 Each case calls a JIT module's ``run`` directly -- what a caller that skips the wrapper does -- with one input wrong and
 every other input valid, and expects the C++ launcher to raise before it launches. Deleting the check that raises the
 case's ``match`` from the launcher turns that case red: the kernel would launch on the bad input instead (a device
-read of a host pointer, a read of mistyped bytes, or, for a width past 32, an overrun of the commit kernel's 32-entry
+read of a host pointer, a read of mistyped bytes, or, for a width past 64, an overrun of the wide kernels' 64-entry
 lane arrays).
 """
 
@@ -29,6 +29,8 @@ def _gather_args(width: int = 6, routes: int = 6, experts: int = 16) -> dict:
         "destinations_out": torch.zeros(width, dtype=torch.int64, device=CUDA),
         "live_out": torch.zeros(width, dtype=torch.bool, device=CUDA),
         "remap_out": torch.zeros(routes, dtype=torch.int32, device=CUDA),
+        "idle_destination": 0,
+        "idle_slot": 0,
     }
 
 
@@ -99,9 +101,9 @@ def _run_route(args: dict) -> None:
 
 
 GATHER_REFUSALS = {
-    "width_past_32": (
-        lambda: _gather_args(width=33),
-        "the shortlist must hold 1-32 entries",
+    "width_past_64": (
+        lambda: _gather_args(width=65),
+        "the shortlist must hold 1-64 entries",
     ),
     "routes_past_64": (
         lambda: _gather_args(routes=65),
@@ -142,9 +144,9 @@ GATHER_REFUSALS = {
 }
 
 COMMIT_REFUSALS = {
-    "width_past_32": (
-        lambda: _commit_args(width=33),
-        "the commit must cover 1-32 lanes",
+    "width_past_64": (
+        lambda: _commit_args(width=65),
+        "the commit must cover 1-64 lanes",
     ),
     "delivered_without_keep": (
         lambda: {**_commit_args(), "keep": None},
@@ -197,14 +199,6 @@ COMMIT_REFUSALS = {
 ROUTE_REFUSALS = {
     "routes_past_64": (lambda: _route_args(routes=65), "remap must hold 1-64 routes"),
     "routes_not_a_multiple_of_tokens": (lambda: _route_args(routes=7, tokens=2), "multiple of the tokens"),
-    "cpu_experts_with_two_tokens": (
-        lambda: {
-            **_route_args(routes=12, tokens=2),
-            "cpu_lanes": torch.zeros(2, dtype=torch.int32, device=CUDA),
-            "cpu_out": 16,
-        },
-        "CPU experts run one token",
-    ),
     "token_sorted_out_wrong_size": (
         lambda: {**_route_args(), "token_sorted_out": torch.zeros(5, dtype=torch.int64, device=CUDA)},
         "token_sorted_out: ",
@@ -238,8 +232,8 @@ ROUTE_REFUSALS = {
         },
         "^x16_out: ",
     ),
-    "cpu_lanes_three_words": (
-        lambda: {**_route_args(), "cpu_lanes": torch.zeros(3, dtype=torch.int32, device=CUDA)},
+    "cpu_lanes_four_words": (
+        lambda: {**_route_args(), "cpu_lanes": torch.zeros(4, dtype=torch.int32, device=CUDA), "cpu_out": 16},
         "cpu_lanes: two words",
     ),
     "cpu_out_missing": (
