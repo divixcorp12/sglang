@@ -38,7 +38,8 @@ pytestmark = pytest.mark.skipif(
     reason="needs a GPU and SGLANG_EXL3_SRC (an exllamav3 checkout)",
 )
 
-EXL3_DIR = os.environ.get("DSV41_EXL3_DIR", "/mnt/nvme2/DeepSeek-V4.1-Flash-EXL3-3.0bpw")
+# Production's expert export (arm_env.EXPERT_DIR) since 2026-10-23; the 3.0 bpw export was deleted.
+EXL3_DIR = os.environ.get("DSV41_EXL3_DIR", "/mnt/nvme0/dsv41-1071/dsv41-1017")
 LAYER = int(os.environ.get("DSV41_PROBE_LAYER", "3"))
 EXPERTS = list(range(0, 384, 32))  # 12 real experts -> 12 slots
 TOP_K = 6
