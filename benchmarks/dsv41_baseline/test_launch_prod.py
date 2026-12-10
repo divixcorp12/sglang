@@ -15,7 +15,8 @@ import pytest
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs pgrep, flock and /proc")
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launch_prod.sh")
-PORT = 47867  # never production's 7867
+# Never production's 7867. Each xdist worker takes PORT and PORT + 1 of its own: the script finds servers by pgrep.
+PORT = 47867 + 2 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
 
 
 def _stand_in(port, *, ignore_term=False):
