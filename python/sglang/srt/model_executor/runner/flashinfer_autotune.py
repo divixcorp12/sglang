@@ -354,7 +354,7 @@ def run_flashinfer_autotune_forward(
 
 def maybe_flashinfer_autotune_speculative_draft(
     runner: BaseRunner,
-    forward_fn: Callable[[], None],
+    forward_fn: Callable[[], object],
     *,
     post_warmup_hook: Optional[Callable[[], None]] = None,
     run_lm_head: bool = True,
