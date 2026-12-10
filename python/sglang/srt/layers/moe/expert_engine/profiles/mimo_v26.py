@@ -48,6 +48,8 @@ class MimoV26Profile:
     router = "sigmoid"
     caps = ProfileCaps(max_experts=384, max_top_k=8, hidden_alignment=8)
     config_type: Optional[type] = None
+    # No floors were fit on MiMo's routes; DSV4.1's table would filter its candidates with another model's margins.
+    ram_prefetch_margin_floors: Optional[str] = None
 
     def strata(self, layer: int) -> None:
         """MiMo has no layer strata (the DSV4.1 handoff's strata are DSV4.1-only)."""

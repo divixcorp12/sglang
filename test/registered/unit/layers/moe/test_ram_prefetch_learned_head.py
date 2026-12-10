@@ -253,7 +253,9 @@ def _enable(path: str, host) -> GpuScorer:
                 ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD", path),
             ):
                 stack.enter_context(getattr(envs, name).override(value))
-            return expert_engine_service.ExpertEngineService._enable_ram_prefetch(host, [0, 1, 2], numa, cpu)
+            return expert_engine_service.ExpertEngineService._enable_ram_prefetch(
+                host, [0, 1, 2], numa, cpu, profile_floors=None
+            )
     finally:
         clear_router_gates()
 

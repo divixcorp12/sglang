@@ -278,7 +278,7 @@ def _check(cfg, budgets) -> None:
         return
     if stream.draft.cpu_experts:
         check_dspark_cpu_experts(cfg)
-    _check_ram_prefetch()
+    _check_ram_prefetch(cfg)
     _check_mirror_caps()
     cpu_experts = stream.cpu_experts.enabled
     speculative = getattr(cfg, "speculative_algorithm", None) is not None
@@ -400,7 +400,22 @@ def _check_slot_map() -> None:
         two_stage_span_weights()
 
 
-def _check_ram_prefetch() -> None:
+def _profile_margin_floors(cfg) -> "str | None":
+    """The model profile's margin floors (``ModelProfile.ram_prefetch_margin_floors``), from the architectures in a
+    local ``config.json``. None when the gate cannot resolve a profile (a remote model path, or a model with no
+    profile); the engine then applies its profile's table at startup."""
+    from sglang.srt.layers.moe.expert_engine.profiles import profile_for_architectures
+
+    try:
+        with open(os.path.join(cfg.model_path, "config.json"), encoding="utf-8") as stream:
+            architectures = json.load(stream).get("architectures")
+        return profile_for_architectures(architectures).ram_prefetch_margin_floors
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+
+def _check_ram_prefetch(cfg) -> None:
     """``prefetch.ram``'s prerequisite and its options' bounds, which the host refuses at enable too.
 
     Runs on the post-parse pass only (the pass before ``parse_cuda_graph_config`` returns first), ahead of the backend
@@ -473,8 +488,8 @@ def _check_ram_prefetch() -> None:
                 else " (gpu is the default scorer; SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs the copy engine too)"
             )
         )
-    floors = ram_prefetch.margin_floors_path(scorer)
-    if horizon > 1 and scorer == "gpu" and floors_setting is None:
+    floors = ram_prefetch.margin_floors_path(scorer, profile_floors=_profile_margin_floors(cfg))
+    if horizon > 1 and floors is not None and floors_setting is None:
         raise ValueError(
             "the packaged margin floors were fit for horizon 1; set SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS "
             "to '' or a horizon-matched table"

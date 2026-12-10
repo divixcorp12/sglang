@@ -32,8 +32,8 @@ def test_a_verify_gather_serves_its_lanes_and_flags_what_it_cannot(tmp_path, fus
     from sglang.srt.layers.moe.expert_hot_cache import ExpertHotCacheManager
     from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
     from sglang.srt.layers.quantization.exl3 import Exl3MoEMethod
-    from sglang.test.dsv41_fake_exl3 import write_fake_exl3
-    from sglang.test.dsv41_ram_miss_fixtures import dsv41_exl3_pairing, service_row_images
+    from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
+    from sglang.test.expert_stream_ram_miss_fixtures import dsv41_exl3_pairing, service_row_images
 
     write_fake_exl3(str(tmp_path), num_layers=1, num_experts=EXPERTS, hidden=HIDDEN, inter=INTER, finite=True)
     source = _source_rows(tmp_path, num_experts=EXPERTS)

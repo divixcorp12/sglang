@@ -16,7 +16,7 @@ from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.kernels.ops.moe.expert_lease_block import cpu_row_bytes, wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import new_page
 from sglang.srt.layers.moe import split_model_calibration as calib
-from sglang.test.dsv41_ram_miss_fixtures import attached_host, fake_cpu_layer, ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import attached_host, fake_cpu_layer, ram_miss_setup
 
 ROW, ROWS, HIDDEN, TOKENS = 1, 2, 8, 6
 FORWARD_NS = 100_000

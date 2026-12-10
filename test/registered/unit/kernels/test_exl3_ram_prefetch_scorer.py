@@ -8,9 +8,9 @@ import torch
 
 from sglang.kernels.ops.moe import expert_stream_transport as es
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_prefetch_fixtures import exact_gate_case as _exact_case
-from sglang.test.dsv41_ram_prefetch_fixtures import gate_reference as reference
-from sglang.test.dsv41_ram_prefetch_fixtures import lead_gate_case as _lead_case
+from sglang.test.expert_stream_ram_prefetch_fixtures import exact_gate_case as _exact_case
+from sglang.test.expert_stream_ram_prefetch_fixtures import gate_reference as reference
+from sglang.test.expert_stream_ram_prefetch_fixtures import lead_gate_case as _lead_case
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 

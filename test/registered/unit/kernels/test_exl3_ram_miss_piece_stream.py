@@ -36,8 +36,8 @@ from sglang.kernels.ops.moe.expert_stream_transport import (
     read_rows_traced,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import attached_host, assert_aborted, ram_miss_setup, run_host_script
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import attached_host, assert_aborted, ram_miss_setup, run_host_script
 
 register_cpu_ci(est_time=90, suite="base-a-test-cpu")
 

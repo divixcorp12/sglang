@@ -19,7 +19,7 @@ import torch
 from sglang.kernels.ops.moe import expert_lease_block as lease
 from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer, spawn_child
+from sglang.test.expert_stream_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer, spawn_child
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -248,7 +248,7 @@ import dataclasses, os, sys, time
 import torch
 from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.kernels.ops.moe.dspark_draft_cpu import DraftCpuAreas
-from sglang.test.dsv41_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer
+from sglang.test.expert_stream_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer
 case = sys.argv[1]
 m = ops._host_module(ops.FAKE_BUILD, "instr")
 areas = DraftCpuAreas(3, 64, pin=False)
@@ -295,7 +295,7 @@ import os, sys, time
 from sglang.kernels.ops.moe import expert_stream_transport as ops
 import tempfile
 from sglang.kernels.ops.moe.dspark_draft_cpu import DraftCpuAreas
-from sglang.test.dsv41_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer
+from sglang.test.expert_stream_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer
 case = sys.argv[1]
 mode = sys.argv[2]
 m = ops._host_module(ops.FAKE_BUILD, "instr")

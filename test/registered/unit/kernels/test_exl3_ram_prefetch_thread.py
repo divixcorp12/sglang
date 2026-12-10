@@ -11,8 +11,8 @@ import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.kernels.ops.moe.expert_stream_transport import FAKE_BUILD
-from sglang.test.dsv41_ram_miss_fixtures import assert_aborted, spawn_child, warm_host_modules
-from sglang.test.dsv41_ram_prefetch_fixtures import LANES, LOGITS, enable, forced, prefetch_rig, trigger
+from sglang.test.expert_stream_ram_miss_fixtures import assert_aborted, spawn_child, warm_host_modules
+from sglang.test.expert_stream_ram_prefetch_fixtures import LANES, LOGITS, enable, forced, prefetch_rig, trigger
 
 register_cpu_ci(est_time=90, suite="base-a-test-cpu")
 
@@ -242,7 +242,7 @@ def test_stop_with_a_read_in_flight_joins_and_reports_the_pool(tmp_path, capfd):
 
 _HUNG = """
 import pathlib, sys, time
-from sglang.test.dsv41_ram_prefetch_fixtures import LOGITS, enable, prefetch_rig, trigger
+from sglang.test.expert_stream_ram_prefetch_fixtures import LOGITS, enable, prefetch_rig, trigger
 rig = prefetch_rig(pathlib.Path(sys.argv[1]))
 enable(rig, LOGITS)
 rig.host.inject_spec(delay_s=30.0)

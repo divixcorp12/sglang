@@ -26,7 +26,7 @@ import torch
 
 from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new_page, page_word, sim_post
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 
 
 def _host(capacity=6):

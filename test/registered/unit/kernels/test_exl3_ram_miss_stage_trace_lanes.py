@@ -9,8 +9,8 @@ from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe import expert_lease_block as lease
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new_page, stage_fields, stage_trace_rows
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import attached_host, ram_miss_setup
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import attached_host, ram_miss_setup
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 

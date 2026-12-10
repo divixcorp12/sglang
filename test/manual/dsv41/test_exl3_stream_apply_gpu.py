@@ -9,7 +9,7 @@ import torch
 from safetensors import safe_open
 
 from sglang.srt.environ import envs
-from sglang.test.dsv41_fake_exl3 import HIDDEN, INTER, write_fake_exl3
+from sglang.test.expert_stream_fake_exl3 import HIDDEN, INTER, write_fake_exl3
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and os.environ.get("SGLANG_EXL3_SRC")),

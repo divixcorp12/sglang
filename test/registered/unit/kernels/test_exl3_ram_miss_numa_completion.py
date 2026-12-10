@@ -15,8 +15,8 @@ from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import FAKE_BUILD, ExpertStreamHost, new_page
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import (
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import (
     assert_aborted,
     fake_cpu_layer,
     ram_miss_setup,
@@ -187,8 +187,8 @@ _SCRIPT = """
 import os, pathlib, sys, time, torch
 from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import FAKE_BUILD, ExpertStreamHost, new_page
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import fake_cpu_layer, ram_miss_setup
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import fake_cpu_layer, ram_miss_setup
 ROW = 1
 s = ram_miss_setup(pathlib.Path(sys.argv[1]), capacity=20, experts=8, mirror_weights=(1.0, 1.0), hidden=256, inter=512)
 page = new_page(pin=False, wire=wire_layout(8, 2))

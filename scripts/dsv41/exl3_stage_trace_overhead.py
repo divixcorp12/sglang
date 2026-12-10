@@ -26,9 +26,9 @@ import torch
 
 from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new_page
-from sglang.test.dsv41_chain_sim import ChainSim
+from sglang.test.expert_stream_chain_sim import ChainSim
 from sglang.kernels.ops.moe.expert_stream_transport import stage_fields
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 
 EXPERTS, CAPACITY = 64, 32
 # One staging slot per lane a request may miss: the largest --rows below.

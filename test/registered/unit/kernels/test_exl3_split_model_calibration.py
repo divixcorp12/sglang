@@ -36,7 +36,7 @@ from sglang.srt.layers.moe.ram_slot_map import (
     split_model_words,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import attached_host, fake_cpu_layer, ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import attached_host, fake_cpu_layer, ram_miss_setup
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 

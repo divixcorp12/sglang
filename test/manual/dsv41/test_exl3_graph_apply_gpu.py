@@ -42,7 +42,7 @@ def _layer(tmp_path):
     from sglang.srt.layers.moe.exl3_shard_row_source import Exl3ShardRowSource
     from sglang.srt.layers.moe.expert_hot_cache import ExpertHotCache
     from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
-    from sglang.test.dsv41_fake_exl3 import write_fake_exl3
+    from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
 
     write_fake_exl3(str(tmp_path), num_layers=1, num_experts=EXPERTS, hidden=HIDDEN, inter=INTER, finite=True)
     layer = torch.nn.Module()

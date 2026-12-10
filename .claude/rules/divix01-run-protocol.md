@@ -103,7 +103,7 @@ them: 50-100 s per expert-stream host variant, serialized by the build lock in `
 so under `pytest -n 8` the queue makes it longer still.
 
 A test whose child process would build a module must warm it in the parent first, where nothing times the wait.
-`run_host_script` (`python/sglang/test/dsv41_ram_miss_fixtures.py`) is the worked example: it calls
+`run_host_script` (`python/sglang/test/expert_stream_ram_miss_fixtures.py`) is the worked example: it calls
 `warm_host_modules` with the variant and lane count its child script constructs, then spawns. Start every such child
 with `spawn_child` in the same file, which does both steps. The child has no conftest, so it also loads the default
 build through `host_layout()`, and a child that serves a miss builds `uring_file_reader`; the helper warms both.

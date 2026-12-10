@@ -536,6 +536,10 @@ class CaptureFlags(_FlagGroupBase):
     # free hidden_states that the dual-stream MoE shared expert reads afterward.
     disable_dispose_tensor: bool = False
 
+    # Set at model build by a layer whose captured decode replaces its host nodes with device work (the Engram
+    # device-wait lookup); a breakable graph capture then refuses any host node, which would block cudaGraphLaunch.
+    forbid_host_nodes: bool = False
+
 
 class MoeFlags(_FlagGroupBase):
     """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler

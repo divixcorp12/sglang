@@ -10,6 +10,7 @@ from sglang.srt.layers import engram
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
+from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -116,6 +117,28 @@ def test_outside_capture_the_embedding_forward_looks_up():
     module = SimpleNamespace(file_table=table)
     out = engram.EngramEmbedding.forward(module, torch.tensor([[5]]))
     assert out.tolist() == [[[10.0] * DIM]] and table.calls == 1
+
+
+def test_a_device_wait_engram_makes_breakable_captures_refuse_host_nodes(monkeypatch):
+    """Building an Engram layer with the device wait is what makes a breakable capture refuse host nodes; the graph
+    backend reads the capture flag, not the Engram env.
+
+    Mutant: Engram.__init__ drops the flag write -- red (a stray host node would then be captured silently).
+    Mutant: the flag is set whatever the env -- red (a host-node lookup would be refused).
+    """
+    monkeypatch.setattr(engram, "EngramEmbedding", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(engram, "ReplicatedLinear", lambda *args, **kwargs: torch.nn.Identity())
+    config = SimpleNamespace(rms_norm_eps=1e-6, hidden_size=DIM, hc_mult=2)
+    layout = SimpleNamespace(layer_ids=(1,), num_embeddings=(8,), head_dim=DIM, max_ngram_size=2, n_heads=1)
+    capture = get_flags().capture
+    with capture.override(forbid_host_nodes=False):
+        monkeypatch.setenv("SGLANG_DSV41_ENABLE_ENGRAM_DEVICE_WAIT", "0")
+        engram.Engram(config, layer_id=1, layout=layout)
+        assert not capture.forbid_host_nodes
+        monkeypatch.setenv("SGLANG_DSV41_ENABLE_ENGRAM_DEVICE_WAIT", "1")
+        engram.Engram(config, layer_id=1, layout=layout)
+        assert capture.forbid_host_nodes
+
 
 
 if __name__ == "__main__":

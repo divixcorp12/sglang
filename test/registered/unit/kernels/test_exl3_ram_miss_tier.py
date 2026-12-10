@@ -21,8 +21,14 @@ from sglang.kernels.ops.moe.expert_stream_transport import (
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import assert_aborted, ram_miss_setup, run_host_script, same_bytes, spawn_child
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import (
+    assert_aborted,
+    ram_miss_setup,
+    run_host_script,
+    same_bytes,
+    spawn_child,
+)
 
 W = wire_layout(8)
 DEMAND_RING, DEMAND_RECORDS, RECORD_BYTES, PAGE_BYTES = W.demand_ring, W.demand_records, W.record_bytes, W.page_bytes
@@ -338,7 +344,7 @@ _MAPPING_ROW = """
 import pathlib, sys, torch
 from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new_page
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 s = ram_miss_setup(pathlib.Path(sys.argv[1]))
 host = ExpertStreamHost(s.tables, page=new_page(pin=False, wire=wire_layout(8)), slot_map=torch.full((2, 6), -1, dtype=torch.int32))
 try:

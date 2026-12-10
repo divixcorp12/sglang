@@ -29,8 +29,8 @@ from sglang.kernels.ops.moe import expert_stream_transport as es
 from sglang.kernels.ops.moe.expert_stream_transport import new_page
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import (
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import (
     assert_aborted,
     attached_host,
     fake_cpu_layer,
@@ -396,7 +396,7 @@ def test_the_split_is_retuned_at_run_time_and_checked(tmp_path):
 _SCRIPT_HOST = """
         sys.path.insert(0, {here!r})
         from test_exl3_ram_miss_cpu_experts import ROW, ROWS, HIDDEN, DST_ROWS, _cores, _split
-        from sglang.test.dsv41_ram_miss_fixtures import fake_cpu_layer
+        from sglang.test.expert_stream_ram_miss_fixtures import fake_cpu_layer
         from sglang.srt.layers.moe.ram_slot_map import LaneKind
         host.enable_copy_engine(-1)
         dst = {{n: torch.zeros((DST_ROWS,) + tuple(v.shape[1:]), dtype=v.dtype) for n, v in s.slabs[ROW].items()}}

@@ -10,7 +10,7 @@ import struct
 
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_prefetch_fixtures import LOGITS, _served, enable, forced, load, prefetch_rig, trigger
+from sglang.test.expert_stream_ram_prefetch_fixtures import LOGITS, _served, enable, forced, load, prefetch_rig, trigger
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 

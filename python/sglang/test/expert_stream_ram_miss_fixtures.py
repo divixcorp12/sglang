@@ -24,7 +24,7 @@ from sglang.srt.layers.moe import exl3_row_image as ri
 from sglang.srt.layers.moe.exl3_expert_layout import build_exl3_expert_layout
 from sglang.srt.layers.moe.exl3_shard_row_source import Exl3ShardRowSource
 from sglang.srt.layers.moe.expert_host_tier import allocate_host_slab
-from sglang.test.dsv41_fake_exl3 import write_fake_exl3
+from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
 
 
 @dataclass
@@ -285,7 +285,7 @@ def draft_cpu_host(mode: str, areas, *, cores, threads: int, keep_warm_us: int,
     from sglang.kernels.ops.moe.dspark_draft_cpu import DraftCpuHost
     from sglang.kernels.ops.moe.expert_lease_block import wire_layout
     from sglang.kernels.ops.moe.expert_stream_transport import new_page
-    from sglang.test.dsv41_chain_sim import ChainSim
+    from sglang.test.expert_stream_chain_sim import ChainSim
 
     layout = FAKE_BUILD if layout is None else layout
     if mode == "draft_only":
@@ -408,8 +408,8 @@ import pathlib, sys, time
 import torch
 from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new_hot_page, new_page, page_word
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 s = ram_miss_setup(pathlib.Path(sys.argv[1]), capacity=int(sys.argv[2]))
 page, hot_page = new_page(pin=False, wire=wire_layout({HOST_SCRIPT_LANES})), new_hot_page(6, pin=False)
 host = ExpertStreamHost(s.tables, page=page, slot_map=torch.full((2, 6), -1, dtype=torch.int32), variant="{HOST_SCRIPT_VARIANT}"%s)

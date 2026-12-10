@@ -1,8 +1,8 @@
 """The real service on the slot-map protocol, driven by a Python stand-in for the device (CPU): staging slots, victims
 chosen at record time, map deltas, and the host's checks of what the device typed (LEASE_PROTOCOL.md).
 
-The stand-in (sglang/test/dsv41_chain_sim.py) types lanes with the Python reference; each test names the mutation of
-the service it must fail under.
+The stand-in (sglang/test/expert_stream_chain_sim.py) types lanes with the Python reference; each test names the
+mutation of the service it must fail under.
 """
 
 import faulthandler
@@ -16,8 +16,8 @@ from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import assert_aborted, ram_miss_setup, run_host_script, same_bytes
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import assert_aborted, ram_miss_setup, run_host_script, same_bytes
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 

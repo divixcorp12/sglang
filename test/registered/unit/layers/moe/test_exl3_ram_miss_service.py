@@ -22,9 +22,9 @@ from sglang.srt.layers.moe.expert_engine import service as module
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import Exl3ExpertFormat
 from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_fake_exl3 import write_fake_exl3
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import (
+from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import (
     ROW_IMAGE_DIM,
     DirectUpdaterStandIn,
     dsv41_exl3_pairing,

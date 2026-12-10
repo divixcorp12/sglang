@@ -1473,7 +1473,7 @@ class Envs:
     # [2, 16]; a chunk holds half as many tokens). 16 by default: an expert shared by up to 8 verify tokens decodes its
     # weights once (DSV41_REFERENCE.md 33.20; chunks of 5-8 tokens through register_band_halves). The generic plan
     # keeps chunks of at most 4 tokens. 0 keeps the kernel source's default (4). A nonzero value builds into its own
-    # extension (flavor _m<N>). SGLANG_DSV41_CPU_EXPERTS only: the vendored kernel keeps its own.
+    # extension (flavor _m<N>). SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS only: the vendored kernel keeps its own.
     SGLANG_EXL3_CPU_MAX_M = EnvInt(16)
     # The optimized EXL3 CPU kernel is compiled into the expert-stream host module, with CXX, which must be GCC 15
     # (kernels/ops/moe/cpu_kernel_build.py check_kernel_compiler). When set it must name the same compiler as CXX.
@@ -2014,6 +2014,30 @@ class Envs:
     SGLANG_CRASH_ON_NUMA_BIND_FAILURE = EnvBool(False)
 
     # ===================================================================
+    # Layer-major prefill
+    # ===================================================================
+
+    # Layer-major prefill (plan 2026-09-27-dsv41-layer-major-prefill-phase1): a request whose uncached prompt suffix is
+    # at least this many tokens runs every chunk through a layer before the next layer, so each layer's experts
+    # stream once per prompt. 0 turns it off. Model- and quant-agnostic; the model must provide an adapter.
+    SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS = EnvInt(0)
+    # Lets layer-major prefill run under DSpark: the late-layer tail captures the draft's aux hiddens and the pass
+    # reports them at whole-extend row indices for the KV injection. Off: launch_refusal refuses DSpark as before.
+    SGLANG_ENABLE_LAYER_MAJOR_PREFILL_DSPARK = EnvBool(False)
+    # Layer-major expert residency (layers/moe/prefill_residency.py): a buffer of this many expert rows keeps the experts
+    # one chunk of a layer read for the layer's later chunks, so each is read once per prompt. 0 turns it off. Stage 0:
+    # a plain allocation at the first layer-major pass, so the launch must leave it free (a smaller hot cache).
+    SGLANG_LAYER_MAJOR_EXPERT_RESIDENCY_ROWS = EnvInt(0)
+    # Stage 1 of the above: the rows are the late layers' (never run in the pass loop) VRAM hot-cache slots, lent in
+    # place for the pass and reloaded from the pinned RAM tier before the late-layer tail, so no buffer is allocated
+    # and the hot cache keeps its size. On by default (owner, 2026-10-18); only acts with ROWS > 0, and then the launch
+    # refuses prefetch pull mode and GPU drip slots. 0 gives stage 0's allocated buffer back.
+    SGLANG_LAYER_MAJOR_EXPERT_RESIDENCY_LEND = EnvBool(True)
+    # NUMA node for the layer-major host state store; node 0 is kept near full by the expert tier (DSV41_REFERENCE
+    # §25.4, 27.17).
+    SGLANG_LAYER_MAJOR_STATE_NUMA_NODE = EnvInt(1)
+
+    # ===================================================================
     # DeepSeek V4
     # ===================================================================
 
@@ -2121,26 +2145,6 @@ class Envs:
     # Test only: test/manual/dsv41/test_bs1_build_digest.py skips, instead of failing, when nvcc or the GPU arch differs
     # from its golden's (the golden is then stale: re-record it). Off by default.
     SGLANG_TEST_BS1_DIGEST_TOOLCHAIN_ACKNOWLEDGED = EnvBool(False)
-
-    # Layer-major prefill (plan 2026-09-27-dsv41-layer-major-prefill-phase1): a request whose uncached prompt suffix is
-    # at least this many tokens runs every chunk through a layer before the next layer, so each layer's experts
-    # stream once per prompt. 0 turns it off. Model- and quant-agnostic; the model must provide an adapter.
-    SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS = EnvInt(0)
-    # Lets layer-major prefill run under DSpark: the late-layer tail captures the draft's aux hiddens and the pass
-    # reports them at whole-extend row indices for the KV injection. Off: launch_refusal refuses DSpark as before.
-    SGLANG_ENABLE_LAYER_MAJOR_PREFILL_DSPARK = EnvBool(False)
-    # Layer-major expert residency (layers/moe/prefill_residency.py): a buffer of this many expert rows keeps the experts
-    # one chunk of a layer read for the layer's later chunks, so each is read once per prompt. 0 turns it off. Stage 0:
-    # a plain allocation at the first layer-major pass, so the launch must leave it free (a smaller hot cache).
-    SGLANG_LAYER_MAJOR_EXPERT_RESIDENCY_ROWS = EnvInt(0)
-    # Stage 1 of the above: the rows are the late layers' (never run in the pass loop) VRAM hot-cache slots, lent in
-    # place for the pass and reloaded from the pinned RAM tier before the late-layer tail, so no buffer is allocated
-    # and the hot cache keeps its size. On by default (owner, 2026-10-18); only acts with ROWS > 0, and then the launch
-    # refuses prefetch pull mode and GPU drip slots. 0 gives stage 0's allocated buffer back.
-    SGLANG_LAYER_MAJOR_EXPERT_RESIDENCY_LEND = EnvBool(True)
-    # NUMA node for the layer-major host state store; node 0 is kept near full by the expert tier (DSV41_REFERENCE
-    # §25.4, 27.17).
-    SGLANG_LAYER_MAJOR_STATE_NUMA_NODE = EnvInt(1)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

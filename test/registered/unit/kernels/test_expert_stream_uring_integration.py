@@ -13,7 +13,7 @@ from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.expert_host_tier import allocate_host_slab_arena
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes
 
 from test_expert_stream_uring_native import _run_native, uring_native_binary  # noqa: F401
 

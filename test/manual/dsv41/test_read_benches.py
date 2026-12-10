@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "sc
 import bench_expert_reads  # noqa: E402
 import bench_split_vs_repack  # noqa: E402
 
-from sglang.test.dsv41_fake_exl3 import write_fake_exl3  # noqa: E402
+from sglang.test.expert_stream_fake_exl3 import write_fake_exl3  # noqa: E402
 
 
 def test_bench_reports_throughput(tmp_path):

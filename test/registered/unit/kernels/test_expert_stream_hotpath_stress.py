@@ -12,7 +12,7 @@ from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test import hotpath_script as hp
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import same_bytes
+from sglang.test.expert_stream_ram_miss_fixtures import same_bytes
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 

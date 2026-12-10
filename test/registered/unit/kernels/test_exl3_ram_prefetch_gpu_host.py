@@ -12,7 +12,7 @@ import torch
 
 from sglang.kernels.ops.moe.expert_stream_transport import CAND_FLAG_OVERSIZE
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_prefetch_fixtures import (
+from sglang.test.expert_stream_ram_prefetch_fixtures import (
     LOGITS,
     enable,
     enable_gpu,

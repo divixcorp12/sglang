@@ -96,7 +96,7 @@ def build_setup(root: Path, experts: int, mirror_roots: tuple[Path, Path] | None
     from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES, Exl3ExpertFormat
     from sglang.srt.layers.moe.expert_engine.formats.exl3_tables import exl3_ram_miss_tables
     from sglang.srt.layers.moe.expert_host_tier import allocate_host_slab
-    from sglang.test.dsv41_fake_exl3 import write_fake_exl3
+    from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
 
     root.mkdir(parents=True, exist_ok=True)
     write_fake_exl3(str(root), num_layers=2, num_experts=experts, hidden=ROW_HIDDEN, inter=ROW_INTER)

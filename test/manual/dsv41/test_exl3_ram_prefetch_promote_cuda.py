@@ -19,8 +19,8 @@ from lease_chain_rig import EXPERTS, LAYERS, Chain  # noqa: E402
 
 from sglang.kernels.ops.moe.expert_stream_transport import FAKE_BUILD  # noqa: E402
 from sglang.srt.layers.moe.ram_slot_map import LaneKind  # noqa: E402
-from sglang.test.dsv41_ram_miss_fixtures import fake_cpu_layer, paused  # noqa: E402
-from sglang.test.dsv41_ram_prefetch_fixtures import HIDDEN, enable, x_token_bytes  # noqa: E402
+from sglang.test.expert_stream_ram_miss_fixtures import fake_cpu_layer, paused  # noqa: E402
+from sglang.test.expert_stream_ram_prefetch_fixtures import HIDDEN, enable, x_token_bytes  # noqa: E402
 
 HITS = {int(LaneKind.HIT_COPY), int(LaneKind.HIT_SM), int(LaneKind.HIT_CPU)}
 

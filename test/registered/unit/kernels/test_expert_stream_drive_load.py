@@ -18,8 +18,8 @@ from sglang.kernels.ops.moe.expert_stream_transport import (
     read_rows_drive_load,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes
-from sglang.test.dsv41_ram_prefetch_fixtures import load, prefetch_rig
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes
+from sglang.test.expert_stream_ram_prefetch_fixtures import load, prefetch_rig
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 
