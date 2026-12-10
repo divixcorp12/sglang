@@ -14,6 +14,9 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
     run_dense_cuda_graph_decode_case,
 )
+from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_extend_runner import (
+    run_dense_draft_extend_v2_cuda_graph_case,
+)
 from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_runner import (
     run_dense_spec_verify_case,
     run_dense_spec_verify_cuda_graph_case,
@@ -393,6 +396,46 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
                     topk=topk,
                     spec_kind=spec_kind,
                 )
+
+
+    # A sliding-window draft model (MiMo's MTP layer) in the draft-extend graph: the captured window metadata is the
+    # eager extend path's, over the prefix only, within the window and past it.
+    DRAFT_EXTEND_V2_CUDA_GRAPH_CASES = (
+        DenseAttentionCase(
+            name="runner_cuda_graph_eagle_draft_extend_v2_swa_within_window",
+            backend="triton",
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(2, 3),
+            extend_lens=(3, 3),
+            sliding_window_size=4,
+        ),
+        DenseAttentionCase(
+            name="runner_cuda_graph_eagle_draft_extend_v2_swa_above_window",
+            backend="triton",
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(6, 9),
+            extend_lens=(3, 3),
+            sliding_window_size=4,
+        ),
+    )
+
+    def test_runner_mode_eagle_draft_extend_v2_cuda_graph_cases(self):
+        for case in self.DRAFT_EXTEND_V2_CUDA_GRAPH_CASES:
+            for pad_style in ("small_real", "prod_fill"):
+                for capture_bs in (case.batch_size, case.batch_size * 2):
+                    with self.subTest(case=case.name, pad_style=pad_style, capture_bs=capture_bs):
+                        run_dense_draft_extend_v2_cuda_graph_case(
+                            self,
+                            case,
+                            cuda_graph_capture_batch_size=capture_bs,
+                            pad_style=pad_style,
+                        )
 
 
 if __name__ == "__main__":

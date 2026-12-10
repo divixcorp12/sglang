@@ -347,7 +347,7 @@ Order: the owner signs off the table in 6.2 first. F145 required its env merge t
   over ten prompts is 237.8 ms/token; the first prompt takes 17.9 s.
 
 Launch (bench recipe): `--tp 1 --disable-cuda-graph --skip-server-warmup --disable-overlap-schedule
---disable-radix-cache --cpu-offload-gb 12 --offload-group-size 5 --offload-num-in-group 3 --offload-prefetch-step 2
+--disable-radix-cache --cpu-offload-gb 0 --offload-group-size 5 --offload-num-in-group 3 --offload-prefetch-step 2
 --context-length 4096 --max-running-requests 1 --max-total-tokens 8192 --speculative-algorithm EAGLE
 --enable-multi-layer-eagle --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4`, with
 240 slots per layer, 24 threads on cores 28-51, `numactl --interleave=0,1`, `SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING=1`

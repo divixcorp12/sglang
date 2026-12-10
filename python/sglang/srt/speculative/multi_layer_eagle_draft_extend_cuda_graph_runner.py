@@ -217,6 +217,13 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             set_torch_compile_config()
 
         self.backend = resolve_decode_backend(self)
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
+
+        # A breakable graph stores one row count per output; unpruned logits have a row per token, top-k a row per request.
+        if isinstance(self.backend, BreakableCudaGraphBackend) and not self.prune_draft_extend_logits:
+            raise NotImplementedError("a breakable draft-extend graph needs pruned logits (no DP gathered buffer)")
 
         try:
             with model_capture_mode():
@@ -447,7 +454,10 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         def run_once():
             attn_backend.init_forward_metadata_in_graph(forward_batch)
-            return self._run_step_body(forward_batch, num_tokens, bs)
+            ret = self._run_step_body(forward_batch, num_tokens, bs)
+            # Tensors, not the LogitsProcessorOutput: a breakable graph stores the output's dataclass fields only
+            # (dropping topk_p/topk_index), cut to one row count (the per-token hidden states are not request rows).
+            return ret.next_token_logits, ret.topk_p, ret.topk_index
 
         with forward_context(ForwardContext(attn_backend=attn_backend)):
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
@@ -905,10 +915,10 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
     def replay(self, step: int):
         """Replay ``step``'s graph at the prepared bucket. Returns
         ``(LogitsProcessorOutput, topk_p, topk_index)`` sliced to the real
-        batch size."""
+        batch size; the step's hidden states stay in ``buffers.hidden_states``."""
         runner = self.runners[step]
         runner.raw_bs = self.raw_bs
-        out = runner.replay(
+        next_token_logits, topk_p, topk_index = runner.replay(
             self.bs,
             self.seq_lens_sum,
             self._replay_spec_info,
@@ -918,21 +928,9 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             kv_loc_cols=self._kv_loc_cols,
         )
         raw_bs = self.raw_bs
-        raw_num_tokens = self.raw_num_tokens
-        num_logit_rows = raw_bs if self.prune_draft_extend_logits else raw_num_tokens
-        logits_output = LogitsProcessorOutput(
-            next_token_logits=out.next_token_logits[:num_logit_rows],
-            hidden_states=(
-                out.hidden_states[:raw_num_tokens]
-                if out.hidden_states is not None
-                else None
-            ),
-        )
-        return (
-            logits_output,
-            out.topk_p[:raw_bs],
-            out.topk_index[:raw_bs],
-        )
+        num_logit_rows = raw_bs if self.prune_draft_extend_logits else self.raw_num_tokens
+        logits_output = LogitsProcessorOutput(next_token_logits=next_token_logits[:num_logit_rows])
+        return logits_output, topk_p[:raw_bs], topk_index[:raw_bs]
 
     def clone_draft_probs(self) -> torch.Tensor:
         """Materialize the in-graph-written proposal q [raw_bs, num_steps, vocab]

@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (
     GptqInt3CpuTrait,
 )
 from sglang.srt.layers.moe.cpu_experts.threading_config import parse_cpu_list
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph
 
 logger = logging.getLogger(__name__)
 
@@ -433,14 +434,22 @@ class GptqInt3CpuExperts(nn.Module):
         self.rows_per_group_call = max(1, min(self.runtime.max_rows, _SCRATCH_FLOATS // per_row))
 
     def forward(self, hidden_states: torch.Tensor, topk_output: Any) -> torch.Tensor:
+        # Passed apart: a graph break's tuple arguments come back as plain tuples on replay.
+        return self._forward_on_host(hidden_states, topk_output.topk_ids, topk_output.topk_weights)
+
+    # In a breakable decode CUDA graph this runs between captured segments, eagerly on every replay.
+    @eager_on_graph
+    def _forward_on_host(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor
+    ) -> torch.Tensor:
         rows = hidden_states.shape[0]
         if rows == 0:
             return torch.zeros_like(hidden_states)
         entered = time.perf_counter()
         # The first copy to the host waits for everything the device still has queued for this layer.
         x = hidden_states.to(device="cpu", dtype=torch.float16).contiguous()
-        ids = topk_output.topk_ids.to(device="cpu", dtype=torch.int64)
-        weights = topk_output.topk_weights.to(device="cpu", dtype=torch.float32).contiguous()
+        ids = topk_ids.to(device="cpu", dtype=torch.int64)
+        weights = topk_weights.to(device="cpu", dtype=torch.float32).contiguous()
         copied = time.perf_counter()
         out = torch.empty((rows, self.hidden_size), dtype=torch.float32, device="cpu")
         if rows <= self.rows_per_call:
