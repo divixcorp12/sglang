@@ -23,8 +23,8 @@ namespace sglang::formats::fake {
 /// \brief The fake's params: it takes no list.
 struct FakeParams {};
 
-/// \brief The most lanes a recorded call keeps (the wire's widest build).
-inline constexpr int kFakeMaxLanes = 32;
+/// \brief The most lanes a recorded call keeps (the wire's widest build: lease_layout.h allows 1..64 lanes).
+inline constexpr int kFakeMaxLanes = 64;
 
 struct __attribute__((visibility("hidden"))) FakeCpuKernel {
   using Params = FakeParams;
