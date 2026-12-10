@@ -1,5 +1,10 @@
 # DeepSeek V4.1 Flash — scoping reference
 
+> **Environment names.** The env names in the dated sections are the ones in force when each section was
+> written; the expert-streaming names have since been renamed to `SGLANG_EXPERT_STREAM_*`, and a launch that
+> sets an old one is refused with a message naming the replacement (the table is `REMOVED_ENV` in
+> `python/sglang/srt/layers/moe/expert_engine/removed_env.py`). "Running the benchmark server" and section 32
+> use the current names.
 
 ```
 Production starts through a short wrapper on divix01, which runs the real launcher from the prod checkout.
@@ -149,7 +154,7 @@ Expert-row mirroring, Engram host-node io_uring, leases, DIRECT insertion, eight
 pack workers, and the fused expert planner need no override — they are in
 `base_env()`. (Since 2026-09-29 there are no pack workers and no lease knob: row images and lease mode are
 unconditional, §29.8.) Note that mirroring
-applies to *expert rows* (`SGLANG_MOE_EXPERT_MIRROR_DIRS`), not to the Engram tables,
+applies to *expert rows* (`SGLANG_EXPERT_STREAM_MIRROR`, key `dirs`), not to the Engram tables,
 which are read from `SGLANG_DSV41_ENGRAM_TABLE_DIR` on `/mnt/nvme2` and are unmirrored.
 
 ### What to compare against
@@ -160,9 +165,9 @@ cannot serve as a matched baseline for the current recipe:
 | arm shape | token-weighted | mean |
 |---|---:|---:|
 | default (mirrors on, leases off) | **2.741** | 2.775 |
-| `SGLANG_MOE_EXPERT_MIRROR_DIRS=` (mirrors off) | **2.102** | 2.003 |
+| `SGLANG_EXPERT_STREAM_MIRROR='{"dirs": ""}'` (mirrors off) | **2.102** | 2.003 |
 
-> **Both cells used `SGLANG_MOE_PINNED_HOST_MB=71680`; the current harness uses 51200
+> **Both cells used `SGLANG_EXPERT_STREAM_PINNED_HOST_MB=71680`; the current harness uses 51200
 > and also changes DIRECT insertion, leases, row workers, context length, and prefix
 > caching.** The old budget could no longer start on divix01 — the
 > pinned buffer alone exceeded NUMA node 0's free memory, so the server exhausted node 0
@@ -6556,10 +6561,20 @@ Each step on master, test-first, CPU and GPU suites on divix01 before the push.
 
 ## 32. Environment variables (2026-10-02)
 
+Names brought up to date 2026-12-09; defaults and production values are as of 2026-10-02 unless the rename changed a
+value's form.
+
 The variables a DeepSeek V4.1 EXL3 deployment reads, grouped by what they control. Defaults are the code's;
 "Production" is the value `benchmarks/dsv41_baseline/arm_env.py` (`base_env()`) sets when it differs from the default, and `-` means
-the recipe leaves the variable alone. Most `SGLANG_DSV41_*` flags are parsed once by `Dsv41Config.from_envs`
-(`python/sglang/srt/dsv41_config.py`). The full descriptions are in
+the recipe leaves the variable alone. The expert-streaming engine's names are resolved once by
+`python/sglang/srt/layers/moe/expert_engine/config.py`, the model's own `SGLANG_DSV41_*` names by `Dsv41Config.from_envs`
+(`python/sglang/srt/dsv41_config.py`). Six engine names each take one JSON object: `SGLANG_EXPERT_STREAM_TRACE`,
+`SGLANG_EXPERT_STREAM_URING`, `SGLANG_EXPERT_STREAM_MIRROR`, `SGLANG_EXPERT_STREAM_CPU_SPLIT`,
+`SGLANG_EXPERT_STREAM_CPU_TWO_STAGE` and `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH`. The tables name a member as the variable
+plus its key, and a dotted key is a nested object:
+`SGLANG_EXPERT_STREAM_TRACE='{"sync_wait_nvtx": true, "route": {"dir": "<dir>"}}'` sets the keys `sync_wait_nvtx` and
+`route.dir`. Values are JSON-typed (a boolean is `true` or `false`), an unknown key is refused, and unset or empty keeps
+every default. The full descriptions are in
 [`docs/docs/references/environment_variables.mdx`](docs/docs/references/environment_variables.mdx); declarations are in
 `python/sglang/srt/environ.py`. An explicitly set variable always wins over a `--moe-offload-preset` fill.
 
@@ -6567,19 +6582,19 @@ the recipe leaves the variable alone. Most `SGLANG_DSV41_*` flags are parsed onc
 
 | Variable | Default | Production | What it does |
 |---|---|---|---|
-| `SGLANG_DSV41_EXPERT_STREAM` | `False` | `1` | Streams the EXL3 routed experts from disk; the loader skips them. Eager or breakable graph only. |
-| `SGLANG_DSV41_EXPERT_DIR` | `""` | the EXL3 shard dir | Shards the experts are read from; required when streaming. |
-| `SGLANG_MOE_EXPERT_ROW_SOURCE` | `auto` | `shards` | Where host rows are read from (`auto`, `files`, `tensor`, or a format kind). |
-| `SGLANG_MOE_EXPERT_FILE_READER` | `mmap` | `uring_direct` | `mmap`, `uring` or `uring_direct`. |
-| `SGLANG_MOE_EXPERT_MIRROR_DIRS` | `""` | three roots (nvme0, nvme4, nvme2) | `os.pathsep`-separated byte-identical checkpoint copies; non-empty reads every row from all roots at once. |
-| `SGLANG_MOE_EXPERT_MIRROR_WEIGHTS` | `""` | - | Colon-separated read shares per root (`0` drops one); empty is equal. |
-| `SGLANG_MOE_PINNED_HOST_MB` | `0` | `81920` | Pinned host tier of expert rows, in MiB. Mutually exclusive with `SGLANG_MOE_EXPERT_HOST_ARENA`. |
-| `SGLANG_MOE_PINNED_HOST_NUMA_MB` | `""` | `0:40960,1:40960` | Per-NUMA-node split of the pinned tier; must sum to `SGLANG_MOE_PINNED_HOST_MB`. |
-| `SGLANG_MOE_HOT_GPU_MB` | `0` | `16080` | GPU hot expert cache in MiB; counts against `--mem-fraction-static`. |
-| `SGLANG_MOE_EXPERT_GRAPH_GATHER` | `False` | `1` | Decode-sized gathers without host syncs, so CUDA graphs capture them. |
-| `SGLANG_MOE_EXPERT_FUSED_PLAN` | `False` | `1` | One fused kernel plans BS1 graph-gather routes. |
-| `SGLANG_MOE_EXPERT_GRAPH_GATHER_SCRATCH_ROWS` | `0` | - | Speculative decoding only: caps graph-gather scratch rows. |
-| `SGLANG_MOE_PREFETCH_MAX_CANDIDATES` | `0` | `0` | NVFP4 prefetch candidates; nonzero is refused with graph gather and the EXL3 gate. |
+| `SGLANG_EXPERT_STREAM_ENABLE` | `False` | `1` | Streams the EXL3 routed experts from disk; the loader skips them. Eager or breakable graph only. |
+| `SGLANG_EXPERT_STREAM_EXPERT_DIR` | `""` | the EXL3 shard dir | Shards the experts are read from; required when streaming. |
+| `SGLANG_EXPERT_STREAM_ROW_SOURCE` | `auto` | `shards` | Where host rows are read from (`auto`, `files`, `tensor`, or a format kind). |
+| `SGLANG_EXPERT_STREAM_FILE_READER` | `mmap` | `uring_direct` | `mmap`, `uring` or `uring_direct`. |
+| `SGLANG_EXPERT_STREAM_MIRROR` key `dirs` | `""` | three roots (nvme0, nvme4, nvme2) | `os.pathsep`-separated byte-identical checkpoint copies; non-empty reads every row from all roots at once. |
+| `SGLANG_EXPERT_STREAM_MIRROR` key `weights` | `""` | - | Colon-separated read shares per root (`0` drops one); empty is equal. |
+| `SGLANG_EXPERT_STREAM_PINNED_HOST_MB` | `0` | `81920` | Pinned host tier of expert rows, in MiB. Mutually exclusive with `SGLANG_EXPERT_STREAM_ENABLE_HOST_ARENA`. |
+| `SGLANG_EXPERT_STREAM_PINNED_HOST_NUMA_MB` | `""` | `0:40960,1:40960` | Per-NUMA-node split of the pinned tier; must sum to `SGLANG_EXPERT_STREAM_PINNED_HOST_MB`. |
+| `SGLANG_EXPERT_STREAM_HOT_GPU_MB` | `0` | `16080` | GPU hot expert cache in MiB; counts against `--mem-fraction-static`. |
+| `SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER` | `False` | `1` | Decode-sized gathers without host syncs, so CUDA graphs capture them. |
+| `SGLANG_EXPERT_STREAM_ENABLE_FUSED_PLAN` | `False` | `1` | One fused kernel plans BS1 graph-gather routes. |
+| `SGLANG_EXPERT_STREAM_GRAPH_GATHER_SCRATCH_ROWS` | `0` | - | Speculative decoding only: caps graph-gather scratch rows. |
+| `SGLANG_EXPERT_STREAM_LEGACY_PREFETCH_MAX_CANDIDATES` | `0` | `0` | NVFP4 prefetch candidates; nonzero is refused with graph gather and the EXL3 gate. |
 | `SGLANG_URING_FILE_READER_QUEUE_DEPTH` | `128` | - | Queue depth of the shared io_uring file reader. |
 | `SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS` | `0` | `8192` | Uncached suffixes this long prefill layer-major; `0` disables. |
 | `SGLANG_LAYER_MAJOR_STATE_NUMA_NODE` | `1` | - | NUMA node of the layer-major host state store. |
@@ -6589,58 +6604,51 @@ the recipe leaves the variable alone. Most `SGLANG_DSV41_*` flags are parsed onc
 
 | Variable | Default | Production | What it does |
 |---|---|---|---|
-| `SGLANG_MOE_GPU_RESIDENCY_UPDATE` | `False` | `1` | Decode residency update as device ops inside the captured graph. Required by the RAM-miss service. |
-| `SGLANG_MOE_HOT_INSERT_ON_MISS_STAGE` | `0` | `2` | `1` SCRATCH, `2` DIRECT (copies misses into victim slots). The RAM-miss service requires `2`. Deprecated alias: `SGLANG_MOE_HOT_INSERT_ON_MISS`. |
-| `SGLANG_MOE_HOT_INSERT_ON_MISS_DECAY` | `0.98` | - | Per-token decay of the victim scores. |
-| `SGLANG_MOE_HOT_FUSED_INSERT` | `False` | - | Stage 1 boundary inserts through a fused Triton kernel. |
-| `SGLANG_MOE_HOT_DYNAMIC` | `False` | `1` | Updates residency while serving. |
-| `SGLANG_MOE_HOT_UPDATE_PREFILL_TOKENS` | `1024` | `256` | Minimum prefill tokens that trigger an update. |
-| `SGLANG_MOE_HOT_UPDATE_DECODE_FORWARDS` | `0` | `1` | Update every N decode forwards; insert-on-miss needs `1`. |
-| `SGLANG_MOE_HOT_MIN_RESIDENCE_FORWARDS` | `8` | `8` | Forwards a promoted expert stays resident. |
-| `SGLANG_MOE_HOT_BENEFIT_RATIO` | `1.0` | - | Score ratio a candidate must exceed to replace an expert. |
-| `SGLANG_MOE_HOT_DECAY_TOKENS` | `0` | - | Decay scores per N routed tokens; `0` is per boundary. |
-| `SGLANG_MOE_HOT_PROMOTION_SIGMAS` | `0.0` | - | Extra noise margin a candidate must lead by. |
-| `SGLANG_MOE_GPU_RESIDENCY_MAX_PROMOTIONS` | `64` | - | Promotions per layer per decode boundary. |
-| `SGLANG_MOE_HOT_ASYNC_PROMOTIONS` | `False` | `0` | Refused by the EXL3 gate. |
-| `SGLANG_MOE_ASYNC_RESIDENCY_SCORES` | `False` | `0` | Asynchronous score copies at boundaries. |
-| `SGLANG_MOE_HOT_SEED` | `""` | - | Startup residency seed JSON. |
-| `SGLANG_MOE_HOT_LOG_INTERVAL` | `100` | `64` | Residency log interval, in boundaries. |
-| `SGLANG_MOE_HOT_METRICS_FILE` | `""` | - | Residency metrics file; empty disables. |
+| `SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE` | `False` | `1` | Decode residency update as device ops inside the captured graph. Required by the RAM-miss service. |
+| `SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE` | `0` | `2` | `1` SCRATCH, `2` DIRECT (copies misses into victim slots). The RAM-miss service requires `2`. The old boolean switch is removed (§32.7). |
+| `SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_DECAY` | `0.98` | - | Per-token decay of the victim scores. |
+| `SGLANG_EXPERT_STREAM_ENABLE_HOT_FUSED_INSERT` | `False` | - | Stage 1 boundary inserts through a fused Triton kernel. |
+| `SGLANG_EXPERT_STREAM_ENABLE_HOT_DYNAMIC` | `False` | `1` | Updates residency while serving. |
+| `SGLANG_EXPERT_STREAM_HOT_UPDATE_PREFILL_TOKENS` | `1024` | `256` | Minimum prefill tokens that trigger an update. |
+| `SGLANG_EXPERT_STREAM_HOT_UPDATE_DECODE_FORWARDS` | `0` | `1` | Update every N decode forwards; insert-on-miss needs `1`. |
+| `SGLANG_EXPERT_STREAM_HOT_MIN_RESIDENCE_FORWARDS` | `8` | `8` | Forwards a promoted expert stays resident. |
+| `SGLANG_EXPERT_STREAM_HOT_BENEFIT_RATIO` | `1.0` | - | Score ratio a candidate must exceed to replace an expert. |
+| `SGLANG_EXPERT_STREAM_HOT_DECAY_TOKENS` | `0` | - | Decay scores per N routed tokens; `0` is per boundary. |
+| `SGLANG_EXPERT_STREAM_HOT_PROMOTION_SIGMAS` | `0.0` | - | Extra noise margin a candidate must lead by. |
+| `SGLANG_EXPERT_STREAM_GPU_RESIDENCY_MAX_PROMOTIONS` | `64` | - | Promotions per layer per decode boundary. |
+| `SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS` | `False` | `0` | Refused by the EXL3 gate. |
+| `SGLANG_EXPERT_STREAM_ENABLE_ASYNC_RESIDENCY_SCORES` | `False` | `0` | Asynchronous score copies at boundaries. |
+| `SGLANG_EXPERT_STREAM_HOT_SEED` | `""` | - | Startup residency seed JSON. |
+| `SGLANG_EXPERT_STREAM_HOT_LOG_INTERVAL` | `100` | `64` | Residency log interval, in boundaries. |
+| `SGLANG_EXPERT_STREAM_TRACE` key `hot_metrics_file` | `""` | - | Residency metrics file; empty disables. |
 
 ### 32.3 RAM-miss service, copy engine and fusion
 
 | Variable | Default | Production | What it does |
 |---|---|---|---|
-| `SGLANG_DSV41_RAM_MISS_TIMEOUT_MS` | `2000` | `2000` | Per-layer in-graph wait bound before fail-stop; the thread watchdog aborts after `max(30 s, 3x)`. |
-| `SGLANG_DSV41_RAM_MISS_SPIN_CORE` | unset | `17` | Core the service thread busy-polls on; its physical core must be its own. |
-| `SGLANG_DSV41_ENABLE_RAM_MISS_COPY_ENGINE` | `False` | `1` | DMA copies of RAM hits on their own thread (§25.3). Requires `CUDA_MODULE_LOADING=EAGER`. |
+| `SGLANG_EXPERT_STREAM_RAM_MISS_TIMEOUT_MS` | `2000` | `2000` | Per-layer in-graph wait bound before fail-stop; the thread watchdog aborts after `max(30 s, 3x)`. |
+| `SGLANG_EXPERT_STREAM_NUMA_CORES` | `""` | `0:ram=17` | Per-NUMA-node thread plans that replace the derived ones, for example `1:ram=51,cpu=28-43,sq=50;0:ram=26`: nodes separated by `;`, keys `ram`, `cpu` and `sq`, each a taskset list. `ram` is the core the service thread busy-polls on (its physical core must be its own), `cpu` the CPU expert pool's cores (at least two; unset, derived from the node's free physical cores), `sq` the io_uring SQPOLL thread's core. Empty derives every node's plan. |
+| `SGLANG_EXPERT_STREAM_COPY_MODE` | `sm_copy` | `copy_engine` | What moves a RAM-resident row into its VRAM slot: `sm_copy` (the in-graph SM copy kernel), `dma` (the legacy streamer's CUDA copy engine) or `copy_engine` (DMA copies of RAM hits on their own thread, §25.3; requires `CUDA_MODULE_LOADING=EAGER`). |
 | `CUDA_MODULE_LOADING` | torch's `LAZY` | `EAGER` | Startup raises unless `EAGER` when the copy engine is on (~1 GiB of device memory). |
-| `SGLANG_DSV41_RAM_HIT_COPY` | `ce` | - | `ce` (DMA) or `sm` (in-graph SM copy). |
-| `SGLANG_DSV41_ENABLE_RAM_MISS_SM_SMALL_COPIES` | `False` | `1` | Copy engine moves only the two trellis tensors; the wait reads the four small ones. |
-| `SGLANG_DSV41_ENABLE_LAYER_FUSION` | `False` | `1` | JIT kernels replace about 89 small torch kernels per layer. |
-| `SGLANG_DSV41_ENABLE_EXL3_CAST_FUSION` | `False` | `1` | BS1 decode cast fusion. |
-| `SGLANG_DSV41_RAM_PREFETCH_PROMOTE` | `False` | - | Defers each row's map delta to the previous row's next record and folds landed prefetch-pool rows into it, so the GPU types them as RAM hits; needs `SGLANG_DSV41_RAM_PREFETCH=1`. |
-| `SGLANG_DSV41_ENABLE_LEASE_PDL` | `False` | `1` | Programmatic dependent launch for the chain kernels. |
-| `SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM` | `False` | - | Shared expert and DIRECT commit on a side stream. |
-| `SGLANG_DSV41_ENABLE_PREFILL_FILLS` | `False` | `1` | Eager pinned-tier misses read by the native reader into the slabs. |
-| `SGLANG_DSV41_ENABLE_PREFILL_SHARE` | `False` | - | Bounds a prefill's pinned-tier admissions per layer. |
-| `SGLANG_DSV41_ENABLE_PREFILL_ROUTE_PLAN` | `False` | `1` | Eager MoE plans routes on the host. |
-| `SGLANG_DSV41_ENABLE_PREFILL_SPLIT_GATHER` | `False` | `1` | Prefill chunk copies resident rows before the filled ones. |
+| `SGLANG_EXPERT_STREAM_RAM_HIT_COPY` | `ce` | - | `ce` (DMA) or `sm` (in-graph SM copy). |
+| `SGLANG_EXPERT_STREAM_ENABLE_SM_SMALL_COPIES` | `False` | `1` | Copy engine moves only the two trellis tensors; the wait reads the four small ones. |
+| `SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_PROMOTE` | `False` | - | Defers each row's map delta to the previous row's next record and folds landed prefetch-pool rows into it, so the GPU types them as RAM hits; needs `SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=1`. |
+| `SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM` | `False` | - | Shared expert and DIRECT commit on a side stream. |
+| `SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE` | `False` | - | Bounds a prefill's pinned-tier admissions per layer. |
 
 ### 32.4 CPU experts (off in the recipe)
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SGLANG_DSV41_CPU_EXPERTS` | `False` | Computes a layer's RAM-tier experts on the CPU. Batch-1 decode only. |
-| `SGLANG_DSV41_CPU_EXPERTS_CORES` | `""` | Optional override of the pool's cores as a taskset list (at least two); unset, derived from the node's free physical cores. `SGLANG_EXPERT_NUMA_CORES` sets per-node plans. |
-| `SGLANG_DSV41_CPU_EXPERTS_THREADS` | `0` | Worker threads, at most one per core; `0` is one per core. |
-| `SGLANG_DSV41_CPU_EXPERTS_SPLIT` | `""` | Nine counts, CPU lanes per n lanes; set, it disables calibration. |
-| `SGLANG_DSV41_CPU_EXPERTS_CPU_MS` / `_LINK_MS` / `_HANDOFF_MS` | `0.52` / `1.0` / `0.02` | Cost model that builds the starting split. |
-| `SGLANG_DSV41_CPU_EXPERTS_RETUNE_BATCHES` | `0` | Batches between re-tunes from measured CPU cost; `0` keeps the table. |
-| `SGLANG_DSV41_ENABLE_CPU_EXPERTS_CALIBRATION` | `True` | Measures the split once when the copy engine arms (§30.1). |
-| `SGLANG_DSV41_CPU_EXPERTS_CALIBRATION_REPS` | `10` | Timed runs per calibration cell. |
-| `SGLANG_DSV41_CPU_EXPERTS_MISSES` | `False` | CPU also computes NVMe misses; needs `SGLANG_DSV41_CPU_EXPERTS`. |
-| `EXL3_MOE_CPU_PIN` | unset | Must be `0` or startup raises. |
+| `SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS` | `False` | Computes a layer's RAM-tier experts on the CPU. Batch-1 decode only. The pool's cores are the `cpu` key of `SGLANG_EXPERT_STREAM_NUMA_CORES` (§32.3). |
+| `SGLANG_EXPERT_STREAM_CPU_EXPERTS_THREADS` | `0` | Worker threads, at most one per core; `0` is one per core. |
+| `SGLANG_EXPERT_STREAM_CPU_SPLIT` key `table` | `""` | Nine counts, CPU lanes per n lanes; set, it disables calibration. |
+| `SGLANG_EXPERT_STREAM_CPU_SPLIT` keys `cpu_ms` / `link_ms` / `handoff_ms` | `0.52` / `1.0` / `0.02` | Cost model that builds the starting split. |
+| `SGLANG_EXPERT_STREAM_CPU_SPLIT` key `retune_batches` | `0` | Batches between re-tunes from measured CPU cost; `0` keeps the table. |
+| `SGLANG_EXPERT_STREAM_CPU_SPLIT` key `calibration` | `True` | Measures the split once when the copy engine arms (§30.1). |
+| `SGLANG_EXPERT_STREAM_CPU_SPLIT` key `calibration_reps` | `10` | Timed runs per calibration cell. |
+| `SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS_MISSES` | `False` | CPU also computes NVMe misses; needs `SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS`. |
+| `SGLANG_EXL3_MOE_CPU_PIN` | unset | Must be `0` or startup raises. |
 | `SGLANG_EXL3_CPU_ACT_RESIDUAL` / `_ACT_BLOCK` | `False` / `0` | Build-time options of the CPU kernel's int8 activations. |
 | `SGLANG_EXL3_CPU_CXX` | `""` | GCC 15 `g++` for the kernel build (the recipe sets the gcc-toolset-15 one). |
 
@@ -6673,24 +6681,48 @@ the recipe leaves the variable alone. Most `SGLANG_DSV41_*` flags are parsed onc
 
 | Variable | What it does |
 |---|---|
-| `SGLANG_DSV41_EXPERT_TRACE_PATH` | One JSON line per streamed MoE layer call, for `scripts/dsv41/tier_sim.py`. |
-| `SGLANG_DSV41_ROUTER_CAPTURE_PATH` | Per-layer router inputs and top-k weights of every graph forward; requires the trace. |
-| `SGLANG_DSV41_SYNC_WAIT_NVTX` | NVTX ranges around host synchronous waits (raw `== "1"`). |
-| `SGLANG_TEST_DSV41_RAM_MISS_FAULT` | Test only: `<demands>:<seconds>` delay before demand reads. |
-| `SGLANG_MOE_ROUTE_TRACE_DIR` / `_MAX_TOKENS` / `_SPECULATIVE` | Debug only: eager decode routing tensors. |
-| `SGLANG_MOE_EXPERT_PREFETCH_*`, `SGLANG_MOE_EXPERT_PREDICTOR*` | Shadow prefetch and predictor studies; the EXL3 gate refuses any pull mode. |
-| `SGLANG_EXPERT_STREAM_URING_*` | io_uring reader options (`QUEUE_DEPTH`, `MODE`, `FIXED_FILES`, `READ_MODE`, `WAIT_MODE`, `SQ_THREAD_IDLE_MS`, `SQ_THREAD_CPU`, `DIAGNOSTICS`, `READ_CUTS`, `SLAB_ARENA`), read by `UringOptions::from_env`, not declared in `environ.py`. |
+| `SGLANG_EXPERT_STREAM_TRACE` key `expert_path` | One JSON line per streamed MoE layer call, for `scripts/dsv41/tier_sim.py`. |
+| `SGLANG_EXPERT_STREAM_TRACE` key `router_capture_path` | Per-layer router inputs and top-k weights of every graph forward; requires the trace. |
+| `SGLANG_EXPERT_STREAM_TRACE` key `sync_wait_nvtx` | NVTX ranges around host synchronous waits (JSON `true`). |
+| `SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT` | Test only: `<demands>:<seconds>` delay before demand reads. |
+| `SGLANG_EXPERT_STREAM_TRACE` keys `route.dir` / `route.max_tokens` / `route.speculative` | Debug only: eager decode routing tensors. |
+| `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH` | Shadow prefetch and predictor studies, one JSON object (keys `predictor`, `model_dir`, `candidates`, `budget`, `apex_tau`, `pull_mode`, `shadow_recall`, `fused_top1`, `calibration`, `calibration_file`, `calibration_provenance`, `predictors`, `predictor_candidates`, `score_interval`, `max_rows`); the EXL3 gate refuses any pull mode. |
+| `SGLANG_EXPERT_STREAM_TRACE` keys `predictor_log_interval` / `predictor_metrics_file` / `predictor_capture.dir` / `predictor_capture.max_gb` / `predictor_capture.shard_rows` / `predictor_capture.frames` | The predictor studies' log interval, metrics file and capture. |
+| `SGLANG_EXPERT_STREAM_URING` | io_uring reader options, one JSON object (keys `queue_depth`, `mode`, `fixed_files`, `read_mode`, `wait_mode`, `sq_thread_idle_ms`, `diagnostics`, `read_cuts`, `slab_arena`), decoded into `UringConfig` (`tiers.uring`). The SQPOLL thread's core is the `sq` key of `SGLANG_EXPERT_STREAM_NUMA_CORES` (§32.3). |
 
 ### 32.7 Deprecated and removed
 
 Set values warn and are ignored: `SGLANG_DSV41_ENABLE_RAM_MISS_ROW_IMAGES`, `SGLANG_DSV41_RAM_MISS_PACK_WORKERS`,
 `SGLANG_DSV41_ENABLE_RAM_MISS_LEASES`, `_TWO_PHASE`, `_PIECE_STREAM`, `SGLANG_DSV41_ENABLE_EXPERT_PREFETCH`,
-`SGLANG_DSV41_ENABLE_NATIVE_PREFETCH`, `SGLANG_DSV41_RAM_MISS_HIT_WAIT_US` (`arm_env.py` still sets it to `100`, so
-production logs the warning), and the `SGLANG_MOE_EXPERT_DOORBELL*` family. `SGLANG_MOE_EXPERT_PREFETCH_PULL` and
-`SGLANG_MOE_HOT_INSERT_ON_MISS` are legacy aliases of their `_MODE` and `_STAGE` replacements. `SGLANG_DSV41_EXPERT_RAM_GIB`
-is retired with no deprecation entry and no read site: a launch script that sets it is ignored and gets no RAM tier,
-with only the generic one-time warning about a missing `SGLANG_MOE_PINNED_HOST_MB` (which does not name the old
-variable); use `SGLANG_MOE_PINNED_HOST_MB`.
+`SGLANG_DSV41_ENABLE_NATIVE_PREFETCH`, `SGLANG_DSV41_RAM_MISS_HIT_WAIT_US`, the `SGLANG_MOE_EXPERT_DOORBELL*` family,
+and the two fusion switches, which are always on now: `SGLANG_DSV41_ENABLE_LAYER_FUSION` (JIT kernels replace about 89
+small torch kernels per layer) and `SGLANG_DSV41_ENABLE_EXL3_CAST_FUSION` (BS1 decode cast fusion).
+
+A name the expert-streaming rename removed is not ignored: it refuses the launch. `check_removed_env`
+(`python/sglang/srt/layers/moe/expert_engine/removed_env.py`) raises at startup, naming every removed variable that is
+set (an empty value counts as set) and what replaces it. Its table, `REMOVED_ENV`, holds the old name of every renamed
+variable in §32.1 to §32.6. The old names that were merged or whose value changed form:
+
+| Removed variable | Replacement |
+|---|---|
+| `SGLANG_DSV41_EXPERT_STREAM`, `SGLANG_MOE_EXPERT_STREAM` | `SGLANG_EXPERT_STREAM_ENABLE`, set to the same `1`/`0`. |
+| `SGLANG_MOE_EXPERT_COPY_BACKEND`, `SGLANG_DSV41_ENABLE_RAM_MISS_COPY_ENGINE` | `SGLANG_EXPERT_STREAM_COPY_MODE`: copy engine `1` is `copy_engine`; with it off, backend `gpu` is `sm_copy` and `dma` is `dma`. |
+| `SGLANG_DSV41_RAM_MISS_SPIN_CORE` | `SGLANG_EXPERT_STREAM_NUMA_CORES` as `<node of the core>:ram=<core>`. |
+| `SGLANG_DSV41_CPU_EXPERTS_CORES` | `SGLANG_EXPERT_STREAM_NUMA_CORES` as `<node of the cores>:cpu=<list>`. |
+| `SGLANG_EXPERT_STREAM_URING_SQ_THREAD_CPU` | `SGLANG_EXPERT_STREAM_NUMA_CORES` as `<the tier's node>:sq=<core>`. |
+| `SGLANG_EXPERT_NUMA_CORES` | `SGLANG_EXPERT_STREAM_NUMA_CORES`, the same value. |
+| `SGLANG_MOE_HOT_INSERT_ON_MISS` | `SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE`: the old boolean `1` means stage `1` (SCRATCH). |
+| `SGLANG_MOE_EXPERT_PREFETCH_PULL` | `SGLANG_EXPERT_STREAM_SHADOW_PREFETCH` key `pull_mode`: `1` is `always`, `0` is `off`. |
+| `SGLANG_DSV41_EXPERT_RAM_GIB` | `SGLANG_EXPERT_STREAM_PINNED_HOST_MB`: the old value was GiB, the new one is MiB. |
+
+Removed with no replacement (a launch that sets one is refused as well):
+
+| Variable | Default | Production | What it did |
+|---|---|---|---|
+| `SGLANG_DSV41_ENABLE_LEASE_PDL` | `False` | `1` | Programmatic dependent launch for the chain kernels. On now whenever the GPU supports it (sm_90+); unset it. |
+| `SGLANG_DSV41_ENABLE_PREFILL_FILLS` | `False` | `1` | Eager pinned-tier misses read by the native reader into the slabs. Always on now; unset it. |
+| `SGLANG_DSV41_ENABLE_PREFILL_ROUTE_PLAN` | `False` | `1` | Eager MoE plans routes on the host. Always on now; unset it. |
+| `SGLANG_DSV41_ENABLE_PREFILL_SPLIT_GATHER` | `False` | `1` | Prefill chunk copies resident rows before the filled ones. Always on now; unset it. |
 
 ## 33. DSpark: the Phase D1 results, and what a graphed verify needs (2026-10-02)
 

@@ -233,19 +233,28 @@ and both rows of the second table.
 - The side stream is still created only by the DeepSeek MoE layer (`models/deepseek_v2.py`); the rename makes the
   switch the engine's, it does not make another model use it.
 
-The two `SGLANG_DSPARK_*` rows are **not** renamed and wait for the owner. The recheck found what the table did not
-weigh:
+The two `SGLANG_DSPARK_*` rows did not get the proposed names. The recheck found what the table did not weigh, and the
+owner chose engine names for both the same day:
 
 - `test_every_replacement_is_a_real_env_and_config_field` requires a replacement to carry an engine prefix and to be an
   engine config field. A `SGLANG_DSPARK_*` name is neither, so it would need an alias, a different deprecation path
   from every other rename here.
 - F145 put the other DSpark trace path into the `SGLANG_EXPERT_STREAM_TRACE` group
-  (`SGLANG_DSPARK_DEBUG_DRAFT_ROUTES_PATH` became `trace.draft_routes_path`). The top-prob log fits there as a key.
+  (`SGLANG_DSPARK_DEBUG_DRAFT_ROUTES_PATH` became `trace.draft_routes_path`). So `SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH`
+  is now that group's key `draft_top_prob_path` (`trace.draft_top_prob_path`).
 - The draft-graph flag acts only on an EXL3 draft (`dspark_graphed_verify.py:39-44`), so it is a format switch more
-  than a DSpark one, and it is a negative name over a positive field (`dspark_draft_graph`).
+  than a DSpark one. `SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH` is now `SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH`
+  (`draft.disable_graph`, default off). The field has the env's sense; before, a positive field (`dspark_draft_graph`)
+  was read from the negated env.
 
-`DSV41_REFERENCE.md` and `docs/docs/references/environment_variables.mdx` still carry old names: three and two of
-these six, next to 85 and 96 names F145 removed. Neither file was brought up to date then, and neither is here.
+Both old names are in `REMOVED_ENV`. `Dsv41ProfileConfig` has no fields left.
+
+The documents followed the same day. `docs/docs/references/environment_variables.mdx` shows the current names
+throughout, with the engine's subsections under "MoE Expert Streaming" and a group env's members written as the
+variable plus its key. `DSV41_REFERENCE.md` does in "Running the benchmark server" and section 32; its dated sections,
+and the dated entries of `DSV_OPTIMIZATION.md`, keep the names in force when they were written, with a note at the top
+of each file. Neither reference gained rows for engine names it never listed (the RAM-prefetch family, the draft
+names, most trace keys).
 
 ### 6.3 Keep: fork names with a DSV label that are DeepSeek model features
 
@@ -279,9 +288,8 @@ A few of these are read from files with generic names (`SGLANG_DSV4_COMPRESS_STA
 
 ### 6.5 Labels that are not toggle names
 
-- **`Dsv41ProfileConfig` in the engine config.** After 6.2 its five fields are generic; the class should become part of
-  `ExpertStreamConfig` (or a profile-neutral section), and `Dsv41Config.ram_miss_fault` should move to the engine
-  config.
+- **`Dsv41ProfileConfig` in the engine config.** Done with 6.2: its five fields are `ExpertStreamConfig` fields, the
+  class is empty (as `MimoV26ProfileConfig` is), and `Dsv41Config.ram_miss_fault` is `copy.ram_miss_fault`.
 - **A DSV4.1-fitted default hides behind a generic scorer.** With the GPU prefetch scorer and no floors file set,
   `margin_floors_path` (`layers/moe/ram_prefetch.py:222`) falls back to `layers/moe/ram_prefetch_margin_floors.json`,
   which was fitted on DSV4.1 routes. A MiMo launch with RAM prefetch would use it silently. The default should come

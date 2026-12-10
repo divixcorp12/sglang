@@ -6,6 +6,10 @@ per verify unless they say ms/token. Run directories are under
 `divix01:/data/models/slang/nvfp4-work/ram-prefetch/` unless a full path is given. `DSV41_REFERENCE.md` remains the
 record of older measurements; when the two disagree on an older number, the reference wins.
 
+**Env names:** entries use the names in force when they were written. The expert-streaming names have been renamed
+since (`SGLANG_EXPERT_STREAM_*`); a launch that sets an old one is refused with its replacement, from `REMOVED_ENV` in
+`python/sglang/srt/layers/moe/expert_engine/removed_env.py`.
+
 **Production on divix01 is stopped. Only the owner restarts it.** Everything new below is opt-in and off by
 default; the owner decides production defaults.
 
@@ -620,7 +624,7 @@ cached, about +150 s per launch. Arms A and D both paid it. dsv41-full40 is now 
       - There is no teardown for the manager, updater or recorder, and RAM-miss service shutdown is one-way.
       - Hook point: `scheduler.init_model_worker`, between attention-backend init and `init_all_cuda_graphs`.
     - **Decision (team-lead): design (C), VMM tail-release**, flag `SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP`
-      (off).
+      (off; now `SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION`).
       - Hot-cache tensors are allocated at an upper-bound capacity on CUDA VMM (2 MiB pages).
       - At the hook, a calibration EXTEND at `--chunked-prefill-size` runs twice through the graph runner's
         `_dummy_run`. The second run measures fragmentation in-launch.
@@ -1141,7 +1145,8 @@ tested (token count, draft confidence, prior score, acceptance) give +0 to -1 hi
       - **Next: (b) v1 gather-time integration**, flag off by default, with a design note before code.
         (c) and (d) stay held.
       - **(b) design approved** (branch `lane-head`; ~1.5 days to tests passing):
-        - Flag `SGLANG_OPT_LANE_HEAD_PATH`: the path is the switch, unset means off and bit-identical.
+        - Flag `SGLANG_OPT_LANE_HEAD_PATH` (now `SGLANG_EXPERT_STREAM_LANE_HEAD_PATH`): the path is the switch, unset
+          means off and bit-identical.
         - One kernel per layer inside `_gather_graph`, right before `plan_graph_routes_fused`, writes
           `keys[row]` for the routed experts. `_plan_miss_keys` then points at them, so CPU lanes take the
           experts least likely to recur. Victim ranking is unchanged.
@@ -1804,7 +1809,8 @@ master's `prod_env()` at `a7cce264fe`.
 | prefetch stack | `RAM_PREFETCH` + horizon 2, T3 head file, cap 2, pool serve, promote, idle2 | no clean served win (DSV41_REFERENCE 33.14-33.37; promote "converts, does not add") | **ship ON as tested (owner, 2026-10-16)**: every stacked served win was measured with it on. The offline comparison was not resolvable: today's arm used -3%, but pool-served -13..-16% outside the 10% gate (T's cold under-prediction), and there is no traced out-of-sample capture (`LANE_TIER_REPLAY_HANDOFF.md`). The head is at `/data/models/slang/prod-assets/ram-prefetch/t3-f109-calib-b075.f0d7a1b1.safetensors` (0444, sha256 `f0d7a1b1...5309`), which launch_prod.sh verifies |
 
 **Parked on master, OFF, and we are coming back to both (owner decision 2026-10-16):**
-- **Lane head** (`lane-head`, handoff `LANE_HEAD_HANDOFF.md`, `SGLANG_OPT_LANE_HEAD_PATH` unset). It is the
+- **Lane head** (`lane-head`, handoff `LANE_HEAD_HANDOFF.md`, `SGLANG_EXPERT_STREAM_LANE_HEAD_PATH` unset; the name
+  was `SGLANG_OPT_LANE_HEAD_PATH` until 2026-12-09). It is the
   foundation for the product-emp ranking: P(recur) x the time saved at the expert's live tier, -0.6 to -0.9
   ms/token offline (3.8). Next: measure the cold-lane cost at startup, build the ranking, then the fused kernel and a
   served A/B.
@@ -1814,7 +1820,8 @@ master's `prod_env()` at `a7cce264fe`.
 - The `drip-hot` design note and replay are merged too, so the verdict stays on record (not built).
 
 **Found missing in the review:**
-- `SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM=1`: -1.16 ms/token, 8/8 sessions (2026-09-27), left "for the owner" in
+- `SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM=1` (measured as `SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM=1`): -1.16
+  ms/token, 8/8 sessions (2026-09-27), left "for the owner" in
   DSV41_REFERENCE 33.22. It was measured before the copy engine, was never re-measured, and is in no arm. It needs a
   compatibility check and an A/B before it is enabled.
 - **Production launch has no memory floor.** The arms need node 1 to have 64.91 GiB free (`prelaunch_evict`), and
