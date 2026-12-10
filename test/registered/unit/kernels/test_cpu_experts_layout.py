@@ -1,5 +1,5 @@
-"""Every CPU expert quant has the standard file set and exposes its kernel only through its accessor (entry.h), so a new
-quant is a new directory filling in the same files."""
+"""Every CPU expert quant has the standard file set and exposes its kernel only as a hidden concrete type declared in
+entry.h, which its format names, so a new quant is a new directory filling in the same files."""
 
 from pathlib import Path
 
@@ -20,11 +20,17 @@ def test_every_quant_has_the_standard_files():
         assert STANDARD <= present, (quant, sorted(STANDARD - present))
 
 
-def test_every_quant_declares_its_kernel_accessor():
-    for quant in QUANTS:
+# Since a714a2126a a quant exposes a concrete kernel type, not a CpuExpertKernel accessor: (namespace, type).
+KERNEL_TYPES = {"exl3": ("exl3_cpu", "Exl3CpuKernel"), "nvfp4": ("nvfp4_cpu", "Nvfp4CpuKernel")}
+
+
+def test_every_quant_declares_its_hidden_kernel_type_and_its_format_names_it():
+    for quant, (namespace, kernel) in KERNEL_TYPES.items():
         header = (CSRC / quant / "optimized/entry.h").read_text()
-        assert f"CpuExpertKernel& {quant}_cpu_kernel();" in header, quant
-        assert 'visibility("hidden")' in header, quant
+        assert f'struct __attribute__((visibility("hidden"))) {kernel} {{' in header, quant
+        fmt = (CSRC / "moe/formats" / quant / "format.h").read_text()
+        assert f'#include "../../../{quant}/optimized/entry.h"' in fmt, quant
+        assert f"using CpuKernel = ::sglang::{namespace}::{kernel};" in fmt, quant
 
 
 def test_no_cpu_expert_library_exports_a_c_function():
