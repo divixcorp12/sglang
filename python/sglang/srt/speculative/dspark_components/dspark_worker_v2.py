@@ -785,7 +785,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 # from being the intended precision fallback, skipping the
                 # unused hook avoids paying for two proposal computations.
                 # Built and hooked once: the startup hot-cache calibration's trial capture
-                # (SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP) calls this before the real one,
+                # (SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION) calls this before the real one,
                 # which must reuse the same sampler and hook, not capture a second pair.
                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get() and not self._draft_sampler_built:
                     self._draft_sampler_built = True

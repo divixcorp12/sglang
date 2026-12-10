@@ -410,7 +410,7 @@ def _check_ram_prefetch() -> None:
 
     resolved = resolved_config()
     stream, prefetch = resolved.stream, resolved.stream.prefetch.ram
-    floors_setting = resolved.dsv41.ram_prefetch.margin_floors_path
+    floors_setting = resolved.stream.prefetch.ram.margin_floors_path
     scorer = prefetch.scorer
     if scorer not in ram_prefetch.SCORERS:
         raise ValueError(
@@ -422,7 +422,9 @@ def _check_ram_prefetch() -> None:
     explicit_floors = floors_setting
     if explicit_floors and scorer != "gpu":
         # The floors filter the GPU scorer's candidate page; the CPU scorer would run without them, silently.
-        raise ValueError("SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu")
+        raise ValueError(
+            "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu"
+        )
     deadline = prefetch.idle_deadline_us
     if not 1 <= deadline <= ram_prefetch.MAX_IDLE_DEADLINE_US:
         raise ValueError(
@@ -447,11 +449,11 @@ def _check_ram_prefetch() -> None:
         if explicit_scorer and scorer == "gpu":
             raise ValueError(f"SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu {needs}")
         if explicit_floors:
-            raise ValueError(f"SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS {needs}")
+            raise ValueError(f"SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS {needs}")
         if prefetch.idle_drive:
             raise ValueError(f"SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_IDLE_DRIVE {needs}")
-        if resolved.dsv41.ram_prefetch.learned_head_path:
-            raise ValueError(f"SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD {needs}")
+        if resolved.stream.prefetch.ram.learned_head_path:
+            raise ValueError(f"SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD {needs}")
         if prefetch.promote:
             raise ValueError(f"SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_PROMOTE {needs}")
         if prefetch.pool_serve:
@@ -474,14 +476,14 @@ def _check_ram_prefetch() -> None:
     floors = ram_prefetch.margin_floors_path(scorer)
     if horizon > 1 and scorer == "gpu" and floors_setting is None:
         raise ValueError(
-            "the packaged margin floors were fit for horizon 1; set SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS "
+            "the packaged margin floors were fit for horizon 1; set SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS "
             "to '' or a horizon-matched table"
         )
     if floors:
         try:
             ram_prefetch.read_margin_floors(floors)
         except (OSError, ValueError) as error:
-            raise ValueError(f"SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS: {error}") from error
+            raise ValueError(f"SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS: {error}") from error
     for name, value, high in (
         ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_TOKEN", prefetch.per_token, ram_prefetch.MAX_PER_TOKEN),
         ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_LAYER", prefetch.per_layer, ram_prefetch.MAX_PER_LAYER),
@@ -493,19 +495,19 @@ def _check_ram_prefetch() -> None:
 
 
 def _check_learned_head(*, scorer: str, horizon: int) -> None:
-    """``SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD``'s prerequisites and its file (a prefetching launch only; the
+    """``SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD``'s prerequisites and its file (a prefetching launch only; the
     prefetch-off case is refused in ``_check_ram_prefetch``'s early return). Row coverage is checked at enable."""
     resolved = resolved_config()
-    path = resolved.dsv41.ram_prefetch.learned_head_path
+    path = resolved.stream.prefetch.ram.learned_head_path
     if not path:
         return
-    name = "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD"
+    name = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD"
     if scorer != "gpu":
         raise ValueError(f"{name} needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu")
     if horizon != 2:
         raise ValueError(f"{name} needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2, got {horizon}")
-    if resolved.dsv41.ram_prefetch.margin_floors_path != "":
-        raise ValueError(f"{name} needs SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS='' (no floors table)")
+    if resolved.stream.prefetch.ram.margin_floors_path != "":
+        raise ValueError(f"{name} needs SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS='' (no floors table)")
     from sglang.kernels.ops.moe.spec_head import HEAD_MAX_PICKS
     from sglang.srt.layers.moe import ram_prefetch_learned_head
 

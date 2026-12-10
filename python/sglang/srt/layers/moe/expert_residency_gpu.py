@@ -269,8 +269,8 @@ class GpuResidencyUpdater:
         self.insert_active = None
         self.victims = None
         self.miss_keys = None
-        # A lane_head.LaneHead when SGLANG_OPT_LANE_HEAD_PATH is set (expert_hot_cache.from_model installs it). Its
-        # per-request state restarts at every prefill and after capture.
+        # A lane_head.LaneHead when SGLANG_EXPERT_STREAM_LANE_HEAD_PATH is set (expert_hot_cache.from_model installs
+        # it). Its per-request state restarts at every prefill and after capture.
         self.lane_head = None
         if self.insert_on_miss:
             self._init_insert_on_miss()

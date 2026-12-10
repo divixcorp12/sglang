@@ -309,7 +309,7 @@ def test_the_floors_arm_differs_from_the_gpu_arm_in_the_committed_margin_floors_
 
     ab = _ab()
     g, f = ab.ARMS["dspark-both-prefetch-gpu"][0], ab.ARMS["dspark-both-prefetch-gpu-floors"][0]
-    key = "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"
+    key = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"
     assert {k: v for k, v in f.items() if k != key} == {k: v for k, v in g.items() if k != key}
     assert g[key] == "" and ab.PREFETCH_OFF[key] == ""
     floors = load_margin_floors(f[key], rows=40)
@@ -327,7 +327,7 @@ def test_every_prefetch_arm_pins_its_scorer_and_floors_against_the_defaults_and_
 
     ab = _ab()
     assert ab.MARGIN_FLOORS == MARGIN_FLOORS
-    scorer, floors = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER", "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"
+    scorer, floors = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER", "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"
     monkeypatch.setenv(scorer, "tpu")
     monkeypatch.setenv(floors, "/elsewhere.json")
     for arm in ab.ARMS:
@@ -559,7 +559,7 @@ IDLE_ARMS = ("dspark-both-prefetch-gpu-misscut-idle", *IDLE2_ARMS)
 
 def test_the_idle2_floors_arm_is_the_idle2_arm_with_the_packaged_margin_floors_alone():
     ab = _ab()
-    floors = "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"
+    floors = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"
     i, f = ab.ARMS["dspark-both-prefetch-gpu-misscut-idle2"][0], ab.ARMS["dspark-both-prefetch-gpu-misscut-idle2-floors"][0]
     assert (i[floors], f[floors]) == ("", ab.MARGIN_FLOORS)
     assert {k: v for k, v in f.items() if k != floors} == {k: v for k, v in i.items() if k != floors}
@@ -598,7 +598,7 @@ T3_ARM = "dspark-both-prefetch-gpu-misscut-idle2-l2-t3"
 L2_CAP2_ARM = f"{L2_ARM}-cap2"
 T3_CAP2_ARM = f"{T3_ARM}-cap2"
 T3_CAP3_ARM = f"{T3_ARM}-cap3"
-LEARNED_HEAD = "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD"
+LEARNED_HEAD = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD"
 PER_LAYER = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_LAYER"
 SPEC_SHARE = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SPEC_SHARE"
 
@@ -644,7 +644,7 @@ def test_the_l2_arm_is_the_idle2_arm_with_horizon_2_alone_and_no_floors_against_
     ab = _ab()
     i, l2 = ab.ARMS["dspark-both-prefetch-gpu-misscut-idle2"][0], ab.ARMS[L2_ARM][0]
     assert (i[HORIZON], l2[HORIZON]) == ("1", "2")
-    assert (i["SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"], l2["SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS"]) == ("", "")
+    assert (i["SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"], l2["SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS"]) == ("", "")
     assert {k: v for k, v in l2.items() if k != HORIZON} == {k: v for k, v in i.items() if k != HORIZON}
     assert ab.ARMS[L2_ARM][1] is True
     assert ab.REFERENCE[L2_ARM] == "dspark-both-misscut"
@@ -1222,7 +1222,7 @@ def test_prod_is_the_best_served_arm_with_both_startup_calibrations_and_the_chec
     arm = ab.MERGE_CHUNK_EXPSEG_ARM
     best, prod = _flat(arm_env.arm_env(ab.collapse(ab.ARMS[arm][0]))), _flat(arm_env.prod_env())
     differs = {k: (best.get(k), prod.get(k)) for k in set(best) | set(prod) if best.get(k) != prod.get(k)}
-    head = "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD"
+    head = "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD"
     assert differs.pop(head) == (ab.T3_HEAD, arm_env.PROD_RAM_PREFETCH_LEARNED_HEAD)
     prefetch = set()
     stated_defaults = {
@@ -1242,7 +1242,7 @@ def test_prod_is_the_best_served_arm_with_both_startup_calibrations_and_the_chec
                   "SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_EAGER_COUNTS": (None, "0"),
                   "SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_PROBATION": (None, "1")}
     calibrations = {CALIBRATION: (False, True),
-                    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": ("0", "1")}
+                    "SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION": ("0", "1")}
     # Layer-major prefill under DSpark: production since 2026-10-17 (owner), never served on the best arm.
     layer_major = {"SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS": ("0", "8192"),
                    "SGLANG_ENABLE_LAYER_MAJOR_PREFILL_DSPARK": (None, "1"),

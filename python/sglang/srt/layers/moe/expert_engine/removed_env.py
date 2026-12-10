@@ -240,6 +240,12 @@ REMOVED_ENV: dict[str, Replacement] = {
     "EXL3_MOE_CPU_SMALL_WORKERS": _R("SGLANG_EXL3_MOE_CPU_SMALL_WORKERS", "exl3.cpu.small_workers"),
     "SGLANG_MOE_HOT_INSERT_ON_MISS": _R("SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE", "residency.insert_on_miss_stage", 'the old boolean 1 means stage 1 (scratch)'),
     "SGLANG_DSV41_EXPERT_RAM_GIB": _R("SGLANG_EXPERT_STREAM_PINNED_HOST_MB", "tiers.pinned_host_mb", 'the old value was GiB; the new one is MiB'),
+    "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": _R("SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS", "prefetch.ram.margin_floors_path"),
+    "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": _R("SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD", "prefetch.ram.learned_head_path"),
+    "SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM": _R("SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM", "copy.moe_side_stream"),
+    "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": _R("SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION", "hot_cache.calibrate_at_startup"),
+    "SGLANG_OPT_LANE_HEAD_PATH": _R("SGLANG_EXPERT_STREAM_LANE_HEAD_PATH", "residency.lane_head_path"),
+    "SGLANG_TEST_DSV41_RAM_MISS_FAULT": _R("SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT", "copy.ram_miss_fault"),
 }
 
 

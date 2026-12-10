@@ -136,7 +136,7 @@ def apply(
         )
         # The post stages x and the lanes' weights for the CPU expert thread (ExpertEngineRowBackend.post).
         backend.cpu_input = (cpu_x, topk_weights)
-        # The lane head (SGLANG_OPT_LANE_HEAD_PATH) counts live rows only; a dead row repeats row 0's routes.
+        # The lane head (SGLANG_EXPERT_STREAM_LANE_HEAD_PATH) counts live rows only; a dead row repeats row 0's routes.
         backend.verify_dead = dead
     # The fused plan leaves a dead row's routes out of the residency route counts.
     streamer.verify_dead = dead

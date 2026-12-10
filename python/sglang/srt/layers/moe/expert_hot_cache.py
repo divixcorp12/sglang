@@ -167,7 +167,7 @@ class ExpertHotCache:
     ):
         """Allocate ``capacity`` slots plus ``scratch_rows`` graph-gather rows.
 
-        With SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP and ``upper_capacity`` (and no scratch or side-pull rows),
+        With SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION and ``upper_capacity`` (and no scratch or side-pull rows),
         the tensors reserve address space for ``upper_capacity`` slots but back only ``capacity``, and the index
         buffers are sized for the upper bound, so startup calibration can grow or shrink the slot count in place
         (hot_cache_retire.set_hot_capacity). ``config`` defaults to the process's ``stream_config()``."""
@@ -185,7 +185,7 @@ class ExpertHotCache:
         self.reserves_prefetch_pull_row = config.prefetch.shadow.pull_mode is not PullMode.OFF
         allocation_rows = capacity + scratch_rows + int(self.reserves_prefetch_pull_row)
         resizable = (
-            envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.get()
+            config.hot_cache.calibrate_at_startup
             and upper_capacity is not None
             and not scratch_rows
             and not self.reserves_prefetch_pull_row
@@ -212,9 +212,9 @@ class ExpertHotCache:
         self.device = next(
             iter(devices), torch.device("cuda", torch.cuda.current_device())
         )
-        # SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP: on VMM memory, so startup calibration can release trailing slots.
+        # SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION: on VMM memory, so startup calibration can release trailing slots.
         self.vmm_backing = None
-        if envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.get() and self.device.type == "cuda":
+        if config.hot_cache.calibrate_at_startup and self.device.type == "cuda":
             from sglang.srt.layers.moe.hot_cache_vmm import VmmHotCacheBacking
 
             self.vmm_backing = VmmHotCacheBacking(
@@ -1209,7 +1209,7 @@ class ExpertHotCacheManager:
             return None
         # The lane head's device bytes come out of the hot-cache budget before the cache is sized, so the recipe's
         # SGLANG_EXPERT_STREAM_HOT_GPU_MB stays the whole VRAM the two take together and the calibration sees the head.
-        lane_head_path = envs.SGLANG_OPT_LANE_HEAD_PATH.get() or None
+        lane_head_path = config.residency.lane_head_path or None
         lane_head_bytes = 0
         if lane_head_path:
             from sglang.srt.layers.moe.lane_head import lane_head_device_bytes, read_lane_head_meta
@@ -1217,8 +1217,8 @@ class ExpertHotCacheManager:
             lane_head_bytes = lane_head_device_bytes(read_lane_head_meta(lane_head_path))
             if lane_head_bytes >= budget_bytes:
                 raise ValueError(
-                    f"SGLANG_OPT_LANE_HEAD_PATH: the head's {lane_head_bytes} device bytes leave no hot cache budget "
-                    f"of {budget_bytes}"
+                    f"SGLANG_EXPERT_STREAM_LANE_HEAD_PATH: the head's {lane_head_bytes} device bytes leave no hot "
+                    f"cache budget of {budget_bytes}"
                 )
             budget_bytes -= lane_head_bytes
         update_prefill_tokens = index(update_prefill_tokens)
@@ -1543,12 +1543,12 @@ class ExpertHotCacheManager:
         if manager.metrics_path is not None:
             atexit.register(manager.close_telemetry)
         # The most each layer could hold: its inclusive pinned tier's limit, else every expert. Used only under
-        # SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP, where calibration may grow toward it, bounded there by the memory
+        # SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION, where calibration may grow toward it, bounded there by the memory
         # a grow could ever have (the small per-row tensors are allocated for every reserved row).
         upper_capacity = {
             layer_id: slot_limits[layer_id] or streamers[layer_id].num_experts for layer_id in selected
         }
-        if envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.get() and torch.cuda.is_available():
+        if config.hot_cache.calibrate_at_startup and torch.cuda.is_available():
             from sglang.srt.layers.moe.hot_cache_calibration import bounded_upper_capacities
 
             upper_capacity = bounded_upper_capacities(
@@ -1611,7 +1611,7 @@ class ExpertHotCacheManager:
         manager.lane_head = None
         if lane_head_path:
             # The head's device bytes are allocated here, at model load. Startup calibration
-            # (SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP) measures free memory later, from the scheduler's hook after
+            # (SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION) measures free memory later, from the scheduler's hook after
             # the KV pools exist, so it sees them by construction.
             from sglang.srt.layers.moe.lane_head import (
                 LaneHead,
@@ -1622,7 +1622,8 @@ class ExpertHotCacheManager:
             updater = manager.gpu_residency
             if updater is None or not updater.insert_direct:
                 raise ValueError(
-                    "SGLANG_OPT_LANE_HEAD_PATH needs DIRECT residency (SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, "
+                    "SGLANG_EXPERT_STREAM_LANE_HEAD_PATH needs DIRECT residency "
+                    "(SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, "
                     "SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2): the head keys the miss lanes its gathers insert"
                 )
             head_file = read_lane_head_file(

@@ -232,7 +232,7 @@ def test_off_returns_none_without_reading_the_runner():
         def __getattr__(self, name):
             raise AssertionError(f"runner read: {name}")
 
-    with envs.SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP.override(False):
+    with envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION.override(False):
         assert hc.maybe_calibrate_hot_cache(Untouchable()) is None
     hc.require_hot_cache_headroom("after capture", None)  # no calibration: no check
 

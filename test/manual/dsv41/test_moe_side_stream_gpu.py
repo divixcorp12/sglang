@@ -20,7 +20,7 @@ def side(monkeypatch):
 
     monkeypatch.setattr(moe_side_stream, "_stream", None)
     monkeypatch.setattr(moe_side_stream, "_forked", False)
-    with envs.SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM.override(True):
+    with envs.SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM.override(True):
         moe_side_stream.enable_if_requested()
     assert moe_side_stream.active()
     return moe_side_stream

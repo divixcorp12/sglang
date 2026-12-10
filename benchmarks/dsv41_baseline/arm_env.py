@@ -301,7 +301,7 @@ DSPARK_HOT_GPU_MB = "10840"
 # Production's own DSpark memory sizes since 2026-10-16 (MERGE_PLAN_1016.md). The two above stay the OFF -mem arm's
 # measured init: both_cpu_ab's fraction_keeping_kv and hot_mb_for_margin derive every arm's sizes from them. These are
 # the -mergechunk-expseg arm's (its ARM_MEMORY_FLAGS), the best served DSpark arm: the fraction that keeps the KV pool at
-# the pin, and the pin. With SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP (prod_dspark_env) the hot cache is the starting
+# the pin, and the pin. With SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION (prod_dspark_env) the hot cache is the starting
 # point the startup calibration grows or trims from. Its start: -expseg's 1,035 slots (both_cpu_ab.EXPSEG_HOT_GPU_MB)
 # until 2026-10-22, 994 since (owner): NVIDIA driver 615.71.10 left 0.37 GiB less free before load (28.91 vs 29.28 GiB)
 # and the 8280 build ~0.18 GB more in use before the draft load, and at 1,035 the pool sized to 156,928 tokens
@@ -436,8 +436,8 @@ def prod_dspark_env() -> dict[str, str]:
     calibrations on. The arms state each of these themselves, so they stay out of dspark_env(), which every arm builds
     on. Evidence is DSV_OPTIMIZATION.md (DO) and DSV41_REFERENCE.md; "pair" means one served A/B pair.
 
-    Pending, not set here: SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM (needs an A/B on the copy engine and the graphed
-    verify) and SGLANG_OPT_LANE_HEAD_PATH (held)."""
+    Pending, not set here: SGLANG_EXPERT_STREAM_ENABLE_MOE_SIDE_STREAM (needs an A/B on the copy engine and the
+    graphed verify) and SGLANG_EXPERT_STREAM_LANE_HEAD_PATH (held)."""
     return {
         **PROD_DSPARK_CUT_ENV,
         # Whole layers 0 and 1 in the pinned tier, in a tier grown to hold them: 70.5 vs 76.2 ms/token, layers 0+1
@@ -486,7 +486,7 @@ def prod_dspark_env() -> dict[str, str]:
         # from PROD_DSPARK_HOT_GPU_MB): owner rule. Served pair neutral, +0.62 ms/token, CI -1.88..+2.60, margin held
         # under serving (DO 3.7). A failed calibration keeps the configured size. Without the A1/A2 cuts it was served
         # with: per-chunk kernels off and the indexer budget at base_env's 128, as the best arm ran.
-        "SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP": "1",
+        "SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION": "1",
         # The per-chunk kernels knob only acts when the backend is triton or on flashinfer_prefill's triton path.
         "SGLANG_SM120_TRITON_FLASHMLA_CHUNK_KERNELS": "0",
         # The NVMe-to-RAM prefetch exactly as the best arm served it (share64-ab-20261016 resolved-env "on"): GPU
@@ -503,12 +503,12 @@ def prod_dspark_env() -> dict[str, str]:
         "SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON": "2",
         # Off (native candidate select) since the 1017 checkpoint: the head was trained on the old model's routes.
         # Owner, 2026-10-23; restore PROD_RAM_PREFETCH_LEARNED_HEAD once a head is refit on 1017.
-        "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD": "",
+        "SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD": "",
         "SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_LAYER": "2",
         "SGLANG_EXPERT_STREAM_RAM_PREFETCH_PER_TOKEN": "1",
         "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SPEC_SHARE": "2",
         "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_TOP_K_ONLY": "0",
-        "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS": "",
+        "SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS": "",
         "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_IDLE_DRIVE": "1",
         "SGLANG_EXPERT_STREAM_RAM_PREFETCH_IDLE_PIECES": "2",
         "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH_IDLE_SPREAD": "1",

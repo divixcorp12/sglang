@@ -26,7 +26,7 @@ def no_override(monkeypatch):
 
 
 def test_the_production_build_is_the_default(no_override):
-    with envs.SGLANG_EXPERT_STREAM_TRACE.override(""), envs.SGLANG_TEST_DSV41_RAM_MISS_FAULT.override(""):
+    with envs.SGLANG_EXPERT_STREAM_TRACE.override(""), envs.SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT.override(""):
         assert ops.host_variant() == "prod"
 
 
@@ -36,7 +36,7 @@ def test_a_stream_trace_selects_the_instrumented_build(no_override, tmp_path):
 
 
 def test_a_ram_miss_fault_selects_the_instrumented_build(no_override):
-    with envs.SGLANG_TEST_DSV41_RAM_MISS_FAULT.override("5:1"):
+    with envs.SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT.override("5:1"):
         assert ops.host_variant() == "instr"
 
 

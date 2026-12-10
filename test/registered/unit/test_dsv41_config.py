@@ -24,7 +24,6 @@ def test_defaults_match_the_env_declarations():
         engram_host_node_cache_uring=False,
         enable_engram_device_wait=False,
         engram_verify_in_graph=True,
-        ram_miss_fault="",
         torch_prefill_indexer=False,
         torch_prefill_indexer_score_budget_mb=0,
         fused_wo_a=True,
@@ -34,10 +33,7 @@ def test_defaults_match_the_env_declarations():
 # The DSV41-prefixed knobs that are not Dsv41Config fields: the DSV4.1 profile's own (Dsv41ProfileConfig), and the
 # Engram native-cache size, which its table reads directly.
 PROFILE_OR_DIRECT_KNOBS = {
-    "SGLANG_DSV41_ENABLE_MOE_SIDE_STREAM",
     "SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH",
-    "SGLANG_DSV41_RAM_PREFETCH_MARGIN_FLOORS",
-    "SGLANG_DSV41_RAM_PREFETCH_LEARNED_HEAD",
     "SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH",
     "SGLANG_DSV41_ENGRAM_NATIVE_CACHE_GIB",
 }
@@ -83,13 +79,9 @@ def test_the_stream_config_observes_an_override_and_reverts_after():
 
 
 def test_from_envs_maps_the_renamed_fields():
-    with (
-        envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.override(True),
-        envs.SGLANG_TEST_DSV41_RAM_MISS_FAULT.override("3:0.5"),
-    ):
+    with envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.override(True):
         cfg = Dsv41Config.from_envs()
     assert cfg.engram_host_table is True
-    assert cfg.ram_miss_fault == "3:0.5"
 
 
 REMOVED_RAM_MISS_KNOBS = (

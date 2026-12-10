@@ -219,6 +219,34 @@ Two fork toggles have no DSV label but belong in the same round:
 | `SGLANG_OPT_HOT_CACHE_CALIBRATE_AT_STARTUP` | `layers/moe/expert_hot_cache.py`, `layers/moe/hot_cache_calibration.py` directly; named in five more files | `SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION` | filed under "FlashInfer, FlashMLA, and TRT-LLM"; read outside `ExpertStreamConfig`, although the registry says every engine name is read once there |
 | `SGLANG_OPT_LANE_HEAD_PATH` | `expert_engine/quant_hook.py`, `service.py`, `layers/moe/lane_head.py` and three more | `SGLANG_EXPERT_STREAM_LANE_HEAD_PATH` | filed under "DeepSeek V4"; an `OPT_` prefix on a path. Parked on master with serving off, so the rename is cheap now |
 
+**Status, 2026-12-09.** The owner signed off both tables and an independent recheck followed. Six names are renamed on
+`int3-decode-perf`: the three `SGLANG_EXPERT_STREAM_*` rows of the first table, `SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT`,
+and both rows of the second table.
+
+- Each is now a field of `ExpertStreamConfig`, read only there: `prefetch.ram.margin_floors_path`,
+  `prefetch.ram.learned_head_path`, `copy.moe_side_stream`, `copy.ram_miss_fault`, `hot_cache.calibrate_at_startup`,
+  `residency.lane_head_path`. Types and defaults are unchanged.
+- Each old name is in `REMOVED_ENV`, as the F145 names are: a launch that still sets one is refused with the new name.
+  An empty value counts as set.
+- Production's recipe (`arm_env.prod_dspark_env`) sets three of them, two as empty strings, and moved in the same
+  commit. The margin floors keep `""` there: at horizon 2 the launch gate refuses an unset value.
+- The side stream is still created only by the DeepSeek MoE layer (`models/deepseek_v2.py`); the rename makes the
+  switch the engine's, it does not make another model use it.
+
+The two `SGLANG_DSPARK_*` rows are **not** renamed and wait for the owner. The recheck found what the table did not
+weigh:
+
+- `test_every_replacement_is_a_real_env_and_config_field` requires a replacement to carry an engine prefix and to be an
+  engine config field. A `SGLANG_DSPARK_*` name is neither, so it would need an alias, a different deprecation path
+  from every other rename here.
+- F145 put the other DSpark trace path into the `SGLANG_EXPERT_STREAM_TRACE` group
+  (`SGLANG_DSPARK_DEBUG_DRAFT_ROUTES_PATH` became `trace.draft_routes_path`). The top-prob log fits there as a key.
+- The draft-graph flag acts only on an EXL3 draft (`dspark_graphed_verify.py:39-44`), so it is a format switch more
+  than a DSpark one, and it is a negative name over a positive field (`dspark_draft_graph`).
+
+`DSV41_REFERENCE.md` and `docs/docs/references/environment_variables.mdx` still carry old names: three and two of
+these six, next to 85 and 96 names F145 removed. Neither file was brought up to date then, and neither is here.
+
 ### 6.3 Keep: fork names with a DSV label that are DeepSeek model features
 
 | Names | Why they stay |

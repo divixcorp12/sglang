@@ -3,8 +3,8 @@ expert is to be routed again by the next verify.
 
 The fused route plan sorts a layer's miss lanes by an int64 key per expert, highest first, and the CPU experts take
 the tail (expert_route_plan.cuh, lease_device.cuh type_lanes). Today the key is the residency ranking
-(GpuResidencyUpdater.miss_keys). With ``SGLANG_OPT_LANE_HEAD_PATH`` set, this head writes the key instead, from the
-layer's gate input: a per-layer PCA of the token routing the expert, the dense features of the offline study
+(GpuResidencyUpdater.miss_keys). With ``SGLANG_EXPERT_STREAM_LANE_HEAD_PATH`` set, this head writes the key instead,
+from the layer's gate input: a per-layer PCA of the token routing the expert, the dense features of the offline study
 (analysis/dsv41-drive/dspark/next_verify_head.py, variant B) and a per-expert bias and direction. The lanes the GPU
 copies are inserted into the VRAM hot cache; the lanes the CPU computes are not, so the key decides what the cache
 keeps.
@@ -236,17 +236,17 @@ def check_serving_matches_training(
     feature."""
     if top_prob_gate:
         raise ValueError(
-            f"SGLANG_OPT_LANE_HEAD_PATH: the head was trained on ungated verifies; SGLANG_DSPARK_TOP_PROB_GATE="
-            f"{top_prob_gate} cuts them (set it to 0 or retrain on gated captures)"
+            f"SGLANG_EXPERT_STREAM_LANE_HEAD_PATH: the head was trained on ungated verifies; "
+            f"SGLANG_DSPARK_TOP_PROB_GATE={top_prob_gate} cuts them (set it to 0 or retrain on gated captures)"
         )
     if confidence_cut:
         raise ValueError(
-            "SGLANG_OPT_LANE_HEAD_PATH: the head was trained on uncut verifies; SGLANG_DSPARK_CONFIDENCE_CUT "
+            "SGLANG_EXPERT_STREAM_LANE_HEAD_PATH: the head was trained on uncut verifies; SGLANG_DSPARK_CONFIDENCE_CUT "
             "cuts them (unset it or retrain on cut captures)"
         )
     if abs(float(insert_decay) - meta.score_decay) > 1e-12:
         raise ValueError(
-            f"SGLANG_OPT_LANE_HEAD_PATH: the head was trained with insert decay {meta.score_decay}; "
+            f"SGLANG_EXPERT_STREAM_LANE_HEAD_PATH: the head was trained with insert decay {meta.score_decay}; "
             f"SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_DECAY is {insert_decay}"
         )
 

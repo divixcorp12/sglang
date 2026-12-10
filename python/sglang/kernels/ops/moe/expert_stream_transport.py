@@ -42,7 +42,6 @@ from sglang.kernels.jit.utils.compile.toolchain import cuda_home
 from sglang.kernels.ops.moe import expert_lease_block
 from sglang.kernels.ops.moe.cpu_kernel_build import CpuKernelBuild, cpu_kernel_build
 from sglang.kernels.ops.moe.expert_lease_block import CPU_TOKENS_MAX, cpu_row_bytes
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe.expert_engine.config import ExpertStreamConfig, stream_config
 
 # Rows per io_uring batch and per bounce bank. The C++ reader has kBanks = 2 banks of
@@ -133,13 +132,14 @@ def host_variant(config: Optional[ExpertStreamConfig] = None) -> str:
     The instrumented build when this process writes a stream trace
     (``SGLANG_EXPERT_STREAM_TRACE``'s ``expert_path`` or ``job.prefix``)
     or injects a RAM-miss fault
-    (``SGLANG_TEST_DSV41_RAM_MISS_FAULT``); production otherwise. ``config``
+    (``SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT``); production otherwise. ``config``
     defaults to the process's (``stream_config()``).
     """
     if _DEFAULT_VARIANT is not None:
         return _DEFAULT_VARIANT
-    trace = (config or stream_config()).trace
-    if trace.expert_path or trace.job.prefix or envs.SGLANG_TEST_DSV41_RAM_MISS_FAULT.get():
+    config = config or stream_config()
+    trace = config.trace
+    if trace.expert_path or trace.job.prefix or config.copy.ram_miss_fault:
         return "instr"
     return "prod"
 
