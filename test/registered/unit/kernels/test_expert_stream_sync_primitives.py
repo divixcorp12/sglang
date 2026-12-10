@@ -45,7 +45,9 @@ def kernel_body(name: str, kernel: str) -> str:
 
 def test_the_device_headers_are_found():
     assert sorted(HEADERS) == [
+        "device_stamps.cuh",
         "draft_kernels.cuh",
+        "engine_device.cuh",
         "lane_mask.cuh",
         "lease_channel.cuh",
         "lease_device.cuh",
