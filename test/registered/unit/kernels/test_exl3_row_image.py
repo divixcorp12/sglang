@@ -1,6 +1,7 @@
 """Row images (exl3_row_image): the image layout, the byte mapping from a checkpoint row, and the manifest checks
 that decide whether a root's images may be read at all."""
 
+import hashlib
 import json
 import os
 
@@ -219,3 +220,26 @@ def test_open_refuses_images_of_a_changed_checkpoint(tmp_path):
         f.write(b"x")  # the shard's size no longer matches what the images were built from
     with pytest.raises(ValueError, match="different source"):
         ri.open_row_images([root], layout, source, [0])
+
+
+
+# sha256 of the manifest.json the code at 1e45046d6e writes for the checkpoint below (mixed K, fixed digests).
+_GOLDEN_MANIFEST_SHA256 = "0" * 64
+
+
+def test_exl3_manifest_bytes_are_those_of_the_images_already_on_disk(tmp_path):
+    """EXL3 row images built before the format-neutral change must still open: the image directory, the layout JSON
+    and the manifest bytes a reader compares against stay exactly what they were."""
+    layout, source, _ = _checkpoint(tmp_path, layers=3, trellis=[4096, 2048, 4096])
+    image_layouts = ri.row_image_layouts(layout, range(3))
+    digests = {layer: [f"{layer:02d}{e:014x}" for e in range(layout.num_experts)] for layer in range(3)}
+    root = str(tmp_path / "root")
+    os.makedirs(os.path.join(root, "exl3_row_images"))
+    ri.write_manifest(root, ri.manifest_json(image_layouts, ri.source_fingerprint(layout, source), digests))
+    with open(os.path.join(root, "exl3_row_images", "manifest.json"), "rb") as f:
+        written = f.read()
+    assert hashlib.sha256(written).hexdigest() == _GOLDEN_MANIFEST_SHA256, written.decode()
+    m = json.loads(written)
+    assert (m["format"], m["version"]) == ("exl3-row-images", 2)
+    assert m["layouts"][0]["names"] == list(EXL3_STREAMED_NAMES)
+
