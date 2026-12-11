@@ -89,6 +89,45 @@ def test_real_experts_gpu_matches_cpu(exported, layer):
         assert float(decode.max()) <= BOUND and float(prefill.max()) <= BOUND
 
 
+@pytest.mark.parametrize("layer", LAYERS)
+def test_real_experts_router_weights_decode(exported, layer):
+    """Router weights as serving has them (sigmoid over 288, top-8, renormalized; not FP16-exact): the route tables
+    round them to FP16, the CPU kernel and its lanes take fp32. Decode for 1-4 tokens, with and without CPU lanes."""
+    from sglang.srt.layers.moe.gptq_int3_fused_moe import GptqInt3FusedMoE
+    from sglang.test.kernels.gptq_int3_gpu_reference import PART_HITS, CpuInt3Reference, relative_l2, router_weights
+
+    cpu_slabs = _layer_slabs(exported, layer)
+    gpu_slabs = {name: t.cuda() for name, t in cpu_slabs.items()}
+    hidden = cpu_slabs["w2_low2"].shape[1]
+    inter = cpu_slabs["w13_low2"].shape[1] // 2
+    gen = torch.Generator().manual_seed(1000 + layer)
+    keep = torch.ones(1, device="cuda")
+    for limit in ACT_LIMITS:
+        cpu = CpuInt3Reference(cpu_slabs, limit, threads=16)
+        plain, seeded = [], []
+        for tokens in (1, 2, 3, 4):
+            fused = GptqInt3FusedMoE(gpu_slabs, EXPERTS_PER_LAYER, hidden, inter, TOP_K, "cuda", tokens=tokens)
+            partial = torch.zeros((tokens, hidden), dtype=torch.float32).pin_memory()
+            for _ in range(3):
+                remap = torch.cat([torch.randperm(EXPERTS_PER_LAYER, generator=gen)[:TOP_K] for _ in range(tokens)])
+                weights = router_weights(gen, tokens, top_k=TOP_K)
+                x = torch.randn((tokens, hidden), generator=gen).half()
+                slots = remap.reshape(tokens, TOP_K)
+                want = cpu.forward(x, slots, weights.reshape(tokens, TOP_K))
+                plain.append(relative_l2(fused.run(x.cuda(), weights.cuda(), remap.cuda(), keep, limit), want))
+                picked = sorted(set(remap.tolist()))[::2]
+                on_cpu = torch.isin(remap, torch.tensor(picked))
+                partial.copy_(cpu.forward(x, slots, torch.where(on_cpu, weights, 0.0).reshape(tokens, TOP_K)))
+                lanes = torch.tensor(picked, dtype=torch.int32, device="cuda")
+                words = torch.tensor([(1 << len(picked)) - 1, PART_HITS], dtype=torch.int32, device="cuda")
+                got = fused.run(x.cuda(), weights.cuda(), remap.cuda(), keep, limit, cpu=(words, lanes, partial.data_ptr(), 0))
+                seeded.append(relative_l2(got, want))
+        plain = _report("router decode", layer, limit, plain)
+        seeded = _report("router decode, CPU lanes", layer, limit, seeded)
+        assert float(plain.max()) <= BOUND and float(seeded.max()) <= BOUND
+
+
+
 def _prefill_error(cpu, gpu_slabs, hidden, tokens, gen, limit):
     from sglang.kernels.ops.moe.gptq_int3_gpu import gptq_int3_moe_accumulate_planned
     from sglang.srt.layers.quantization.exl3.ops import Exl3RoutePlan

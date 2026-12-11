@@ -97,6 +97,35 @@ def test_cpu_lanes_leave_the_gpu_and_their_partial_seeds_the_output(layer, refer
         assert not bool(dropped.any())
 
 
+@pytest.mark.parametrize("cpu_lanes", [False, True], ids=["gpu_only", "cpu_lanes"])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
+def test_decode_with_router_weights_matches_the_cpu_kernel(layer, reference, tokens, cpu_lanes):
+    """Serving's router weights are not FP16-exact: the route tables round weight * keep to FP16 while the CPU kernel,
+    and so the CPU lanes' partial, takes them in fp32. Decode must still meet the bound against the CPU kernel."""
+    from sglang.test.kernels.gptq_int3_gpu_reference import PART_HITS, router_weights
+
+    cpu, limit = reference
+    fused = _fused(layer, tokens)
+    keep = torch.ones(1, device="cuda")
+    partial = torch.zeros((tokens, HIDDEN), dtype=torch.float32).pin_memory()
+    gen = torch.Generator().manual_seed(600 + tokens)
+    for _ in range(4):
+        x, _, remap = _decode_inputs(gen, tokens)
+        weights = router_weights(gen, tokens, top_k=TOP_K)
+        assert not torch.equal(weights.half().float(), weights)
+        slots, shaped = remap.reshape(tokens, TOP_K), lambda w: w.reshape(tokens, TOP_K)
+        lanes = None
+        if cpu_lanes:
+            picked = sorted(set(remap.tolist()))[::2]
+            on_cpu = torch.isin(remap, torch.tensor(picked))
+            partial.copy_(cpu.forward(x, slots, shaped(torch.where(on_cpu, weights, torch.zeros_like(weights)))))
+            words = torch.tensor([(1 << len(picked)) - 1, PART_HITS], dtype=torch.int32, device="cuda")
+            lanes = (words, torch.tensor(picked, dtype=torch.int32, device="cuda"), partial.data_ptr(), 0)
+        got = fused.run(x.cuda(), weights.cuda(), remap.cuda(), keep, limit, cpu=lanes)
+        _assert_close(got, cpu.forward(x, slots, shaped(weights)))
+
+
+
 @pytest.mark.parametrize("tokens", [1, 4])
 def test_graph_replay_equals_eager(layer, tokens):
     """The decode MoE (route tables plus both kernels) captured once: every replay on new inputs equals, bit for bit,

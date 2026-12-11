@@ -71,3 +71,13 @@ def relative_l2(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
     """Per row: ||got - want|| / ||want||, in float64."""
     got, want = got.detach().cpu().double(), want.detach().cpu().double()
     return (got - want).norm(dim=-1) / want.norm(dim=-1)
+
+
+def router_weights(gen: torch.Generator, tokens: int, experts: int = 288, top_k: int = 8) -> torch.Tensor:
+    """fp32 [tokens * top_k] route weights as MiMo's router gives them: sigmoid scores over ``experts``, the top
+    ``top_k`` renormalized to sum to 1 per token. Unlike FP16-exact test weights, the route tables' FP16 rounding of
+    these moves them."""
+    scores = torch.sigmoid(torch.randn((tokens, experts), generator=gen))
+    top = scores.topk(top_k, dim=1).values
+    return (top / top.sum(dim=1, keepdim=True)).flatten()
+
