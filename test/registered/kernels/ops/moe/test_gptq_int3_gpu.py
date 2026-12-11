@@ -119,6 +119,20 @@ def test_graph_replay_equals_eager(layer, tokens):
         assert torch.equal(replayed.view(torch.int32), eager.view(torch.int32))
 
 
+def test_the_moe_keeps_its_slabs_alive(layer):
+    """The slot pointer tables hold raw addresses: a MoE built from slabs nobody else holds must still read those
+    slabs' bytes after the caller drops them and the allocator hands their blocks out again."""
+    from sglang.test.kernels.gptq_int3_gpu_reference import CpuInt3Reference
+
+    fused = _fused((None, {name: t.clone() for name, t in layer[1].items()}), 1)
+    reused = [torch.full_like(t, 0x7F) for t in layer[1].values()]
+    x, weights, remap = _decode_inputs(torch.Generator().manual_seed(500), 1)
+    got = fused.run(x.cuda(), weights.cuda(), remap.cuda(), torch.ones(1, device="cuda"), 0.0)
+    _assert_close(got, CpuInt3Reference(layer[0], 0.0).forward(x, remap.reshape(1, TOP_K), weights.reshape(1, TOP_K)))
+    del reused
+
+
+
 def _prefill_inputs(gen, tokens, drop):
     ids = torch.stack([torch.randperm(SLOTS, generator=gen)[:TOP_K] for _ in range(tokens)])
     if drop:
@@ -158,7 +172,7 @@ def test_wrappers_refuse_mismatches(layer):
         gptq_int3_slot_pointer_tables({**gpu, "w13_scales": gpu["w13_scales"].view(torch.uint8)}, SLOTS, HIDDEN, INTER)
     with pytest.raises(ValueError, match="fewer than"):
         gptq_int3_slot_pointer_tables(gpu, SLOTS + 1, HIDDEN, INTER)
-    with pytest.raises(ValueError, match="w2_low2"):
+    with pytest.raises(ValueError, match=r"w13_low2 .*\[slots, 2048, 256\]"):
         gptq_int3_slot_pointer_tables(gpu, SLOTS, HIDDEN, INTER * 2)
     fused = GptqInt3FusedMoE(gpu, SLOTS, HIDDEN, INTER, TOP_K, "cuda", tokens=2)
     x = torch.zeros((3, HIDDEN), device="cuda")

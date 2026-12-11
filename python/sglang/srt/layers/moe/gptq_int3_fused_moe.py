@@ -80,6 +80,8 @@ class GptqInt3FusedMoE:
         self.top_k = top_k
         self.tokens = tokens
         self.tables = gptq_int3_slot_pointer_tables(tensors, slots, hidden, inter)
+        # The tables hold raw addresses: the slabs must outlive them.
+        self._slabs = {name: tensors[name] for name in SLAB_NAMES}
         routes = tokens * top_k
         int64 = dict(dtype=torch.int64, device=device)
         self.x16 = torch.empty((tokens, hidden), dtype=torch.float16, device=device)
