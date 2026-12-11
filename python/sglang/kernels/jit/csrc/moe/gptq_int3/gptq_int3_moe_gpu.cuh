@@ -1,7 +1,8 @@
 // REQUIRED BUILD FLAG: none; never -use_fast_math (gpu_decode16.cuh).
 // The GPTQ INT3 in-graph decode MoE: 1-4 tokens over hot-cache slots, after exl3_moe_route_tables
 // (moe/exl3/exl3_route_tables.cuh), whose tables it reads unchanged and whose seeded output (zero, or the CPU lanes'
-// partials) it adds to. Two launches, no host sync: gate/up into a [routes, inter] scratch, then down summed per token.
+// partials) it adds to. Two launches, no host sync: gate/up into a [routes, inter] scratch, then down into a
+// [routes, hidden] scratch, which the last block of each output column sums per token in rank order.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -26,20 +27,23 @@ inline constexpr int kDecodeWarps = 4;
 // Output rows per warp: gate/up computes kGateUpOutputs outputs (twice as many weight rows), down kDownRows.
 inline constexpr int kGateUpOutputs = 2;
 inline constexpr int kDownRows = 4;
+inline constexpr int kDownColumn = kDecodeWarps * kDownRows;
 // A lane reads 16 weights of a row per step (a 4-byte low2 word), so a warp covers 512.
 inline constexpr int kWarpStep = 512;
 
 struct DecodeParams {
-  const __half* x16;          // [tokens, hidden]
-  float* out;                 // [tokens, hidden], seeded by the route tables
-  float* middle;              // [routes, inter], by rank
+  const __half* x16;            // [tokens, hidden]
+  float* out;                   // [tokens, hidden], seeded by the route tables
+  float* middle;                // [routes, inter], by rank
+  float* down;                  // [routes, hidden], by rank
+  int32_t* arrivals;            // [hidden]: per column of kDownColumn outputs, zero between launches
   const int64_t* expert_count;  // [slots + 1]
-  const int64_t* start;       // det[0]: each slot's first rank
-  const int64_t* remap;       // [routes], token-major
-  const int64_t* inv_order;   // [routes]: each route's rank
+  const int64_t* start;         // det[0]: each slot's first rank
+  const int64_t* remap;         // [routes], token-major
+  const int64_t* inv_order;     // [routes]: each route's rank
   const int64_t* token_sorted;  // [routes]: each rank's token
   const __half* weight_sorted;  // [routes]: each rank's weight times keep
-  const int64_t* tables[6];   // each slot's slab address, in row_layout.h's order
+  const int64_t* tables[6];     // each slot's slab address, in row_layout.h's order
   int32_t routes, slots, tokens, hidden, inter;
   float act_limit;
 };
@@ -48,6 +52,15 @@ struct DecodeParams {
 // count 0 for a CPU lane's slot and for every slot when keep is 0.
 SGL_DEVICE bool gpu_route(const DecodeParams& p, int64_t slot) {
   return slot >= 0 && slot < p.slots && p.expert_count[slot] > 0;
+}
+
+// The slot `route` leads (its first route, which computes all of the slot's ranks [first, last)), or -1.
+SGL_DEVICE int64_t leader_slot(const DecodeParams& p, int route, int64_t& first, int64_t& last) {
+  const int64_t slot = p.remap[route];
+  if (!gpu_route(p, slot)) return -1;
+  first = p.start[slot];
+  last = first + p.expert_count[slot];
+  return p.inv_order[route] == first ? slot : -1;
 }
 
 template <int C>
@@ -85,8 +98,14 @@ SGL_DEVICE void load_middle(const float* middle, int64_t rank, int inter, int k0
 // Rows `rows` (row indices into the slot's projection, `width` weights each) against C inputs, from k0 on.
 template <int C, int R>
 SGL_DEVICE void dot_rows(
-    const uint8_t* low2, const uint8_t* high1, const __half* scales, const int (&rows)[R], int width, int k0,
-    const float (&x)[C][16], float (&acc)[R][C]) {
+    const uint8_t* low2,
+    const uint8_t* high1,
+    const __half* scales,
+    const int (&rows)[R],
+    int width,
+    int k0,
+    const float (&x)[C][16],
+    float (&acc)[R][C]) {
 #pragma unroll
   for (int j = 0; j < R; ++j) {
     const int64_t row = rows[j];
@@ -133,12 +152,9 @@ SGL_DEVICE void gate_up_ranks(const DecodeParams& p, int64_t slot, int64_t rank,
 /// \brief Gate/up of every GPU route, grouped by slot: block (x, y) computes outputs
 /// [x * kDecodeWarps * kGateUpOutputs, +kDecodeWarps * kGateUpOutputs) for route y's slot when y is its first route.
 __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_gate_up_kernel(const DecodeParams __grid_constant__ p) {
-  const int route = blockIdx.y;
-  const int64_t slot = p.remap[route];
-  if (!gpu_route(p, slot)) return;
-  const int64_t first = p.start[slot];
-  if (p.inv_order[route] != first) return;
-  const int64_t last = first + p.expert_count[slot];
+  int64_t first, last;
+  const int64_t slot = leader_slot(p, blockIdx.y, first, last);
+  if (slot < 0) return;
   const int lane = threadIdx.x % 32;
   const int n0 = (blockIdx.x * kDecodeWarps + threadIdx.x / 32) * kGateUpOutputs;
   // A slot's ranks are consecutive; tokens sharing it share each decoded weight.
@@ -152,11 +168,9 @@ __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_gate_up_kerne
   }
 }
 
-// C ranks from `rank` of `slot`: down rows n0.. into each rank's token's sum, weighted.
+// C ranks from `rank` of `slot`: down rows n0.., the CPU kernel's FP16 down outputs, into `down`.
 template <int C>
-SGL_DEVICE void down_ranks(
-    const DecodeParams& p, int64_t slot, int rank, int n0, int lane, const int32_t* rank_token,
-    const float* rank_weight, float (&sum)[kDownRows][kDecodeMaxTokens]) {
+SGL_DEVICE void down_ranks(const DecodeParams& p, int64_t slot, int64_t rank, int n0, int lane) {
   const auto* low2 = reinterpret_cast<const uint8_t*>(p.tables[3][slot]);
   const auto* high1 = reinterpret_cast<const uint8_t*>(p.tables[4][slot]);
   const auto* scales = reinterpret_cast<const __half*>(p.tables[5][slot]);
@@ -172,71 +186,77 @@ SGL_DEVICE void down_ranks(
     dot_rows<C, kDownRows>(low2, high1, scales, rows, p.inter, k0, x, acc);
   }
 #pragma unroll
-  for (int c = 0; c < C; ++c) {
-    const int token = rank_token[rank + c];
-    const float weight = rank_weight[rank + c];
+  for (int j = 0; j < kDownRows; ++j)
 #pragma unroll
-    for (int j = 0; j < kDownRows; ++j) {
-      // The CPU kernel's FP16 down output, times the route weight, into its token's fp32 sum.
-      const float routed = __fmul_rn(round_half(warp_sum(acc[j][c])), weight);
-#pragma unroll
-      for (int t = 0; t < kDecodeMaxTokens; ++t)
-        if (t == token) sum[j][t] = __fadd_rn(sum[j][t], routed);
+    for (int c = 0; c < C; ++c) {
+      const float v = round_half(warp_sum(acc[j][c]));
+      if (lane == j * C + c) p.down[(rank + c) * p.hidden + n0 + j] = v;
     }
-  }
 }
 
-/// \brief Down of every GPU route plus the per-token sum: block x computes outputs
-/// [x * kDecodeWarps * kDownRows, +kDecodeWarps * kDownRows) over all GPU slots in rank order, then adds each token's
-/// sum to the seeded output once. One writer per output element, so the result is deterministic.
-__global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_down_kernel(const DecodeParams __grid_constant__ p) {
-  __shared__ int64_t rank_slot[kDecodeMaxRoutes];
+// The column's kDownColumn outputs of every token: its ranks' weighted down outputs summed in rank order, then the seed
+// added, as the CPU kernel adds its accumulation destination last.
+SGL_DEVICE void combine_column(const DecodeParams& p) {
+  __shared__ bool rank_gpu[kDecodeMaxRoutes];
   __shared__ int32_t rank_token[kDecodeMaxRoutes];
   __shared__ float rank_weight[kDecodeMaxRoutes];
   const int top_k = p.routes / p.tokens;
   for (int route = threadIdx.x; route < p.routes; route += blockDim.x) {
-    const int64_t slot = p.remap[route];
     const int64_t rank = p.inv_order[route];
-    rank_slot[rank] = gpu_route(p, slot) ? slot : -1;
+    rank_gpu[rank] = gpu_route(p, p.remap[route]);
     rank_token[rank] = route / top_k;
     rank_weight[rank] = __half2float(p.weight_sorted[rank]);
   }
   __syncthreads();
-  const int lane = threadIdx.x % 32;
-  const int n0 = (blockIdx.x * kDecodeWarps + threadIdx.x / 32) * kDownRows;
-  float sum[kDownRows][kDecodeMaxTokens] = {};
-  for (int rank = 0; rank < p.routes;) {
-    const int64_t slot = rank_slot[rank];
-    int end = rank + 1;
-    while (end < p.routes && end - rank < kDecodeMaxTokens && rank_slot[end] == slot)
-      ++end;
-    if (slot >= 0) {
-      switch (end - rank) {
-        case 1: down_ranks<1>(p, slot, rank, n0, lane, rank_token, rank_weight, sum); break;
-        case 2: down_ranks<2>(p, slot, rank, n0, lane, rank_token, rank_weight, sum); break;
-        case 3: down_ranks<3>(p, slot, rank, n0, lane, rank_token, rank_weight, sum); break;
-        default: down_ranks<4>(p, slot, rank, n0, lane, rank_token, rank_weight, sum); break;
+  const int t = threadIdx.x / kDownColumn;
+  if (t >= p.tokens) return;
+  const int64_t n = static_cast<int64_t>(blockIdx.x) * kDownColumn + threadIdx.x % kDownColumn;
+  float sum = 0.0f;
+  for (int rank = 0; rank < p.routes; ++rank)
+    if (rank_gpu[rank] && rank_token[rank] == t)
+      sum = __fadd_rn(sum, __fmul_rn(__ldcg(p.down + rank * p.hidden + n), rank_weight[rank]));
+  float* dst = p.out + t * p.hidden + n;
+  *dst = __fadd_rn(sum, *dst);
+}
+
+/// \brief Down of every GPU route, grouped by slot like gate/up: block (x, y) computes column x's kDownColumn outputs
+/// for route y's slot when y is its first route. Every block then arrives at column x, and the last to arrive sums the
+/// column (combine_column) and rearms its counter; one writer per output element, so the result is deterministic.
+__global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_down_kernel(const DecodeParams __grid_constant__ p) {
+  int64_t first, last;
+  const int64_t slot = leader_slot(p, blockIdx.y, first, last);
+  if (slot >= 0) {
+    const int lane = threadIdx.x % 32;
+    const int n0 = blockIdx.x * kDownColumn + threadIdx.x / 32 * kDownRows;
+    for (int64_t rank = first; rank < last; rank += kDecodeMaxTokens) {
+      switch (last - rank) {
+        case 1: down_ranks<1>(p, slot, rank, n0, lane); break;
+        case 2: down_ranks<2>(p, slot, rank, n0, lane); break;
+        case 3: down_ranks<3>(p, slot, rank, n0, lane); break;
+        default: down_ranks<4>(p, slot, rank, n0, lane); break;
       }
     }
-    rank = end;
   }
-#pragma unroll
-  for (int j = 0; j < kDownRows; ++j)
-#pragma unroll
-    for (int t = 0; t < kDecodeMaxTokens; ++t)
-      if (lane == j * kDecodeMaxTokens + t && t < p.tokens) {
-        float* dst = p.out + static_cast<int64_t>(t) * p.hidden + n0 + j;
-        // The CPU kernel adds its seed last: sum of the routes, then plus the output it accumulates into.
-        *dst = __fadd_rn(sum[j][t], *dst);
-      }
+  __shared__ bool is_last;
+  // Release this block's down outputs before arriving; the last block's acquire fence pairs with it.
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) is_last = atomicAdd(p.arrivals + blockIdx.x, 1) == static_cast<int>(gridDim.y) - 1;
+  __syncthreads();
+  if (!is_last) return;
+  __threadfence();
+  combine_column(p);
+  if (threadIdx.x == 0) p.arrivals[blockIdx.x] = 0;
 }
 
 /// \brief Checked launcher of the GPTQ INT3 in-graph decode MoE over hot-cache slots.
 ///
-/// Every argument but the six slab tables and `middle` is what exl3_moe_route_tables wrote for these tokens.
+/// The tables, `x16` and `out` are what exl3_moe_route_tables wrote for these tokens.
 /// \param x16           [tokens, hidden] fp16, the staged input; 1 <= tokens <= 4.
 /// \param out           [tokens, hidden] fp32, seeded by the route tables; the GPU routes' sums are added.
 /// \param middle        [routes, inter] fp32 scratch.
+/// \param down          [routes, hidden] fp32 scratch.
+/// \param arrivals      [hidden] int32, zero before the first launch; each launch leaves it zero.
 /// \param expert_count  [slots + 1] int64 route count per slot.
 /// \param det           [3, slots + 1] int64; row 0 holds each slot's first rank.
 /// \param remap64       [routes] int64 slots, token-major; routes = tokens * top_k <= 32.
@@ -250,6 +270,8 @@ inline void gptq_int3_moe_decode(
     tvm::ffi::TensorView x16,
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView middle,
+    tvm::ffi::TensorView down,
+    tvm::ffi::TensorView arrivals,
     tvm::ffi::TensorView expert_count,
     tvm::ffi::TensorView det,
     tvm::ffi::TensorView remap64,
@@ -275,6 +297,8 @@ inline void gptq_int3_moe_decode(
   verify_named("x16", TensorMatcher({M, H}).with_dtype<fp16_t>().with_device<kDLCUDA>(device), x16);
   verify_named("out", TensorMatcher({M, H}).with_dtype<float>().with_device<kDLCUDA>(device), out);
   verify_named("middle", TensorMatcher({R, I}).with_dtype<float>().with_device<kDLCUDA>(device), middle);
+  verify_named("down", TensorMatcher({R, H}).with_dtype<float>().with_device<kDLCUDA>(device), down);
+  verify_named("arrivals", TensorMatcher({H}).with_dtype<int32_t>().with_device<kDLCUDA>(device), arrivals);
   verify_named("expert_count", TensorMatcher({C}).with_dtype<int64_t>().with_device<kDLCUDA>(device), expert_count);
   verify_named("det", TensorMatcher({3, C}).with_dtype<int64_t>().with_device<kDLCUDA>(device), det);
   verify_named("remap64", TensorMatcher({R}).with_dtype<int64_t>().with_device<kDLCUDA>(device), remap64);
@@ -286,8 +310,8 @@ inline void gptq_int3_moe_decode(
   for (int k = 0; k < 6; ++k)
     verify_named(names[k], TensorMatcher({S}).with_dtype<int64_t>().with_device<kDLCUDA>(device), tables[k]);
   const int64_t tokens = M.unwrap(), hidden = H.unwrap(), inter = I.unwrap(), routes = R.unwrap();
-  CHECK_HOST(C.unwrap() == S.unwrap() + 1) << "expert_count and det have slots + 1 columns, got " << C.unwrap()
-                                           << " for " << S.unwrap() << " slots";
+  CHECK_HOST(C.unwrap() == S.unwrap() + 1)
+      << "expert_count and det have slots + 1 columns, got " << C.unwrap() << " for " << S.unwrap() << " slots";
   CHECK_HOST(1 <= tokens && tokens <= kDecodeMaxTokens) << "decode takes 1-4 tokens, got " << tokens;
   CHECK_HOST(routes % tokens == 0 && routes <= kDecodeMaxRoutes)
       << "routes must be tokens * top_k and at most 32, got " << routes << " for " << tokens << " tokens";
@@ -298,6 +322,8 @@ inline void gptq_int3_moe_decode(
   p.x16 = static_cast<const __half*>(x16.data_ptr());
   p.out = static_cast<float*>(out.data_ptr());
   p.middle = static_cast<float*>(middle.data_ptr());
+  p.down = static_cast<float*>(down.data_ptr());
+  p.arrivals = static_cast<int32_t*>(arrivals.data_ptr());
   p.expert_count = static_cast<const int64_t*>(expert_count.data_ptr());
   p.start = static_cast<const int64_t*>(det.data_ptr());
   p.remap = static_cast<const int64_t*>(remap64.data_ptr());
@@ -313,9 +339,10 @@ inline void gptq_int3_moe_decode(
   p.inter = static_cast<int32_t>(inter);
   p.act_limit = static_cast<float>(act_limit);
   const DLDevice dev = device.unwrap();
-  const dim3 gate_up_grid(static_cast<uint32_t>(inter / (kDecodeWarps * kGateUpOutputs)), static_cast<uint32_t>(routes));
-  LaunchKernel(gate_up_grid, kDecodeWarps * 32, dev)(gptq_int3_moe_gate_up_kernel, p);
-  LaunchKernel(static_cast<uint32_t>(hidden / (kDecodeWarps * kDownRows)), kDecodeWarps * 32, dev)(
+  const auto y = static_cast<uint32_t>(routes);
+  LaunchKernel(dim3(static_cast<uint32_t>(inter / (kDecodeWarps * kGateUpOutputs)), y), kDecodeWarps * 32, dev)(
+      gptq_int3_moe_gate_up_kernel, p);
+  LaunchKernel(dim3(static_cast<uint32_t>(hidden / kDownColumn), y), kDecodeWarps * 32, dev)(
       gptq_int3_moe_down_kernel, p);
 }
 

@@ -87,6 +87,9 @@ class GptqInt3FusedMoE:
         self.x16 = torch.empty((tokens, hidden), dtype=torch.float16, device=device)
         self.out = torch.empty((tokens, hidden), dtype=torch.float32, device=device)
         self.middle = torch.empty((routes, inter), dtype=torch.float32, device=device)
+        self.down = torch.empty((routes, hidden), dtype=torch.float32, device=device)
+        # Zero once here; every decode launch leaves it zero again.
+        self.arrivals = torch.zeros(hidden, dtype=torch.int32, device=device)
         self.expert_count = torch.zeros(slots + 1, **int64)
         self.det = torch.zeros((3, slots + 1), **int64)
         self.remap64 = torch.zeros(routes, **int64)
@@ -142,6 +145,8 @@ class GptqInt3FusedMoE:
             x16,
             out,
             middle,
+            self.down[:routes],
+            self.arrivals,
             self.expert_count,
             self.det,
             remap64,

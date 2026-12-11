@@ -46,6 +46,8 @@ def gptq_int3_moe(
     x16: torch.Tensor,
     out: torch.Tensor,
     middle: torch.Tensor,
+    down: torch.Tensor,
+    arrivals: torch.Tensor,
     expert_count: torch.Tensor,
     det: torch.Tensor,
     remap64: torch.Tensor,
@@ -59,9 +61,10 @@ def gptq_int3_moe(
 
     ``x16``, ``out``, ``expert_count``, ``det``, ``remap64``, ``inv_order``, ``token_sorted`` and ``weight_sorted`` are
     what ``exl3_moe_route_tables`` wrote for these M tokens (``out`` seeded with zero or the CPU lanes' partials).
-    ``middle`` is fp32 ``[routes, inter]`` scratch. ``tables`` are the six int64 ``[slots]`` slot pointer tables, in
-    ``SLAB_NAMES`` order (``gptq_int3_slot_pointer_tables``). ``act_limit`` 0 means no SwiGLU clamp. The launcher checks
-    every tensor and raises on any mismatch.
+    ``middle`` [routes, inter] and ``down`` [routes, H] are fp32 scratch; ``arrivals`` is int32 [H], zero before the
+    first call, and every call leaves it zero. ``tables`` are the six int64 ``[slots]`` slot pointer tables, in
+    ``SLAB_NAMES`` order (``gptq_int3_slot_pointer_tables``). ``act_limit`` 0 means no SwiGLU clamp. The launcher
+    checks every tensor and raises on any mismatch.
     """
     if len(tables) != 6:
         raise ValueError(f"gptq_int3_moe takes six slot pointer tables, got {len(tables)}")
@@ -69,6 +72,8 @@ def gptq_int3_moe(
         x16,
         out,
         middle,
+        down,
+        arrivals,
         expert_count,
         det,
         remap64,

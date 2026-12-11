@@ -179,8 +179,9 @@ def test_wrappers_refuse_mismatches(layer):
     with pytest.raises(ValueError, match="1-2 tokens"):
         fused.run(x, torch.ones(3 * TOP_K, device="cuda"), torch.zeros(3 * TOP_K, device="cuda", dtype=torch.int64),
                   torch.ones(1, device="cuda"), 0.0)
-    decode = (fused.x16[:1], fused.out[:1], fused.middle[:TOP_K], fused.expert_count, fused.det, fused.remap64[:TOP_K],
-              fused.inv_order[:TOP_K], fused.token_sorted[:TOP_K], fused.weight_sorted[:TOP_K])
+    decode = (fused.x16[:1], fused.out[:1], fused.middle[:TOP_K], fused.down[:TOP_K], fused.arrivals,
+              fused.expert_count, fused.det, fused.remap64[:TOP_K], fused.inv_order[:TOP_K], fused.token_sorted[:TOP_K],
+              fused.weight_sorted[:TOP_K])
     with pytest.raises(ValueError, match="six slot pointer tables"):
         gptq_int3_moe(*decode, fused.tables[:5], 0.0)
     with pytest.raises(Exception, match="x16"):
