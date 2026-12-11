@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cuda_fp16.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace sglang::gptq_int3_gpu {
 
@@ -61,6 +62,17 @@ SGL_DEVICE int64_t leader_slot(const DecodeParams& p, int route, int64_t& first,
   first = p.start[slot];
   last = first + p.expert_count[slot];
   return p.inv_order[route] == first ? slot : -1;
+}
+
+// Calls f(integral_constant<C>, rank) over [first, last) in chunks of at most kMax ranks; a kernel built for kMax
+// tokens instantiates no wider chunk, which keeps the 1-token kernel's registers (and so its occupancy) to its own.
+template <int kMax, typename F>
+SGL_DEVICE void for_rank_chunks(int64_t first, int64_t last, const F& f) {
+  int64_t rank = first;
+  for (; last - rank >= kMax; rank += kMax)
+    f(std::integral_constant<int, kMax>{}, rank);
+  if constexpr (kMax > 1)
+    if (rank < last) for_rank_chunks<kMax - 1>(rank, last, f);
 }
 
 template <int C>
@@ -151,6 +163,7 @@ SGL_DEVICE void gate_up_ranks(const DecodeParams& p, int64_t slot, int64_t rank,
 
 /// \brief Gate/up of every GPU route, grouped by slot: block (x, y) computes outputs
 /// [x * kDecodeWarps * kGateUpOutputs, +kDecodeWarps * kGateUpOutputs) for route y's slot when y is its first route.
+template <int kTokens>
 __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_gate_up_kernel(const DecodeParams __grid_constant__ p) {
   int64_t first, last;
   const int64_t slot = leader_slot(p, blockIdx.y, first, last);
@@ -158,14 +171,9 @@ __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_gate_up_kerne
   const int lane = threadIdx.x % 32;
   const int n0 = (blockIdx.x * kDecodeWarps + threadIdx.x / 32) * kGateUpOutputs;
   // A slot's ranks are consecutive; tokens sharing it share each decoded weight.
-  for (int64_t rank = first; rank < last; rank += kDecodeMaxTokens) {
-    switch (last - rank) {
-      case 1: gate_up_ranks<1>(p, slot, rank, n0, lane); break;
-      case 2: gate_up_ranks<2>(p, slot, rank, n0, lane); break;
-      case 3: gate_up_ranks<3>(p, slot, rank, n0, lane); break;
-      default: gate_up_ranks<4>(p, slot, rank, n0, lane); break;
-    }
-  }
+  for_rank_chunks<kTokens>(first, last, [&](auto c, int64_t rank) {
+    gate_up_ranks<decltype(c)::value>(p, slot, rank, n0, lane);
+  });
 }
 
 // C ranks from `rank` of `slot`: down rows n0.., the CPU kernel's FP16 down outputs, into `down`.
@@ -222,20 +230,16 @@ SGL_DEVICE void combine_column(const DecodeParams& p) {
 /// \brief Down of every GPU route, grouped by slot like gate/up: block (x, y) computes column x's kDownColumn outputs
 /// for route y's slot when y is its first route. Every block then arrives at column x, and the last to arrive sums the
 /// column (combine_column) and rearms its counter; one writer per output element, so the result is deterministic.
+template <int kTokens>
 __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_down_kernel(const DecodeParams __grid_constant__ p) {
   int64_t first, last;
   const int64_t slot = leader_slot(p, blockIdx.y, first, last);
   if (slot >= 0) {
     const int lane = threadIdx.x % 32;
     const int n0 = blockIdx.x * kDownColumn + threadIdx.x / 32 * kDownRows;
-    for (int64_t rank = first; rank < last; rank += kDecodeMaxTokens) {
-      switch (last - rank) {
-        case 1: down_ranks<1>(p, slot, rank, n0, lane); break;
-        case 2: down_ranks<2>(p, slot, rank, n0, lane); break;
-        case 3: down_ranks<3>(p, slot, rank, n0, lane); break;
-        default: down_ranks<4>(p, slot, rank, n0, lane); break;
-      }
-    }
+    for_rank_chunks<kTokens>(first, last, [&](auto c, int64_t rank) {
+      down_ranks<decltype(c)::value>(p, slot, rank, n0, lane);
+    });
   }
   __shared__ bool is_last;
   // Release this block's down outputs before arriving; the last block's acquire fence pairs with it.
@@ -340,10 +344,17 @@ inline void gptq_int3_moe_decode(
   p.act_limit = static_cast<float>(act_limit);
   const DLDevice dev = device.unwrap();
   const auto y = static_cast<uint32_t>(routes);
-  LaunchKernel(dim3(static_cast<uint32_t>(inter / (kDecodeWarps * kGateUpOutputs)), y), kDecodeWarps * 32, dev)(
-      gptq_int3_moe_gate_up_kernel, p);
-  LaunchKernel(dim3(static_cast<uint32_t>(hidden / kDownColumn), y), kDecodeWarps * 32, dev)(
-      gptq_int3_moe_down_kernel, p);
+  const auto launch = [&](auto gate_up, auto down) {
+    LaunchKernel(dim3(static_cast<uint32_t>(inter / (kDecodeWarps * kGateUpOutputs)), y), kDecodeWarps * 32, dev)(
+        gate_up, p);
+    LaunchKernel(dim3(static_cast<uint32_t>(hidden / kDownColumn), y), kDecodeWarps * 32, dev)(down, p);
+  };
+  switch (tokens) {
+    case 1: launch(gptq_int3_moe_gate_up_kernel<1>, gptq_int3_moe_down_kernel<1>); break;
+    case 2: launch(gptq_int3_moe_gate_up_kernel<2>, gptq_int3_moe_down_kernel<2>); break;
+    case 3: launch(gptq_int3_moe_gate_up_kernel<3>, gptq_int3_moe_down_kernel<3>); break;
+    default: launch(gptq_int3_moe_gate_up_kernel<4>, gptq_int3_moe_down_kernel<4>); break;
+  }
 }
 
 }  // namespace sglang::gptq_int3_gpu
