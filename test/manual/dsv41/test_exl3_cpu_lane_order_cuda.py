@@ -24,7 +24,7 @@ from lease_chain_rig import EXPERTS, LAYERS, TOP_K, Chain  # noqa: E402
 from sglang.kernels.ops.moe import expert_lease_block as lease  # noqa: E402
 from sglang.kernels.ops.moe import expert_stream_transport as ops  # noqa: E402
 from sglang.srt.layers.moe.ram_slot_map import LaneKind  # noqa: E402
-from sglang.test.dsv41_ram_miss_fixtures import fake_cpu_layer, paused  # noqa: E402
+from sglang.test.expert_stream_ram_miss_fixtures import fake_cpu_layer, paused  # noqa: E402
 
 HIDDEN = 64
 READY_STATE, FREE_STATE = 3, 0  # expert_residency_gpu's _READY and _FREE

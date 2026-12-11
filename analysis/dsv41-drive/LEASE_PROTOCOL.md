@@ -449,10 +449,10 @@ shutdown; it waits for its deadline, where it traps (`test_exl3_slot_map_kernels
 
 ## Tests
 
-- **CPU** (the real service against `ChainSim`, `python/sglang/test/dsv41_chain_sim.py`, which types lanes with the
+- **CPU** (the real service against `ChainSim`, `python/sglang/test/expert_stream_chain_sim.py`, which types lanes with the
   Python reference): `test/registered/unit/kernels/test_exl3_ram_miss_*.py`, chiefly `test_exl3_ram_miss_slot_map.py`
   and `test_ram_slot_map.py`. Every failure is a subprocess that must die of SIGABRT with its FATAL line
-  (`run_host_script`, `assert_aborted` in `python/sglang/test/dsv41_ram_miss_fixtures.py`).
+  (`run_host_script`, `assert_aborted` in `python/sglang/test/expert_stream_ram_miss_fixtures.py`).
 - **Promotion** (CPU, `test_exl3_ram_prefetch_swap.py` for promotion and release, `test_exl3_ram_prefetch_step.py` for
   publication order, backstop, flush and the promote counters): the typed kinds come from `ChainSim.post`. The GPU
   case, a promoted expert typed as a hit by the real post, is a new `test/manual/dsv41/*_cuda.py` on

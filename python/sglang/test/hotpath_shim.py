@@ -114,7 +114,7 @@ CHILD = textwrap.dedent(
 
 def run_child(shim: Path, *, variant: str = "default", requests: int = 200, warmup: int = 50, tmp,
               service_spin_us: int = -1, copy_spin_us: int = -1) -> dict:
-    from sglang.test.dsv41_ram_miss_fixtures import spawn_child
+    from sglang.test.expert_stream_ram_miss_fixtures import spawn_child
 
     # spawn_child warms the modules in this process, which has no preload: only the child gets the shim.
     proc = spawn_child(CHILD, variant, requests, warmup, tmp, service_spin_us, copy_spin_us, timeout_s=600,

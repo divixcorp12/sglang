@@ -21,7 +21,7 @@ from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.expert_engine.formats.exl3_tables import exl3_ram_miss_tables, open_service_row_images
 from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes
 
 register_cpu_ci(est_time=240, suite="base-a-test-cpu")
 
@@ -39,7 +39,7 @@ def test_the_fixture_builds_row_image_tables_by_default_and_requires_o_direct(tm
         (tmp_path / name).mkdir()
     s = ram_miss_setup(tmp_path / "a")
     assert s.tables.row_images and all(path.endswith(".rows") for path in s.tables.paths)
-    from sglang.test import dsv41_ram_miss_fixtures as fx
+    from sglang.test import expert_stream_ram_miss_fixtures as fx
 
     monkeypatch.setattr(fx, "_takes_o_direct", lambda path: False)
     with pytest.raises(RuntimeError, match="O_DIRECT"):

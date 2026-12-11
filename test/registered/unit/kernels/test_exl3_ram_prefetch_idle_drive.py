@@ -25,8 +25,8 @@ import pytest
 
 from sglang.kernels.ops.moe.expert_stream_transport import FAKE_BUILD, read_rows_idle
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes, warm_host_modules
-from sglang.test.dsv41_ram_prefetch_fixtures import LANES, LOGITS, enable, forced, load, prefetch_rig, trigger
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes, warm_host_modules
+from sglang.test.expert_stream_ram_prefetch_fixtures import LANES, LOGITS, enable, forced, load, prefetch_rig, trigger
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 

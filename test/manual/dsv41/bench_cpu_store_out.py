@@ -36,7 +36,7 @@ def _cores(text):
 def _arm(trait, slabs, cores, *, store_out, lanes, reps, tmp):
     from sglang.kernels.ops.moe import expert_lease_block as lease
     from sglang.kernels.ops.moe.expert_stream_transport import new_page
-    from sglang.test.dsv41_ram_miss_fixtures import attached_host, ram_miss_setup
+    from sglang.test.expert_stream_ram_miss_fixtures import attached_host, ram_miss_setup
 
     s = ram_miss_setup(Path(tmp), capacity=CAP, mirror_weights=(1.0, 1.0), hidden=256, inter=512)
     host = attached_host(s, new_page(pin=False, wire=lease.wire_layout(16)), k=3, lanes=16)

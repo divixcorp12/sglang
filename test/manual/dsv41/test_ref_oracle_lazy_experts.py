@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "sc
 
 import ref_oracle  # noqa: E402
 
-from sglang.test.dsv41_fake_exl3 import HIDDEN, INTER, write_fake_exl3  # noqa: E402
+from sglang.test.expert_stream_fake_exl3 import HIDDEN, INTER, write_fake_exl3  # noqa: E402
 
 _WEIGHTS = ("w1", "w2", "w3")
 

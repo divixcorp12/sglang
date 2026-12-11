@@ -9,7 +9,7 @@ import sys
 
 from sglang.kernels.ops.io import uring_file_reader
 from sglang.kernels.ops.moe import expert_stream_transport as ops
-from sglang.test import dsv41_ram_miss_fixtures as fixtures
+from sglang.test import expert_stream_ram_miss_fixtures as fixtures
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")

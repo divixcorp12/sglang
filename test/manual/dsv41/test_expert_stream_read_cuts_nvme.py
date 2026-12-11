@@ -49,7 +49,7 @@ _PHASE = r"""
 import json, os, sys, threading, time
 from pathlib import Path
 from sglang.kernels.ops.moe.expert_stream_transport import read_rows_sqes
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes
 root = Path(sys.argv[1]); cap = int(sys.argv[2])
 s = ram_miss_setup(root, capacity=8, experts=8, layers=2, row_images=True, hidden=2048, inter=1536)
 # The fixture was just written through the page cache: flush it, or a NOWAIT O_DIRECT read of a range that still

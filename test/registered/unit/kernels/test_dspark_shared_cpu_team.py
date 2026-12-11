@@ -11,7 +11,7 @@ import torch
 from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.kernels.ops.moe.dspark_draft_cpu import DraftCpuAreas
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer, spawn_child
+from sglang.test.expert_stream_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer, spawn_child
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -107,7 +107,7 @@ import os, sys, time, tempfile, dataclasses, pathlib
 import torch
 from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.kernels.ops.moe.dspark_draft_cpu import DraftCpuAreas
-from sglang.test.dsv41_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer
+from sglang.test.expert_stream_ram_miss_fixtures import draft_cpu_host, fake_cpu_layer
 kind, when = sys.argv[1], sys.argv[2]   # kind: draft | target; when: run (left stuck) | stop (stop() during it)
 m = ops._host_module(ops.FAKE_BUILD, "instr")
 slow = when == "slow"
@@ -173,7 +173,7 @@ def test_stop_during_a_job_of_either_kind_lets_it_complete(kind):
 
 def test_a_launch_without_a_draft_source_has_no_watchdog(tmp_path, request):
     """The non-DSpark engine starts its thread and its team's workers, and no watchdog thread."""
-    from sglang.test.dsv41_ram_miss_fixtures import attached_host, ram_miss_setup
+    from sglang.test.expert_stream_ram_miss_fixtures import attached_host, ram_miss_setup
 
     s = ram_miss_setup(tmp_path, capacity=7, mirror_weights=(1.0, 1.0), hidden=256, inter=512)
     host = attached_host(s, ops.new_page(pin=False, wire=ops.expert_lease_block.wire_layout(8)), k=3, layout=ops.FAKE_BUILD)

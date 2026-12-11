@@ -25,7 +25,7 @@ sys.modules["bench_mirror_rows"] = bench
 _SPEC.loader.exec_module(bench)  # puts this worktree's python/ on sys.path
 
 from sglang.srt.layers.moe.expert_row_source import RowReadStats  # noqa: E402
-from sglang.test.dsv41_fake_exl3 import write_fake_exl3  # noqa: E402
+from sglang.test.expert_stream_fake_exl3 import write_fake_exl3  # noqa: E402
 
 NUM_EXPERTS = 12
 

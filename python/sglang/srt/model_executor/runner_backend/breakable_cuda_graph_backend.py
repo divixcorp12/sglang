@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
@@ -49,7 +48,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -159,7 +158,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 pool=self._pool,
                 stream=self._capture_stream,
                 barrier_fn=self._tp_group.barrier,
-                forbid_host_nodes=envs.SGLANG_DSV41_ENABLE_ENGRAM_DEVICE_WAIT.get(),
+                forbid_host_nodes=get_flags().capture.forbid_host_nodes,
             ),
         ):
             self._precarve.mint()

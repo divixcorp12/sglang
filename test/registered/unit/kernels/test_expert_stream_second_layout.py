@@ -12,8 +12,8 @@ from sglang.kernels.ops.moe import expert_stream_transport as transport
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, TransportBuild, new_page
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 

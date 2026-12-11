@@ -13,7 +13,7 @@ import torch
 from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.kernels.ops.moe.expert_stream_transport import read_rows_sqes, read_rows_with_fault
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes, spawn_child
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes, spawn_child
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 
@@ -237,7 +237,7 @@ def test_the_child_scripts_build_what_the_parent_warms():
 _MEMLOCK_CHILD = r'''
 import pathlib, resource, sys
 from sglang.kernels.ops.moe.expert_stream_transport import read_rows_sqes
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 root = pathlib.Path(sys.argv[1]); root.mkdir(parents=True)
 s = ram_miss_setup(root, capacity=12, experts=12, row_images=True)
 resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
@@ -274,7 +274,7 @@ def test_a_failed_ring_reset_raises_its_reason_instead_of_aborting(tmp_path, uri
 _RESET_CHILD = r'''
 import errno, pathlib, sys
 from sglang.kernels.ops.moe.expert_stream_transport import read_rows_with_fault
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 root = pathlib.Path(sys.argv[1]); root.mkdir(parents=True)
 s = ram_miss_setup(root, capacity=12, experts=12, row_images=True)
 try:

@@ -8,8 +8,8 @@ import torch
 from sglang.kernels.ops.moe.expert_lease_block import wire_layout
 from sglang.kernels.ops.moe.expert_stream_transport import new_page
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import attached_host, ram_miss_setup
-from sglang.test.dsv41_ram_prefetch_fixtures import HALVES, load, prefetch_rig
+from sglang.test.expert_stream_ram_miss_fixtures import attached_host, ram_miss_setup
+from sglang.test.expert_stream_ram_prefetch_fixtures import HALVES, load, prefetch_rig
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 

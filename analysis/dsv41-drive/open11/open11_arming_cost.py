@@ -44,8 +44,8 @@ class Rig:
         from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES, Exl3ExpertFormat
         from sglang.srt.layers.moe.exl3_expert_layout import build_exl3_expert_layout
         from sglang.srt.layers.moe.expert_host_tier import allocate_host_slab
-        from sglang.test.dsv41_fake_exl3 import write_fake_exl3
-        from sglang.test.dsv41_ram_miss_fixtures import image_tables
+        from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
+        from sglang.test.expert_stream_ram_miss_fixtures import image_tables
 
         self.lease = lease
         # The checkpoint in a subdirectory: image_tables writes its image root beside it, so both stay under tmp.

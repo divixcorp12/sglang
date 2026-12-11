@@ -9,9 +9,9 @@ import pytest
 from sglang.kernels.ops.moe.expert_stream_transport import piece_word
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ALL_PIECES
-from sglang.test.dsv41_ram_miss_fixtures import same_bytes
-from sglang.test.dsv41_ram_prefetch_fixtures import LOGITS, enable, forced, load, prefetch_rig, trigger
+from sglang.test.expert_stream_chain_sim import ALL_PIECES
+from sglang.test.expert_stream_ram_miss_fixtures import same_bytes
+from sglang.test.expert_stream_ram_prefetch_fixtures import LOGITS, enable, forced, load, prefetch_rig, trigger
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 

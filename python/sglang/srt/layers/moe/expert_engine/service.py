@@ -691,7 +691,13 @@ class ExpertEngineService:
                 )
             spec_gpu = (
                 self._enable_ram_prefetch(
-                    host, list(tables.layer_ids), numa, cpu_experts, pin=pin, config=self.config
+                    host,
+                    list(tables.layer_ids),
+                    numa,
+                    cpu_experts,
+                    profile_floors=self.profile.ram_prefetch_margin_floors,
+                    pin=pin,
+                    config=self.config,
                 )
                 if spec_share
                 else None
@@ -864,12 +870,20 @@ class ExpertEngineService:
 
     @staticmethod
     def _enable_ram_prefetch(
-        host, layer_ids, numa, cpu_experts, *, pin: bool = False, config: Optional[ResolvedConfig] = None
+        host,
+        layer_ids,
+        numa,
+        cpu_experts,
+        *,
+        profile_floors: Optional[str],
+        pin: bool = False,
+        config: Optional[ResolvedConfig] = None,
     ):
         """Start the RAM prefetch over the pool reserved at start, each group's speculative thread on its plan's spare
         cores. CPU scorer: the router gates the model registered at load, copied to host memory once; returns None.
         GPU scorer: the targets and a candidate page (pinned when ``pin``) the host reads; returns the GpuScorer whose
-        per-row table attach builds. ``config`` is the service's (``resolved_config()`` when None)."""
+        per-row table attach builds. ``profile_floors`` is the model profile's margin floors, used when none is set.
+        ``config`` is the service's (``resolved_config()`` when None)."""
         from sglang.srt.layers.moe.ram_prefetch import (
             SCORERS,
             GpuScorer,
@@ -894,7 +908,7 @@ class ExpertEngineService:
         top_k_only = ram.top_k_only
         hidden = cpu_experts.services[0].hidden
         cores = [list(plan.spec) for plan in numa.plans]
-        floors = margin_floors_path(scorer, ram=ram)
+        floors = margin_floors_path(scorer, profile_floors=profile_floors, ram=ram)
         horizon = ram.horizon
         idle = dict(
             idle_drive=ram.idle_drive,

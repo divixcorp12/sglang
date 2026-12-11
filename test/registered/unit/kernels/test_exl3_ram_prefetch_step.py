@@ -7,8 +7,8 @@ import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import attached_host, ram_miss_setup, same_bytes
-from sglang.test.dsv41_ram_prefetch_fixtures import (
+from sglang.test.expert_stream_ram_miss_fixtures import attached_host, ram_miss_setup, same_bytes
+from sglang.test.expert_stream_ram_prefetch_fixtures import (
     HALVES,
     LOGITS,
     enable,

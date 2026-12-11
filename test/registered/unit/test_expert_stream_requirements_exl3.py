@@ -990,6 +990,22 @@ def test_a_horizon_above_one_is_refused_with_the_packaged_gpu_floors(model_dir, 
     _gate(args, **cpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2)
 
 
+def test_the_default_floors_are_the_checkpoints_profiles(tmp_path):
+    """The packaged floors are DSV4.1's profile's; a checkpoint whose profile has none (MiMo) gets no floors, so its
+    horizon 2 needs no floors setting.
+
+    Mutant: margin_floors_path falls back to the packaged table whatever the profile -- red (horizon 2 refused).
+    """
+    config = {"architectures": ["MiMoV2ForCausalLM"], "quantization_config": {"quant_method": "exl3", "bits": 3.02}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = _launch(str(tmp_path), cuda_graph_config=BREAKABLE_BS1)
+    gpu = dict(
+        **CPU_EXPERTS_ENV, SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=True, SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER="gpu"
+    )
+    _gate(args, **gpu, SGLANG_EXPERT_STREAM_RAM_PREFETCH_HORIZON=2)
+
+
+
 THREE_ROOTS = "/mnt/nvme0/dsv41_flash:/mnt/nvme4/dsv41_flash:/mnt/nvme2/dsv41_flash"
 
 

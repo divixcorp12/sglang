@@ -18,8 +18,8 @@ from sglang.kernels.ops.moe.expert_stream_transport import (
 )
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup, same_bytes
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup, same_bytes
 
 # Seven slots per row, three of them staging: four mappable rows, so the script evicts from its fourth post on.
 CAPACITY = 7

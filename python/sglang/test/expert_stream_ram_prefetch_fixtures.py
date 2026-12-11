@@ -19,8 +19,8 @@ from sglang.kernels.ops.moe.expert_stream_transport import (
     new_hot_page,
     new_page,
 )
-from sglang.test.dsv41_chain_sim import ChainSim, SimRequest
-from sglang.test.dsv41_ram_miss_fixtures import RamMissSetup, fake_cpu_layer, ram_miss_setup
+from sglang.test.expert_stream_chain_sim import ChainSim, SimRequest
+from sglang.test.expert_stream_ram_miss_fixtures import RamMissSetup, fake_cpu_layer, ram_miss_setup
 
 ROWS = 2
 HIDDEN = 8  # the fake CPU kernel's hidden size, and the test gates'

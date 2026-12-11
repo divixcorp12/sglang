@@ -36,8 +36,8 @@ from sglang.srt.layers.moe.cpu_experts.trait import CpuExpertLayerSpec
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 from sglang.srt.layers.moe.ram_slot_map import LaneKind
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_chain_sim import ChainSim
-from sglang.test.dsv41_ram_miss_fixtures import assert_aborted, attached_host, ram_miss_setup, run_host_script
+from sglang.test.expert_stream_chain_sim import ChainSim
+from sglang.test.expert_stream_ram_miss_fixtures import assert_aborted, attached_host, ram_miss_setup, run_host_script
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 

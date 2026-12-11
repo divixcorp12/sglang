@@ -472,7 +472,7 @@ class BreakableCUDAGraphCapture:
             self._current_graph = None
             raise RuntimeError(
                 f"captured {host_nodes} CUDA host node(s) into a graph that forbids them "
-                "(SGLANG_DSV41_ENABLE_ENGRAM_DEVICE_WAIT); a host node blocks cudaGraphLaunch"
+                "(get_flags().capture.forbid_host_nodes); a host node blocks cudaGraphLaunch"
             )
         self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
         self._current_graph = None

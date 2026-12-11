@@ -1,6 +1,6 @@
 // The device's side of the expert-stream lease protocol, for the bench.
 //
-// A C++ port of ChainSim in python/sglang/test/dsv41_chain_sim.py. DeviceSim stands in for the post kernel, the
+// A C++ port of ChainSim in python/sglang/test/expert_stream_chain_sim.py. DeviceSim stands in for the post kernel, the
 // staging read (S) and the copy wait (CW) of the decode stream; it is not evidence about them. Lanes are typed as
 // python/sglang/srt/layers/moe/ram_slot_map.py `type_lanes` types them, with no copy table (hit_copy="sm": a hit the
 // CPU does not take is Wire::kKindHitSm) and CPU hits only (cpu_misses=false). It posts no forced lanes, so the

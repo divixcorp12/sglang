@@ -73,8 +73,8 @@ def _layers(tmp_path, timeout_ms=2000, num_layers=1):
     from sglang.srt.layers.moe.exl3_expert_layout import build_exl3_expert_layout
     from sglang.srt.layers.moe.expert_hot_cache import ExpertHotCache
     from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
-    from sglang.test.dsv41_fake_exl3 import write_fake_exl3
-    from sglang.test.dsv41_ram_miss_fixtures import DirectUpdaterStandIn, dsv41_exl3_pairing, service_row_images
+    from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
+    from sglang.test.expert_stream_ram_miss_fixtures import DirectUpdaterStandIn, dsv41_exl3_pairing, service_row_images
 
     write_fake_exl3(str(tmp_path), num_layers=num_layers, num_experts=EXPERTS, hidden=HIDDEN, inter=INTER, finite=True)
     layout = build_exl3_expert_layout(str(tmp_path))
@@ -143,8 +143,8 @@ def test_direct_insert_replay_hit_evict_refetch_and_prefill_handoff(tmp_path, fu
     from sglang.srt.layers.moe.expert_hot_cache import ExpertHotCacheManager
     from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
     from sglang.srt.layers.quantization.exl3 import Exl3MoEMethod
-    from sglang.test.dsv41_fake_exl3 import write_fake_exl3
-    from sglang.test.dsv41_ram_miss_fixtures import dsv41_exl3_pairing, paused, service_row_images
+    from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
+    from sglang.test.expert_stream_ram_miss_fixtures import dsv41_exl3_pairing, paused, service_row_images
 
     experts = 36
     write_fake_exl3(str(tmp_path), num_layers=1, num_experts=experts, hidden=HIDDEN, inter=INTER, finite=True)

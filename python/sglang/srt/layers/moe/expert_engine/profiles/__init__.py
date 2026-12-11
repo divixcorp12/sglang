@@ -52,7 +52,8 @@ class ModelProfile(Protocol):
 
     ``router`` names the routing math (``"sqrt_softplus"`` or ``"sigmoid"``), the second half of the
     transport's build key. ``strata`` maps a layer id to its stratum label. ``config_type`` is the profile's
-    config struct, or None until the model has profile-specific knobs.
+    config struct, or None until the model has profile-specific knobs. ``ram_prefetch_margin_floors`` is the GPU
+    scorer's margin-floors file fit on this model's routes, or None (no floors) when none was fit.
     """
 
     name: str
@@ -60,6 +61,7 @@ class ModelProfile(Protocol):
     router: str
     caps: ProfileCaps
     config_type: Optional[type]
+    ram_prefetch_margin_floors: Optional[str]
 
     def strata(self, layer: int) -> str: ...
 

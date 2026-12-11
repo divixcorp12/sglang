@@ -16,7 +16,11 @@ from lease_chain_rig import EXPERTS, TOP_K, Chain  # noqa: E402
 
 from sglang.kernels.ops.moe import expert_stream_transport as es  # noqa: E402
 from sglang.srt.layers.moe.ram_prefetch import RouterGate, SpecScoreRow, prefetch_targets, spec_score_rows  # noqa: E402
-from sglang.test.dsv41_ram_prefetch_fixtures import exact_gate_case, gate_reference, lead_gate_case  # noqa: E402
+from sglang.test.expert_stream_ram_prefetch_fixtures import (  # noqa: E402
+    exact_gate_case,
+    gate_reference,
+    lead_gate_case,
+)
 
 KEEP = es.CAND_MAX  # a reference per_layer that lists every candidate the GPU writes
 BF16 = torch.bfloat16

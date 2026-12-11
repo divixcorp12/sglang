@@ -193,7 +193,7 @@ print("reached")
 
 def test_the_commit_traps_when_the_gate_opens_without_done():
     from sglang.kernels.ops.moe import dspark_draft_cpu
-    from sglang.test.dsv41_ram_miss_fixtures import NO_CORE_DUMP
+    from sglang.test.expert_stream_ram_miss_fixtures import NO_CORE_DUMP
 
     import subprocess
 

@@ -1,5 +1,6 @@
 """The learned L+2 head file format and its serving loader (CPU)."""
 
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -169,7 +170,7 @@ def _gate(path: str, **changes) -> None:
         stack.enter_context(envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD.override(path))
         for name, value in {**LAUNCH_ENV, **changes}.items():
             stack.enter_context(getattr(envs, name).override(value))
-        _check_ram_prefetch()
+        _check_ram_prefetch(cfg=SimpleNamespace(model_path=os.path.dirname(path)))
 
 
 def test_gate_accepts_a_complete_learned_head_launch(tmp_path):
@@ -253,7 +254,9 @@ def _enable(path: str, host) -> GpuScorer:
                 ("SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD", path),
             ):
                 stack.enter_context(getattr(envs, name).override(value))
-            return expert_engine_service.ExpertEngineService._enable_ram_prefetch(host, [0, 1, 2], numa, cpu)
+            return expert_engine_service.ExpertEngineService._enable_ram_prefetch(
+                host, [0, 1, 2], numa, cpu, profile_floors=None
+            )
     finally:
         clear_router_gates()
 

@@ -30,7 +30,8 @@ MAX_HORIZON = 4
 
 # prefetch.ram.scorer's values.
 SCORERS = ("cpu", "gpu")
-# The GPU scorer's margin floors when prefetch.ram.margin_floors_path is unset (the file says what it was fit on).
+# DSV4.1's GPU-scorer margin floors, its profile's default when prefetch.ram.margin_floors_path is unset (the file says
+# what it was fit on).
 MARGIN_FLOORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ram_prefetch_margin_floors.json")
 
 
@@ -219,17 +220,20 @@ def read_margin_floors(path: str) -> dict[int, float]:
     return floors
 
 
-def margin_floors_path(scorer: str, *, ram: Optional[RamPrefetchConfig] = None) -> Optional[str]:
+def margin_floors_path(
+    scorer: str, *, profile_floors: Optional[str], ram: Optional[RamPrefetchConfig] = None
+) -> Optional[str]:
     """The floors file ``scorer`` runs with: ``SGLANG_EXPERT_STREAM_RAM_PREFETCH_MARGIN_FLOORS`` when set (empty:
-    none), else the packaged table for the GPU scorer and none for the CPU scorer. ``ram`` defaults to the process's
-    ``stream_config().prefetch.ram``."""
+    none), else the model profile's table (``profile_floors``, fit on that model's routes; None when it has none) for
+    the GPU scorer and none for the CPU scorer. ``ram`` defaults to the process's ``stream_config().prefetch.ram``."""
     from sglang.srt.layers.moe.expert_engine.config import stream_config
 
     ram = stream_config().prefetch.ram if ram is None else ram
     floors = ram.margin_floors_path
     if floors is None:
-        return MARGIN_FLOORS if scorer == "gpu" else None
+        return profile_floors if scorer == "gpu" else None
     return floors or None
+
 
 
 def load_margin_floors(path: str, rows: int) -> torch.Tensor:

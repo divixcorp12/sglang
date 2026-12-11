@@ -22,7 +22,7 @@ from sglang.srt.layers.quantization.exl3 import ops as exl3_ops
 from sglang.srt.layers.quantization.exl3 import Exl3Config, Exl3MoEMethod, Exl3RowViews
 from sglang.srt.layers.quantization.exl3.ops import Exl3Tensors
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_fake_exl3 import HIDDEN, INTER, write_fake_exl3
+from sglang.test.expert_stream_fake_exl3 import HIDDEN, INTER, write_fake_exl3
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 

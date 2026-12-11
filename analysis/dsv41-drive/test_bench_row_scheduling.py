@@ -27,7 +27,7 @@ _SPEC.loader.exec_module(sched)
 
 from sglang.srt.layers.moe.exl3_expert_layout import build_exl3_expert_layout  # noqa: E402
 from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy  # noqa: E402
-from sglang.test.dsv41_fake_exl3 import write_fake_exl3  # noqa: E402
+from sglang.test.expert_stream_fake_exl3 import write_fake_exl3  # noqa: E402
 
 NUM_EXPERTS = 12
 SIZES = ("1", "2", "4", "6")

@@ -67,6 +67,13 @@ class Dsv41Profile:
     def __init__(self) -> None:
         self._draft = DsparkDraftAdapter()
 
+    @property
+    def ram_prefetch_margin_floors(self) -> str:
+        """The packaged GPU-scorer margin floors, fit on DSV4.1's routes."""
+        from sglang.srt.layers.moe.ram_prefetch import MARGIN_FLOORS
+
+        return MARGIN_FLOORS
+
     def strata(self, layer: int) -> str:
         return stratum(layer)
 

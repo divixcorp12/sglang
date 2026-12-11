@@ -59,7 +59,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
     is_breakable_graph_capturing,
     retain_for_current_graph,
 )
-from sglang.srt.runtime_context import get_model, get_parallel, get_serving
+from sglang.srt.runtime_context import get_flags, get_model, get_parallel, get_serving
 from sglang.srt.utils import add_prefix, is_cuda, is_gfx95_supported, is_hip
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
@@ -1280,6 +1280,8 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        if envs.SGLANG_DSV41_ENABLE_ENGRAM_DEVICE_WAIT.get():
+            get_flags().capture.forbid_host_nodes = True
 
     def forward(
         self,

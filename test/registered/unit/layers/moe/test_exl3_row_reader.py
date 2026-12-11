@@ -11,7 +11,7 @@ from sglang.srt.layers.moe.exl3_expert_layout import build_exl3_expert_layout
 from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy
 from sglang.srt.layers.moe.exl3_row_reader import Exl3RowReader
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_fake_exl3 import write_fake_exl3
+from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 

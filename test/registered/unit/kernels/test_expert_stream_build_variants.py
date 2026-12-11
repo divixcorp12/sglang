@@ -13,7 +13,7 @@ from sglang.kernels.ops.moe import expert_stream_transport as ops
 from sglang.kernels.ops.moe.expert_stream_transport import ExpertStreamHost, new_page
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.dsv41_ram_miss_fixtures import ram_miss_setup
+from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
@@ -216,7 +216,7 @@ def test_the_draft_kernel_exports_run_on_prod(tmp_path):
     production build serves them: one row through the fake kernel of the FAKE_BUILD prod host, out[j] = j + sum(w * (s
     + 1)). The fake computes one row (the host only calls it so); test_cpu_expert_engines_exl3.py pins m rows on the
     real kernel."""
-    from sglang.test.dsv41_ram_miss_fixtures import fake_cpu_layer
+    from sglang.test.expert_stream_ram_miss_fixtures import fake_cpu_layer
 
     s = ram_miss_setup(tmp_path, capacity=2)
     instr = ExpertStreamHost(s.tables, page=new_page(pin=False, wire=wire_layout(8)), slot_map=torch.full((2, 6), -1, dtype=torch.int32),
@@ -243,7 +243,7 @@ def test_the_draft_kernel_exports_run_on_prod(tmp_path):
 
 def test_a_traced_read_on_prod_reads_exact_bytes_with_an_empty_record_and_refuses_a_fault(tmp_path):
     from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
-    from sglang.test.dsv41_ram_miss_fixtures import same_bytes
+    from sglang.test.expert_stream_ram_miss_fixtures import same_bytes
 
     s = ram_miss_setup(tmp_path)
     result, record = ops.read_rows_traced(s.tables, 0, [1, 2], [0, 1], variant="prod", piece_stream=True)

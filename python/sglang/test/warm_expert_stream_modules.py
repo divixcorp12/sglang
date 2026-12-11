@@ -5,7 +5,7 @@ Run it once ahead of ``pytest -n 8`` (it is a no-op when everything is cached)::
     python -m sglang.test.warm_expert_stream_modules --variants instr,prod --lanes 8,16 --nodes 1,2
 
 Each cold host variant costs 50-100 s to compile; loaded by the tests themselves they queue behind the per-module
-build lock and inside child-process timeouts (see ``dsv41_ram_miss_fixtures.warm_host_modules``)."""
+build lock and inside child-process timeouts (see ``expert_stream_ram_miss_fixtures.warm_host_modules``)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import argparse
 import logging
 import time
 
-from sglang.test.dsv41_ram_miss_fixtures import warm_host_module_set
+from sglang.test.expert_stream_ram_miss_fixtures import warm_host_module_set
 
 
 def _ints(text: str) -> list[int]:
