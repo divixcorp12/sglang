@@ -2,8 +2,8 @@
 
 An INT3 image is a repack of the sealed export's GPTQ words (``prepare_expert``'s low2/high1/FP16-scale planes), not
 a copy of checkpoint bytes, so its layout comes from the planes' sizes (:func:`gptq_int3_row_image_layout`) rather
-than a segment map. Its source is the export itself: the export manifest's SHA-256 and every expert payload's identity
-(path, size and SHA-256 as that manifest lists them).
+than a segment map. Its source is the export itself: the export manifest's SHA-256, every expert payload's identity
+(path, size and SHA-256 as that manifest lists them) and the dims, read from the export rather than given by a caller.
 
 On disk, under ``<root>/gptq_int3_row_images/``, the files and manifest are those of ``exl3_row_image.py``. The images
 are built by ``scripts/mimo/build_int3_row_images.py``; :func:`open_gptq_int3_row_images` validates a set of roots,
@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import mmap
 import os
 import re
+import struct
 from typing import Iterable, Mapping, Sequence
 
 import torch
@@ -111,8 +113,35 @@ def export_experts(files: Mapping[str, dict]) -> dict[int, int]:
     return dict(sorted(counts.items()))
 
 
+
+def export_dims(export: ExportedExperts) -> tuple[int, int]:
+    """``(hidden_size, intermediate_size)`` of the export, from the shapes its first payload's header gives.
+
+    Plane sizes depend on the dims' product only, so the dims come from the export rather than from a caller; gate's
+    scales are ``[hidden/128, intermediate]`` and down's ``[intermediate/128, hidden]``, which must agree.
+    """
+    layer = min(export_experts(export.files))
+    relative = payload_path(layer, 0)
+    path = (export.root / relative).resolve()
+    if export.root not in path.parents:
+        raise ValueError("export path escapes root")
+    with open(path, "rb") as f:
+        (header_size,) = struct.unpack("<Q", f.read(8))
+        if header_size > export.files[relative]["bytes"]:
+            raise ValueError(f"GPTQ INT3 row images: {relative} has a {header_size} B header, past its size")
+        header = json.loads(f.read(header_size))
+    prefix = f"model.layers.{layer}.mlp.experts.0."
+    gate = header[f"{prefix}gate_proj.scales"]["shape"]
+    down = header[f"{prefix}down_proj.scales"]["shape"]
+    hidden, intermediate = down[1], gate[1]
+    if gate[0] * GROUP_SIZE != hidden or down[0] * GROUP_SIZE != intermediate:
+        raise ValueError(f"GPTQ INT3 row images: {relative}'s gate scales {gate} and down scales {down} disagree")
+    return hidden, intermediate
+
+
 def gptq_int3_source_fingerprint(export: ExportedExperts) -> dict:
-    """What an INT3 image set was built from: the export manifest's SHA-256 and every expert payload's identity.
+    """What an INT3 image set was built from: the export manifest's SHA-256, every expert payload's identity, and the
+    export's dims (which the layout alone does not tell apart: it depends on hidden * intermediate only).
 
     A payload's identity is its relative path, size and SHA-256 as the trusted manifest lists them, so the
     fingerprint follows the export's content, not where its files happen to sit.
@@ -126,10 +155,13 @@ def gptq_int3_source_fingerprint(export: ExportedExperts) -> dict:
         payloads.update(f"{relative},{entry['bytes']},{entry['sha256']};".encode())
         count += 1
     experts = export_experts(export.files)
+    hidden_size, intermediate_size = export_dims(export)
     return {
         "export_manifest_sha256": export.manifest_sha256,
         "layers": list(experts),
         "num_experts": next(iter(experts.values())),
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
         "payloads": count,
         "payloads_sha256": payloads.hexdigest(),
     }
@@ -275,30 +307,28 @@ def verify_expert_image(
 
 
 def open_gptq_int3_row_images(
-    roots: Sequence[str],
-    *,
-    export: ExportedExperts,
-    hidden_size: int,
-    intermediate_size: int,
-    layer_ids: Iterable[int],
+    roots: Sequence[str], *, export: ExportedExperts, layer_ids: Iterable[int]
 ) -> RowImageSet:
-    """The INT3 images of ``layer_ids`` on every root, for the verified ``export``.
+    """The INT3 images of ``layer_ids`` on every root, for the verified ``export`` (its dims come from the export).
 
     Raises ``ValueError`` unless every layer is one of the export's MoE layers and each root's manifest is complete,
-    is of this format, was built from this export (manifest SHA-256 and payloads), holds this layout and the same
-    row digests as the other roots, and its files have their full size.
+    is of this format, was built from this export (manifest SHA-256, payloads and dims), holds this layout and the
+    same row digests as the other roots, and its files have their full size.
     """
     experts = export_experts(export.files)
     layer_ids = sorted(layer_ids)
     unknown = [layer for layer in layer_ids if layer not in experts]
     if unknown:
         raise ValueError(f"GPTQ INT3 row images: layers {unknown} are not MoE layers of the export")
-    layout = gptq_int3_row_image_layout(hidden_size=hidden_size, intermediate_size=intermediate_size)
+    source = gptq_int3_source_fingerprint(export)
+    layout = gptq_int3_row_image_layout(
+        hidden_size=source["hidden_size"], intermediate_size=source["intermediate_size"]
+    )
     return validate_row_images(
         roots,
         fmt=GPTQ_INT3_ROW_IMAGES,
         image_layouts={layer: layout for layer in layer_ids},
-        source=gptq_int3_source_fingerprint(export),
+        source=source,
         source_name=str(export.root),
         num_experts=next(iter(experts.values())),
     )

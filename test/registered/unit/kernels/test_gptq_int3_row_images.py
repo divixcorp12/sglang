@@ -100,9 +100,7 @@ def test_build_writes_each_experts_planes_and_the_set_opens_and_round_trips(tmp_
     case = _Case(tmp_path)
     assert case.run() == bir.EXIT_OK
     export = case.export()
-    images = gri.open_gptq_int3_row_images(
-        case.roots, export=export, hidden_size=HIDDEN, intermediate_size=INTERMEDIATE, layer_ids=LAYERS
-    )
+    images = gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS)
     assert images.paths[2] == tuple(os.path.join(r, "gptq_int3_row_images", "layer-002.rows") for r in case.roots)
     manifest = ri.read_manifest(case.roots[0], fmt=gri.GPTQ_INT3_ROW_IMAGES)
     assert (manifest["format"], manifest["version"]) == ("gptq-int3-row-images", 1)
@@ -173,12 +171,30 @@ def test_a_tampered_payload_or_untrusted_manifest_is_refused(tmp_path, capsys):
 
 
 def test_open_refuses_images_of_another_export_or_dims(tmp_path):
+    """(hidden, intermediate) and (intermediate, hidden) give the same plane sizes, so the same layout JSON: the dims
+    must come from the export and be recorded with the set, and a set recorded for other dims or another export's
+    payloads is refused."""
     case = _Case(tmp_path)
+    swapped_root = str(tmp_path / "swapped")
+    swapped_sha = write_fake_int3_export(
+        swapped_root, layers=LAYERS, experts=EXPERTS, hidden=INTERMEDIATE, intermediate=HIDDEN
+    )
+    swapped = ExportedExperts(swapped_root, expected_manifest_sha256=swapped_sha)
+    assert gri.export_dims(case.export()) == (HIDDEN, INTERMEDIATE)
+    assert gri.export_dims(swapped) == (INTERMEDIATE, HIDDEN)
+    assert gri.gptq_int3_row_image_layout(hidden_size=HIDDEN, intermediate_size=INTERMEDIATE).to_json() == (
+        gri.gptq_int3_row_image_layout(hidden_size=INTERMEDIATE, intermediate_size=HIDDEN).to_json()
+    )
     assert case.run() == bir.EXIT_OK
-    with pytest.raises(ValueError, match="different image layout"):
-        gri.open_gptq_int3_row_images(
-            case.roots, export=case.export(), hidden_size=HIDDEN, intermediate_size=2 * INTERMEDIATE, layer_ids=[1]
-        )
+    source = ri.read_manifest(case.roots[0], fmt=gri.GPTQ_INT3_ROW_IMAGES)["source"]
+    assert (source["hidden_size"], source["intermediate_size"]) == (HIDDEN, INTERMEDIATE)
+    for root in case.roots:
+        path = os.path.join(root, "gptq_int3_row_images", "manifest.json")
+        m = json.load(open(path))
+        m["source"].update(hidden_size=INTERMEDIATE, intermediate_size=HIDDEN)
+        json.dump(m, open(path, "w"))
+    with pytest.raises(ValueError, match="different source"):
+        gri.open_gptq_int3_row_images(case.roots, export=case.export(), layer_ids=[1])
     manifest = os.path.join(case.export_root, "export-manifest.json")
     m = json.load(open(manifest))
     m["files"][gri.payload_path(1, 0)]["sha256"] = "0" * 64
@@ -187,6 +203,45 @@ def test_open_refuses_images_of_another_export_or_dims(tmp_path):
         f.write(encoded)
     other = ExportedExperts(case.export_root, expected_manifest_sha256=hashlib.sha256(encoded).hexdigest())
     with pytest.raises(ValueError, match="different source"):
-        gri.open_gptq_int3_row_images(
-            case.roots, export=other, hidden_size=HIDDEN, intermediate_size=INTERMEDIATE, layer_ids=[1]
-        )
+        gri.open_gptq_int3_row_images(case.roots, export=other, layer_ids=[1])
+
+
+
+def test_a_subset_rebuild_keeps_the_other_layers_openable(tmp_path, capsys):
+    """Rebuilding one layer after a full build must not orphan the others: its manifest still lists every layer an
+    earlier run finished and verified."""
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    case.flip(bir.layer_path(case.roots[0], 2), 7)  # so the rebuild has a layer file to write
+    capsys.readouterr()
+    assert case.run("--layers", "2") == bir.EXIT_OK
+    out = capsys.readouterr().out
+    assert "build: 1 layer file(s) to write, 1 kept" in out and "carrying 1 layer(s)" in out
+    images = gri.open_gptq_int3_row_images(case.roots, export=case.export(), layer_ids=LAYERS)
+    assert sorted(images.paths) == LAYERS
+    assert case.run("--verify") == bir.EXIT_OK
+
+
+def test_a_refused_run_leaves_the_existing_set_readable(tmp_path, monkeypatch, capsys):
+    """A run refused before it writes (here: too little free space) must leave a valid set's manifest in place."""
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    case.flip(bir.layer_path(case.roots[1], 2), 7)  # so the rerun has a layer file to write and checks its space
+    monkeypatch.setattr(bir, "SPACE_MARGIN", 1 << 62)
+    capsys.readouterr()
+    assert case.run() == bir.EXIT_USAGE
+    assert "free; the build writes" in capsys.readouterr().err
+    assert all(os.path.exists(os.path.join(r, "gptq_int3_row_images", "manifest.json")) for r in case.roots)
+    gri.open_gptq_int3_row_images(case.roots, export=case.export(), layer_ids=LAYERS)
+
+
+def test_a_payload_corrupted_after_the_build_fails_verify_as_a_mismatch(tmp_path, capsys):
+    """A payload that no longer passes the export's SHA check is a verification failure (exit 2), not a usage error."""
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    relative = gri.payload_path(2, 3)
+    case.flip(os.path.join(case.export_root, relative), os.path.getsize(os.path.join(case.export_root, relative)) - 1)
+    capsys.readouterr()
+    assert case.run("--verify") == bir.EXIT_MISMATCH
+    out = capsys.readouterr().out
+    assert "layer 2 expert 3: export check failed: expert payload SHA/size mismatch" in out

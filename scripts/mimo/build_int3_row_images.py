@@ -16,8 +16,10 @@ every payload's size and SHA-256 check apply to every row written. A build, for 
 4. Reads back every chosen layer (O_DIRECT): each row's digest on every root, and on the first root the round trip,
    that each image unpacks to the payload's codes and scales and equals ``ExportedExperts.load_into``'s planes. A
    layer whose sidecar already records a passed round trip is only digest-checked.
-5. Only then writes ``manifest.json`` on each root (by rename) and opens the set with
-   ``open_gptq_int3_row_images``. A build removes any earlier manifest first, so a stopped run leaves no manifest.
+5. Only then writes ``manifest.json`` on each root (by rename), listing the chosen layers and every other layer an
+   earlier run finished and verified on every root, and opens the set with ``open_gptq_int3_row_images``. A build
+   removes an earlier manifest only just before its first write: a refused run leaves the set as it was, and a
+   stopped or failed one leaves no manifest.
 
 ``--verify`` writes nothing: it opens the set and reads every row back, digests and round trip.
 
@@ -68,11 +70,12 @@ class Source:
         experts = gri.export_experts(self.export.files)
         self.layers = list(experts)
         self.num_experts = next(iter(experts.values()))
-        self.hidden_size, self.intermediate_size = gri.gptq_int3_dims(self.export.load(self.layers[0], 0))
+        self.fingerprint = gri.gptq_int3_source_fingerprint(self.export)
+        self.hidden_size = self.fingerprint["hidden_size"]
+        self.intermediate_size = self.fingerprint["intermediate_size"]
         self.layout = gri.gptq_int3_row_image_layout(
             hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
-        self.fingerprint = gri.gptq_int3_source_fingerprint(self.export)
 
     @property
     def layer_bytes(self) -> int:
@@ -246,7 +249,11 @@ def _readback(
                 if digest != expected[first + i]:
                     bad.append(Mismatch(root, layer, first + i, f"digest {digest}, expected {expected[first + i]}"))
                 elif round_trip:
-                    bad += [Mismatch(root, layer, first + i, what) for what in src.verify(layer, first + i, image)]
+                    try:
+                        found_here = src.verify(layer, first + i, image)
+                    except ValueError as error:  # the payload no longer passes the export's size/SHA checks
+                        found_here = [f"export check failed: {error}"]
+                    bad += [Mismatch(root, layer, first + i, what) for what in found_here]
             with lock:
                 found[(layer, root)] += bad
             seconds = layers[(layer, root)].chunk_done()
@@ -426,11 +433,15 @@ def _report_mismatches(found: dict[tuple[int, str], list[Mismatch]], log: Callab
     return len(bad)
 
 
-def _prepare_roots(roots: Sequence[str], log: Callable[[str], None]) -> None:
+def _make_dirs(roots: Sequence[str]) -> None:
+    for root in roots:
+        os.makedirs(ri.row_image_dir(root, FMT), exist_ok=True)
+
+
+def _drop_manifests(roots: Sequence[str], log: Callable[[str], None]) -> None:
+    """Make every root's set unreadable until this run's manifest lands; called only once the run will change it."""
     for root in roots:
         directory = ri.row_image_dir(root, FMT)
-        os.makedirs(directory, exist_ok=True)
-        # The set is unreadable from here until this run's manifest lands.
         if _remove(os.path.join(directory, ri.MANIFEST)):
             log(f"removed the existing manifest of {directory}; it is rewritten when this run completes")
         _remove(os.path.join(directory, ri.MANIFEST + TMP_SUFFIX))
@@ -454,10 +465,46 @@ def _resume(src: Source, roots: Sequence[str], layers: Sequence[int], threads: i
     return kept
 
 
+
+def _agreed_digests(
+    src: Source, roots: Sequence[str], layers: Sequence[int], log: Callable[[str], None]
+) -> Optional[dict[int, list[str]]]:
+    """Each layer's digests, which every root's sidecar must hold alike; None (after logging why) if one does not."""
+    digests = {}
+    for layer in layers:
+        sidecars = [_valid_sidecar(src, root, layer) for root in roots]
+        lists = {tuple(s[0]) if s is not None else None for s in sidecars}
+        if len(lists) != 1 or None in lists:
+            log(f"FAIL: layer {layer}'s row digests are missing or differ between roots; no manifest written")
+            return None
+        digests[layer] = list(lists.pop())
+    return digests
+
+
+def _carried_layers(
+    src: Source, roots: Sequence[str], built: Sequence[int], log: Callable[[str], None]
+) -> dict[int, list[str]]:
+    """The export's other layers an earlier run finished on every root: same digests everywhere and a round trip
+    passed on the first root. A subset build lists them in its manifest too, so it never orphans them."""
+    carried = {}
+    for layer in src.layers:
+        if layer in built:
+            continue
+        sidecars = [_valid_sidecar(src, root, layer) for root in roots]
+        if any(s is None for s in sidecars) or not sidecars[0][1]:
+            continue
+        if len({tuple(s[0]) for s in sidecars}) == 1:
+            carried[layer] = sidecars[0][0]
+    if carried:
+        log(f"manifest: carrying {len(carried)} layer(s) an earlier run finished and verified: {sorted(carried)}")
+    return carried
+
+
 def build(src: Source, roots: Sequence[str], layers: Sequence[int], threads: int, log: Callable[[str], None]) -> int:
     t0 = time.monotonic()
+    # Every refusal comes before the first change: a refused run leaves an existing set and its manifest as they were.
     check_roots(src, roots)
-    _prepare_roots(roots, log)
+    _make_dirs(roots)
     log(
         f"export {src.export.root}: {len(src.layers)} MoE layers x {src.num_experts} experts, hidden "
         f"{src.hidden_size}, intermediate {src.intermediate_size}; image {src.layout.image_bytes} B, stride "
@@ -467,19 +514,16 @@ def build(src: Source, roots: Sequence[str], layers: Sequence[int], threads: int
     todo = {layer: [root for root in roots if (layer, root) not in kept] for layer in layers}
     check_space(src, todo, roots)
     log(f"build: {sum(len(r) for r in todo.values())} layer file(s) to write, {len(kept)} kept")
+    if any(todo.values()):
+        _drop_manifests(roots, log)
     build_start = time.monotonic()
     built = _build_layers(src, todo, threads, log)
     if built:
         seconds = time.monotonic() - build_start
         log(f"build: {len(built)} layer(s) in {seconds:.0f} s ({seconds / len(built):.1f} s per layer)")
-    digests = {}
-    for layer in layers:
-        sidecars = [_valid_sidecar(src, root, layer) for root in roots]
-        lists = {tuple(s[0]) if s is not None else None for s in sidecars}
-        if len(lists) != 1 or None in lists:
-            log(f"FAIL: layer {layer}'s row digests are missing or differ between roots; no manifest written")
-            return EXIT_MISMATCH
-        digests[layer] = list(lists.pop())
+    digests = _agreed_digests(src, roots, layers, log)
+    if digests is None:
+        return EXIT_MISMATCH
     # Every root's digests; the round trip on the first root, unless its sidecar records a passed one.
     passed = {key for key, (_, round_trip) in kept.items() if round_trip}
     pairs = [
@@ -494,27 +538,23 @@ def build(src: Source, roots: Sequence[str], layers: Sequence[int], threads: int
         for (layer, root), ms in found.items():
             if ms:
                 _remove(sidecar_path(root, layer))  # a rerun rebuilds it
+        _drop_manifests(roots, log)
         log("FAIL: read-back mismatches; no manifest written")
         return EXIT_MISMATCH
     for layer in layers:
         _write_json_atomic(sidecar_path(roots[0], layer), src.sidecar(layer, digests[layer], round_trip=True))
+    listed = {**_carried_layers(src, roots, layers, log), **digests}
     for root in roots:
-        ri.write_manifest(root, ri.manifest_json(src.layout, src.fingerprint, digests, fmt=FMT), fmt=FMT)
-    _open(src, roots, layers)
+        ri.write_manifest(root, ri.manifest_json(src.layout, src.fingerprint, listed, fmt=FMT), fmt=FMT)
+    _open(src, roots, sorted(listed))
     for root in roots:
-        log(f"manifest: {os.path.join(ri.row_image_dir(root, FMT), ri.MANIFEST)} ({len(layers)} layers)")
+        log(f"manifest: {os.path.join(ri.row_image_dir(root, FMT), ri.MANIFEST)} ({len(listed)} layers)")
     log(f"done in {time.monotonic() - t0:.0f} s")
     return EXIT_OK
 
 
 def _open(src: Source, roots: Sequence[str], layers: Sequence[int]) -> ri.RowImageSet:
-    return gri.open_gptq_int3_row_images(
-        roots,
-        export=src.export,
-        hidden_size=src.hidden_size,
-        intermediate_size=src.intermediate_size,
-        layer_ids=layers,
-    )
+    return gri.open_gptq_int3_row_images(roots, export=src.export, layer_ids=layers)
 
 
 def verify(src: Source, roots: Sequence[str], layers: Sequence[int], threads: int, log: Callable[[str], None]) -> int:
