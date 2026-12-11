@@ -304,3 +304,13 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
+for _fn in ("gptq_int3_moe", "gptq_int3_moe_accumulate_planned"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.gptq_int3_gpu:{_fn}",
+            capabilities=_CUDA,
+        )
+    )
+del _fn
