@@ -107,10 +107,11 @@ SGL_DEVICE void load_middle(const float* middle, int64_t rank, int inter, int k0
   }
 }
 
-// Steps a warp's weight words are loaded ahead of their dots, to keep enough HBM reads in flight. Measured on the
-// RTX 5090: 4 gains ~6% for 1-2 ranks, but at 3-4 ranks its registers (212-221) cost more than it gains.
-SGL_DEVICE_HOST constexpr int prefetch_steps(int ranks) {
-  return ranks <= 2 ? 4 : 2;
+// Steps a warp's weight words are loaded ahead of their dots, to keep enough HBM reads in flight; one depth per
+// kernel, since its widest chunk sets every chunk's registers. Measured on the RTX 5090: 4 gains ~6% for 1-2 tokens,
+// but the 3-4 token kernels then need 205-221 registers and lose ~19%.
+SGL_DEVICE_HOST constexpr int prefetch_steps(int tokens) {
+  return tokens <= 2 ? 4 : 2;
 }
 
 // One lane's 16 weights of a row: the low2 word, the high1 half-word and the group's scale.
@@ -133,9 +134,9 @@ SGL_DEVICE void load_rows(
   }
 }
 
-// Rows against C inputs over the whole width: per batch of prefetch_steps(C) steps, every weight word first, then the
+// Rows against C inputs over the whole width: per batch of kPrefetchSteps steps, every weight word first, then the
 // dots, each step's inputs loaded by load_x(k0, x). Each lane covers 16 weights per step of kWarpStep.
-template <int C, int R, typename LoadX>
+template <int kPrefetchSteps, int C, int R, typename LoadX>
 SGL_DEVICE void dot_rows(
     const uint8_t* low2,
     const uint8_t* high1,
@@ -145,7 +146,6 @@ SGL_DEVICE void dot_rows(
     int lane,
     const LoadX& load_x,
     float (&acc)[R][C]) {
-  constexpr int kPrefetchSteps = prefetch_steps(C);
   for (int base = lane * 16; base < width; base += kPrefetchSteps * kWarpStep) {
     RowWords w[kPrefetchSteps][R];
 #pragma unroll
@@ -165,7 +165,7 @@ SGL_DEVICE void dot_rows(
 }
 
 // C ranks from `rank`, all routes of `slot`: gate and up for this warp's outputs, SwiGLU into `middle`.
-template <int C>
+template <int kTokens, int C>
 SGL_DEVICE void gate_up_ranks(const DecodeParams& p, int64_t slot, int64_t rank, int n0, int lane) {
   const auto* low2 = reinterpret_cast<const uint8_t*>(p.tables[0][slot]);
   const auto* high1 = reinterpret_cast<const uint8_t*>(p.tables[1][slot]);
@@ -182,7 +182,7 @@ SGL_DEVICE void gate_up_ranks(const DecodeParams& p, int64_t slot, int64_t rank,
     rows[kGateUpOutputs + j] = p.inter + n0 + j;
   }
   float acc[2 * kGateUpOutputs][C] = {};
-  dot_rows<C>(low2, high1, scales, rows, p.hidden, lane, [&](int k0, float (&x)[C][16]) {
+  dot_rows<prefetch_steps(kTokens), C>(low2, high1, scales, rows, p.hidden, lane, [&](int k0, float (&x)[C][16]) {
     load_x16<C>(p.x16, token, p.hidden, k0, x);
   }, acc);
 #pragma unroll
@@ -205,12 +205,12 @@ __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_gate_up_kerne
   const int n0 = (blockIdx.x * kDecodeWarps + threadIdx.x / 32) * kGateUpOutputs;
   // A slot's ranks are consecutive; tokens sharing it share each decoded weight.
   for_rank_chunks<kTokens>(first, last, [&](auto c, int64_t rank) {
-    gate_up_ranks<decltype(c)::value>(p, slot, rank, n0, lane);
+    gate_up_ranks<kTokens, decltype(c)::value>(p, slot, rank, n0, lane);
   });
 }
 
 // C ranks from `rank` of `slot`: down rows n0.., the CPU kernel's FP16 down outputs, into `down`.
-template <int C>
+template <int kTokens, int C>
 SGL_DEVICE void down_ranks(const DecodeParams& p, int64_t slot, int64_t rank, int n0, int lane) {
   const auto* low2 = reinterpret_cast<const uint8_t*>(p.tables[3][slot]);
   const auto* high1 = reinterpret_cast<const uint8_t*>(p.tables[4][slot]);
@@ -220,7 +220,7 @@ SGL_DEVICE void down_ranks(const DecodeParams& p, int64_t slot, int64_t rank, in
   for (int j = 0; j < kDownRows; ++j)
     rows[j] = n0 + j;
   float acc[kDownRows][C] = {};
-  dot_rows<C>(low2, high1, scales, rows, p.inter, lane, [&](int k0, float (&x)[C][16]) {
+  dot_rows<prefetch_steps(kTokens), C>(low2, high1, scales, rows, p.inter, lane, [&](int k0, float (&x)[C][16]) {
     load_middle<C>(p.middle, rank, p.inter, k0, x);
   }, acc);
 #pragma unroll
@@ -268,7 +268,7 @@ __global__ __launch_bounds__(kDecodeWarps * 32) void gptq_int3_moe_down_kernel(c
     const int lane = threadIdx.x % 32;
     const int n0 = blockIdx.x * kDownColumn + threadIdx.x / 32 * kDownRows;
     for_rank_chunks<kTokens>(first, last, [&](auto c, int64_t rank) {
-      down_ranks<decltype(c)::value>(p, slot, rank, n0, lane);
+      down_ranks<kTokens, decltype(c)::value>(p, slot, rank, n0, lane);
     });
   }
   __shared__ bool is_last;
