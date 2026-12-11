@@ -16,6 +16,7 @@
 #include "gpu_decode16.cuh"
 #include <cmath>
 #include <cuda_fp16.h>
+#include <mutex>
 #include <stdint.h>
 #include <utility>
 
@@ -129,6 +130,29 @@ __global__ __launch_bounds__(kPrefillThreads) void gptq_int3_prefill_kernel(cons
   }
 }
 
+inline constexpr int kMaxDevices = 64;
+
+/// \brief Lets both prefill kernels take kPrefillSmemBytes of dynamic shared memory on `device`, once per device: the
+/// attribute is per device, so a process-wide flag would leave every device but the first refusing the launch.
+inline void enable_prefill_smem(int32_t device) {
+  CHECK_HOST(0 <= device && device < kMaxDevices) << "CUDA device ordinal " << device << " is out of range";
+  static std::once_flag configured[kMaxDevices];
+  std::call_once(configured[device], [device] {
+    int current = 0;
+    CHECK_CUDA(cudaGetDevice(&current));
+    cudaError_t status = cudaSetDevice(device);
+    if (status == cudaSuccess)
+      status = cudaFuncSetAttribute(
+          gptq_int3_prefill_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int{kPrefillSmemBytes});
+    if (status == cudaSuccess)
+      status = cudaFuncSetAttribute(
+          gptq_int3_prefill_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int{kPrefillSmemBytes});
+    CHECK_CUDA(cudaSetDevice(current));
+    // A throw leaves the flag unset, so the next launch on this device tries again.
+    CHECK_CUDA(status) << "setting the prefill kernels' shared memory on device " << device;
+  });
+}
+
 /// \brief Checked launcher: one expert's routes over its gathered rows, added into `out` (the CPU kernel's math).
 ///
 /// \param out          [tokens, hidden] fp32; each route adds weight * its FP16 down output.
@@ -211,14 +235,7 @@ inline void gptq_int3_moe_prefill_expert(
   p.inter = static_cast<int32_t>(inter);
   p.act_limit = static_cast<float>(act_limit);
   const DLDevice dev = device.unwrap();
-  static const bool smem_configured = [] {
-    CHECK_CUDA(cudaFuncSetAttribute(
-        gptq_int3_prefill_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int{kPrefillSmemBytes}));
-    CHECK_CUDA(cudaFuncSetAttribute(
-        gptq_int3_prefill_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int{kPrefillSmemBytes}));
-    return true;
-  }();
-  (void)smem_configured;
+  enable_prefill_smem(dev.device_id);
   const auto route_tiles = static_cast<uint32_t>(div_ceil(routes, int64_t{kTileRoutes}));
   p.low2 = static_cast<const uint8_t*>(w13_low2.data_ptr());
   p.high1 = static_cast<const uint8_t*>(w13_high1.data_ptr());

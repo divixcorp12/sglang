@@ -188,6 +188,28 @@ def test_prefill_matches_the_cpu_kernel(layer, reference, tokens, drop):
     _assert_close(out, cpu.forward(x, ids, weights))
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_prefill_runs_on_every_device(layer):
+    """Prefill's over-48-KiB shared-memory opt-in is per device: after launches on one device, a launch on another
+    must not be refused, and must match the CPU kernel."""
+    from sglang.kernels.ops.moe.gptq_int3_gpu import gptq_int3_moe_accumulate_planned
+    from sglang.srt.layers.quantization.exl3.ops import Exl3RoutePlan
+    from sglang.test.kernels.gptq_int3_gpu_reference import CpuInt3Reference
+
+    x, weights, ids = _prefill_inputs(torch.Generator().manual_seed(700), 8, False)
+    want = CpuInt3Reference(layer[0], 0.0).forward(x, ids, weights)
+    for device in ("cuda:0", "cuda:1"):
+        with torch.cuda.device(device):
+            gpu = {name: t.to(device) for name, t in layer[0].items()}
+            plan = Exl3RoutePlan.from_topk(ids.to(device))
+            w13 = {e: tuple(gpu[n][e] for n in ("w13_low2", "w13_high1", "w13_scales")) for e in plan.experts}
+            w2 = {e: tuple(gpu[n][e] for n in ("w2_low2", "w2_high1", "w2_scales")) for e in plan.experts}
+            out = torch.zeros((8, HIDDEN), dtype=torch.float32, device=device)
+            gptq_int3_moe_accumulate_planned(out, x.to(device), weights.to(device), plan, w13, w2, None, plan.experts)
+            _assert_close(out, want)
+
+
+
 def test_wrappers_refuse_mismatches(layer):
     """Each refusal names what is wrong; none falls back."""
     from sglang.kernels.ops.moe.gptq_int3_gpu import gptq_int3_moe, gptq_int3_moe_accumulate_planned
