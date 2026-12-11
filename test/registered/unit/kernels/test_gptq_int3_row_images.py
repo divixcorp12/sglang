@@ -1,0 +1,247 @@
+"""GPTQ INT3 row images (gptq_int3_row_image) and their builder, scripts/mimo/build_int3_row_images.py.
+
+Every export here is a few experts of small dims under ``tmp_path``; the builder's reads and writes are O_DIRECT, as on
+the drives.
+"""
+
+import hashlib
+import json
+import os
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "scripts", "mimo"))
+
+import build_int3_row_images as bir  # noqa: E402
+
+from sglang.srt.layers.moe import exl3_row_image as ri  # noqa: E402
+from sglang.srt.layers.moe import gptq_int3_row_image as gri  # noqa: E402
+from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (  # noqa: E402
+    SLAB_NAMES,
+    ExportedExperts,
+    prepare_expert,
+    prepare_projection,
+)
+from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.gptq_int3_fake_export import projection, write_fake_int3_export  # noqa: E402
+
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+LAYERS, EXPERTS = [1, 2], 5
+# Small dims whose six planes are all multiples of 512 B; the 38,400 B image pads to a 40,960 B stride.
+HIDDEN, INTERMEDIATE = 256, 128
+
+
+def test_int3_layout_is_prepare_expert_planes_back_to_back_and_mimos_sizes():
+    """The layout is derived from dims, the planes from the export: the two must agree byte for byte, and MiMo's
+    (hidden 6144, intermediate 2048) sizes are the ones the slab and kernel side were sized for."""
+    hidden, intermediate = 6144, 2048
+    planes = prepare_expert(
+        *(
+            prepare_projection(projection(n, k, seed))
+            for n, k, seed in ((intermediate, hidden, 1), (intermediate, hidden, 2), (hidden, intermediate, 3))
+        )
+    )
+    layout = gri.gptq_int3_row_image_layout(hidden_size=hidden, intermediate_size=intermediate)
+    assert layout.names == SLAB_NAMES
+    assert layout.row_bytes == tuple(planes[name].numel() * planes[name].element_size() for name in SLAB_NAMES)
+    assert layout.row_bytes == (6_291_456, 3_145_728, 393_216, 3_145_728, 1_572_864, 196_608)
+    assert layout.image_bytes == layout.row_stride == 14_745_600
+    assert gri.gptq_int3_dims(planes) == (hidden, intermediate)
+    image = gri.image_of_planes(layout, planes)
+    back = gri.planes_of_image(layout, image, hidden_size=hidden, intermediate_size=intermediate)
+    assert all(torch.equal(back[name].view(torch.uint8), planes[name].view(torch.uint8)) for name in SLAB_NAMES)
+
+
+class _Case:
+    def __init__(self, tmp_path):
+        self.export_root = str(tmp_path / "export")
+        os.mkdir(self.export_root)
+        self.sha = write_fake_int3_export(
+            self.export_root, layers=LAYERS, experts=EXPERTS, hidden=HIDDEN, intermediate=INTERMEDIATE
+        )
+        self.roots = [str(tmp_path / "nvme_a"), str(tmp_path / "nvme_b")]
+        for root in self.roots:
+            os.mkdir(root)
+        self.lock = str(tmp_path / "rowimg-disk.lock")
+        self.layout = gri.gptq_int3_row_image_layout(hidden_size=HIDDEN, intermediate_size=INTERMEDIATE)
+
+    def run(self, *extra, sha=None):
+        return bir.main(
+            [
+                "--export-root", self.export_root,
+                "--manifest-sha256", sha or self.sha,
+                "--roots", os.pathsep.join(self.roots),
+                "--threads", "2",
+                "--lock", self.lock,
+                *extra,
+            ]
+        )  # fmt: skip
+
+    def export(self):
+        return ExportedExperts(self.export_root, expected_manifest_sha256=self.sha)
+
+    def image(self, root, layer, expert):
+        with open(bir.layer_path(root, layer), "rb") as f:
+            f.seek(expert * self.layout.row_stride)
+            return f.read(self.layout.row_stride)
+
+    def flip(self, path, at):
+        with open(path, "r+b") as f:
+            f.seek(at)
+            (byte,) = f.read(1)
+            f.seek(-1, os.SEEK_CUR)
+            f.write(bytes([byte ^ 0x01]))
+
+
+def test_build_writes_each_experts_planes_and_the_set_opens_and_round_trips(tmp_path):
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    export = case.export()
+    images = gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS)
+    assert images.paths[2] == tuple(os.path.join(r, "gptq_int3_row_images", "layer-002.rows") for r in case.roots)
+    manifest = ri.read_manifest(case.roots[0], fmt=gri.GPTQ_INT3_ROW_IMAGES)
+    assert (manifest["format"], manifest["version"]) == ("gptq-int3-row-images", 1)
+    assert manifest["source"]["export_manifest_sha256"] == case.sha
+    for root in case.roots:
+        for layer in LAYERS:
+            for expert in range(EXPERTS):
+                row = case.image(root, layer, expert)
+                planes = export.load(layer, expert)
+                assert row[: case.layout.image_bytes] == gri.image_of_planes(case.layout, planes)
+                assert row[case.layout.image_bytes :] == bytes(case.layout.row_stride - case.layout.image_bytes)
+    assert case.run("--verify") == bir.EXIT_OK
+    assert case.run("--verify", "--layers", "2") == bir.EXIT_NOT_COMPLETE
+
+
+def test_the_round_trip_catches_a_changed_code_scale_or_plane_byte(tmp_path):
+    """Digests only prove the bytes are the ones written; the round trip must also catch a repack that wrote the wrong
+    bytes, and name the projection: a changed code bit in up's and down's planes and a changed gate scale fail it."""
+    case = _Case(tmp_path)
+    export = case.export()
+    image = gri.image_of_planes(case.layout, export.load(1, 3))
+    kwargs = dict(export=export, layout=case.layout, layer=1, expert=3, hidden_size=HIDDEN, intermediate_size=INTERMEDIATE)
+    assert gri.verify_expert_image(image=image, **kwargs) == []
+    names = dict(zip(case.layout.names, case.layout.name_offsets))
+    for at, finding in (
+        (names["w13_high1"] + 130 * 32, "up_proj codes"),  # w13 rows 128.. are up's; a row is 256 / 8 B
+        (names["w13_scales"] + 5 * 4, "gate_proj scales"),
+        (names["w2_low2"], "down_proj codes"),
+    ):
+        tampered = bytearray(image)
+        tampered[at] ^= 0x04
+        assert finding in gri.verify_expert_image(image=tampered, **kwargs)
+
+
+def test_a_stopped_build_resumes_from_its_finished_layers(tmp_path, monkeypatch, capsys):
+    case = _Case(tmp_path)
+    original = bir._build_chunk
+
+    def fail_on_layer_2(job, first, count, log):
+        if job.layer == 2 and first > 0:
+            raise OSError("stopped")
+        original(job, first, count, log)
+
+    monkeypatch.setattr(bir, "_build_chunk", fail_on_layer_2)
+    assert case.run("--threads", "1") == bir.EXIT_USAGE
+    assert not any(os.path.exists(os.path.join(r, "gptq_int3_row_images", "manifest.json")) for r in case.roots)
+    assert all(os.path.exists(bir.sidecar_path(r, 1)) and not os.path.exists(bir.sidecar_path(r, 2)) for r in case.roots)
+    monkeypatch.setattr(bir, "_build_chunk", original)
+    # A finished layer whose bytes changed since is rebuilt, not kept.
+    case.flip(bir.layer_path(case.roots[1], 1), 3 * case.layout.row_stride + 9)
+    capsys.readouterr()
+    assert case.run() == bir.EXIT_OK
+    out = capsys.readouterr().out
+    assert "build: 3 layer file(s) to write, 1 kept" in out
+    assert f"layer 1 on {case.roots[1]}: 1 row(s) differ from its sidecar" in out
+    assert case.run("--verify") == bir.EXIT_OK
+
+
+def test_a_tampered_payload_or_untrusted_manifest_is_refused(tmp_path, capsys):
+    case = _Case(tmp_path)
+    assert case.run("--manifest-sha256", "0" * 64) == bir.EXIT_USAGE
+    assert "export manifest SHA mismatch" in capsys.readouterr().err
+    relative = gri.payload_path(2, 3)
+    case.flip(os.path.join(case.export_root, relative), os.path.getsize(os.path.join(case.export_root, relative)) - 1)
+    assert case.run() == bir.EXIT_USAGE
+    assert "expert payload SHA/size mismatch" in capsys.readouterr().err
+    assert not any(os.path.exists(os.path.join(r, "gptq_int3_row_images", "manifest.json")) for r in case.roots)
+
+
+def test_open_refuses_images_of_another_export_or_dims(tmp_path):
+    """(hidden, intermediate) and (intermediate, hidden) give the same plane sizes, so the same layout JSON: the dims
+    must come from the export and be recorded with the set, and a set recorded for other dims or another export's
+    payloads is refused."""
+    case = _Case(tmp_path)
+    swapped_root = str(tmp_path / "swapped")
+    swapped_sha = write_fake_int3_export(
+        swapped_root, layers=LAYERS, experts=EXPERTS, hidden=INTERMEDIATE, intermediate=HIDDEN
+    )
+    swapped = ExportedExperts(swapped_root, expected_manifest_sha256=swapped_sha)
+    assert gri.export_dims(case.export()) == (HIDDEN, INTERMEDIATE)
+    assert gri.export_dims(swapped) == (INTERMEDIATE, HIDDEN)
+    assert gri.gptq_int3_row_image_layout(hidden_size=HIDDEN, intermediate_size=INTERMEDIATE).to_json() == (
+        gri.gptq_int3_row_image_layout(hidden_size=INTERMEDIATE, intermediate_size=HIDDEN).to_json()
+    )
+    assert case.run() == bir.EXIT_OK
+    source = ri.read_manifest(case.roots[0], fmt=gri.GPTQ_INT3_ROW_IMAGES)["source"]
+    assert (source["hidden_size"], source["intermediate_size"]) == (HIDDEN, INTERMEDIATE)
+    for root in case.roots:
+        path = os.path.join(root, "gptq_int3_row_images", "manifest.json")
+        m = json.load(open(path))
+        m["source"].update(hidden_size=INTERMEDIATE, intermediate_size=HIDDEN)
+        json.dump(m, open(path, "w"))
+    with pytest.raises(ValueError, match="different source"):
+        gri.open_gptq_int3_row_images(case.roots, export=case.export(), layer_ids=[1])
+    manifest = os.path.join(case.export_root, "export-manifest.json")
+    m = json.load(open(manifest))
+    m["files"][gri.payload_path(1, 0)]["sha256"] = "0" * 64
+    encoded = json.dumps(m).encode()
+    with open(manifest, "wb") as f:
+        f.write(encoded)
+    other = ExportedExperts(case.export_root, expected_manifest_sha256=hashlib.sha256(encoded).hexdigest())
+    with pytest.raises(ValueError, match="different source"):
+        gri.open_gptq_int3_row_images(case.roots, export=other, layer_ids=[1])
+
+
+
+def test_a_subset_rebuild_keeps_the_other_layers_openable(tmp_path, capsys):
+    """Rebuilding one layer after a full build must not orphan the others: its manifest still lists every layer an
+    earlier run finished and verified."""
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    case.flip(bir.layer_path(case.roots[0], 2), 7)  # so the rebuild has a layer file to write
+    capsys.readouterr()
+    assert case.run("--layers", "2") == bir.EXIT_OK
+    out = capsys.readouterr().out
+    assert "build: 1 layer file(s) to write, 1 kept" in out and "carrying 1 layer(s)" in out
+    images = gri.open_gptq_int3_row_images(case.roots, export=case.export(), layer_ids=LAYERS)
+    assert sorted(images.paths) == LAYERS
+    assert case.run("--verify") == bir.EXIT_OK
+
+
+def test_a_refused_run_leaves_the_existing_set_readable(tmp_path, monkeypatch, capsys):
+    """A run refused before it writes (here: too little free space) must leave a valid set's manifest in place."""
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    case.flip(bir.layer_path(case.roots[1], 2), 7)  # so the rerun has a layer file to write and checks its space
+    monkeypatch.setattr(bir, "SPACE_MARGIN", 1 << 62)
+    capsys.readouterr()
+    assert case.run() == bir.EXIT_USAGE
+    assert "free; the build writes" in capsys.readouterr().err
+    assert all(os.path.exists(os.path.join(r, "gptq_int3_row_images", "manifest.json")) for r in case.roots)
+    gri.open_gptq_int3_row_images(case.roots, export=case.export(), layer_ids=LAYERS)
+
+
+def test_a_payload_corrupted_after_the_build_fails_verify_as_a_mismatch(tmp_path, capsys):
+    """A payload that no longer passes the export's SHA check is a verification failure (exit 2), not a usage error."""
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    relative = gri.payload_path(2, 3)
+    case.flip(os.path.join(case.export_root, relative), os.path.getsize(os.path.join(case.export_root, relative)) - 1)
+    capsys.readouterr()
+    assert case.run("--verify") == bir.EXIT_MISMATCH
+    out = capsys.readouterr().out
+    assert "layer 2 expert 3: export check failed: expert payload SHA/size mismatch" in out

@@ -282,6 +282,7 @@ class ExportedExperts:
         raw = self._read("export-manifest.json")
         if hashlib.sha256(raw).hexdigest() != expected_manifest_sha256:
             raise ValueError("export manifest SHA mismatch")
+        self.manifest_sha256 = expected_manifest_sha256
         manifest = json.loads(raw)
         if (
             manifest.get("status") != "completed"
