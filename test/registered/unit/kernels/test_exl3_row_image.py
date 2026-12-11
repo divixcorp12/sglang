@@ -104,7 +104,7 @@ def _build(layout, source_root, data, root, layer_ids=None):
 
 
 def test_layout_puts_names_back_to_back_on_512_byte_boundaries():
-    lay = ri.row_image_layout(_segments())
+    lay = ri.row_image_layout(_segments(), names=EXL3_STREAMED_NAMES)
     assert lay.row_bytes == (8192, 2048, 1024, 4096, 1024, 512)  # EXL3_STREAMED_NAMES order
     assert lay.name_offsets == (0, 8192, 10240, 11264, 15360, 16384)
     assert lay.image_bytes == 16896 and lay.row_stride == 20480
@@ -113,7 +113,7 @@ def test_layout_puts_names_back_to_back_on_512_byte_boundaries():
 
 def test_image_holds_each_segment_where_its_slab_row_holds_it(tmp_path):
     layout, _, data = _checkpoint(tmp_path)
-    lay = ri.row_image_layout(_segments())
+    lay = ri.row_image_layout(_segments(), names=EXL3_STREAMED_NAMES)
     r = layout.records[(1, 2)]
     raw = data[r.file_offset : r.file_offset + r.nbytes]
     image = ri.image_of_row(lay, raw)
@@ -134,7 +134,7 @@ def test_image_holds_each_segment_where_its_slab_row_holds_it(tmp_path):
 )
 def test_layout_refuses_a_map_a_readv_could_not_land(mutate, message):
     with pytest.raises(ValueError, match=message):
-        ri.row_image_layout(mutate(_segments()))
+        ri.row_image_layout(mutate(_segments()), names=EXL3_STREAMED_NAMES)
 
 
 def test_open_accepts_matching_roots_and_names_every_layer_file(tmp_path):
@@ -224,7 +224,7 @@ def test_open_refuses_images_of_a_changed_checkpoint(tmp_path):
 
 
 # sha256 of the manifest.json the code at 1e45046d6e writes for the checkpoint below (mixed K, fixed digests).
-_GOLDEN_MANIFEST_SHA256 = "0" * 64
+_GOLDEN_MANIFEST_SHA256 = "0d8b37d2fbc871931074005f6fe07a80be1d366ab3c6fa3890be7a679ecbc541"
 
 
 def test_exl3_manifest_bytes_are_those_of_the_images_already_on_disk(tmp_path):

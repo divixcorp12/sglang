@@ -1,9 +1,13 @@
-"""Row images: EXL3 expert rows re-laid so an O_DIRECT readv lands them in the slabs.
+"""Row images: expert rows re-laid so an O_DIRECT readv lands them in the slabs.
+
+The format-neutral parts (:class:`RowImageFormat`, the layout, digests, manifest and
+:func:`validate_row_images`) serve every format; EXL3's are described below, and GPTQ
+INT3's, whose image is a repack rather than a copy, live in ``gptq_int3_row_image.py``.
 
 A checkpoint row packs its tensors with no padding at odd file offsets, so its bytes
 can only reach the per-name pinned slabs through a bounce buffer and a copy. A row
-image is the same row with every byte already where the slabs hold it: the six
-streamed names' slab rows back to back, in ``EXL3_STREAMED_NAMES`` order. Every slab
+image is the same row with every byte already where the slabs hold it: the
+streamed names' slab rows back to back, in the format's ``names`` order. Every slab
 row is a multiple of 512 bytes, so every name starts on a 512-byte boundary of the
 image, and a readv whose file offset and segment lengths are 512-aligned scatters an
 image range into the slab rows (probe: analysis/dsv41-drive/direct-read-probe).
@@ -57,25 +61,49 @@ IO_ALIGN = 512
 PAGE = 4096
 
 
+class RowImageFormat(msgspec.Struct, frozen=True, kw_only=True):
+    """What tells one format's row images apart on disk.
+
+    ``names`` are the streamed slab names in image order, ``subdir`` the image directory under a root, ``format`` and
+    ``version`` the manifest's, and ``builder`` the tool a missing manifest's error points at.
+    """
+
+    names: tuple[str, ...]
+    subdir: str
+    format: str
+    version: int
+    builder: str
+
+
+EXL3_ROW_IMAGES = RowImageFormat(
+    names=tuple(EXL3_STREAMED_NAMES),
+    subdir=ROW_IMAGE_SUBDIR,
+    format=FORMAT,
+    version=VERSION,
+    builder="scripts/dsv41/build_row_images.py",
+)
+
+
+
 def layer_file_name(layer_id: int) -> str:
     """The image file name of ``layer_id`` inside a root's image directory."""
     return f"layer-{layer_id:03d}.rows"
 
 
-def row_image_dir(root: str) -> str:
-    """The directory holding ``root``'s row images and manifest."""
-    return os.path.join(root, ROW_IMAGE_SUBDIR)
+def row_image_dir(root: str, fmt: RowImageFormat = EXL3_ROW_IMAGES) -> str:
+    """The directory holding ``root``'s row images and manifest of format ``fmt``."""
+    return os.path.join(root, fmt.subdir)
 
 
 class RowImageLayout(msgspec.Struct, frozen=True, kw_only=True):
     """Where each streamed name's slab row sits in a row image.
 
-    ``row_bytes`` and ``name_offsets`` are indexed in ``EXL3_STREAMED_NAMES`` order;
-    ``segments`` is the format's segment map the image was derived from. Immutable,
-    and serialized by ``to_json`` into the manifest, where a reader compares it
-    against the live layout.
+    ``row_bytes`` and ``name_offsets`` are indexed in ``names`` order (the format's streamed names); ``segments`` is
+    the segment map a copied image was derived from, empty for a format whose images are a repack (GPTQ INT3).
+    Immutable, and serialized by ``to_json`` into the manifest, where a reader compares it against the live layout.
     """
 
+    names: tuple[str, ...]
     row_bytes: tuple[int, ...]
     name_offsets: tuple[int, ...]
     image_bytes: int
@@ -84,15 +112,12 @@ class RowImageLayout(msgspec.Struct, frozen=True, kw_only=True):
 
     def image_offset(self, segment: RowSegment) -> int:
         """Byte offset in the image where ``segment`` lands."""
-        return (
-            self.name_offsets[EXL3_STREAMED_NAMES.index(segment.name)]
-            + segment.dst_offset
-        )
+        return self.name_offsets[self.names.index(segment.name)] + segment.dst_offset
 
     def to_json(self) -> dict:
         """The manifest form of the layout."""
         return {
-            "names": list(EXL3_STREAMED_NAMES),
+            "names": list(self.names),
             "row_bytes": list(self.row_bytes),
             "name_offsets": list(self.name_offsets),
             "image_bytes": self.image_bytes,
@@ -104,15 +129,17 @@ class RowImageLayout(msgspec.Struct, frozen=True, kw_only=True):
         }
 
 
-def row_image_layout(segments: Sequence[RowSegment]) -> RowImageLayout:
-    """The image layout of a format's segment map.
+def row_image_layout(
+    segments: Sequence[RowSegment], *, names: Sequence[str]
+) -> RowImageLayout:
+    """The image layout of a format's segment map, for a format whose image copies checkpoint bytes (EXL3).
 
     Raises ``ValueError`` for a map a readv could not land directly: a name with no
     segment, gaps or overlaps within a name, a slab row that is not a multiple of
     512 bytes, or segments naming a tensor that is not streamed.
     """
     row_bytes = []
-    for name in EXL3_STREAMED_NAMES:
+    for name in names:
         spans = sorted(
             (s.dst_offset, s.dst_offset + s.nbytes) for s in segments if s.name == name
         )
@@ -125,24 +152,46 @@ def row_image_layout(segments: Sequence[RowSegment]) -> RowImageLayout:
                     f"row images: {name}'s segments leave a gap or overlap at byte {cursor}"
                 )
             cursor = hi
-        if cursor % IO_ALIGN:
-            raise ValueError(
-                f"row images: {name}'s slab row is {cursor} B, not a multiple of {IO_ALIGN}"
-            )
         row_bytes.append(cursor)
-    unknown = sorted({s.name for s in segments} - set(EXL3_STREAMED_NAMES))
+    unknown = sorted({s.name for s in segments} - set(names))
     if unknown:
         raise ValueError(f"row images: segments name {unknown}, which are not streamed")
+    return _back_to_back(names=names, row_bytes=row_bytes, segments=tuple(segments))
+
+
+def slab_row_image_layout(*, names: Sequence[str], row_bytes: Sequence[int]) -> RowImageLayout:
+    """The image layout of a format whose image is a repack, from each streamed name's slab row size (GPTQ INT3).
+
+    Raises ``ValueError`` unless every name has a positive size that is a multiple of 512 bytes.
+    """
+    if len(row_bytes) != len(names):
+        raise ValueError(f"row images: {len(row_bytes)} slab sizes for {len(names)} names")
+    for name, size in zip(names, row_bytes):
+        if size <= 0:
+            raise ValueError(f"row images: {name}'s slab row is {size} B")
+    return _back_to_back(names=names, row_bytes=row_bytes, segments=())
+
+
+def _back_to_back(
+    *, names: Sequence[str], row_bytes: Sequence[int], segments: tuple[RowSegment, ...]
+) -> RowImageLayout:
+    """The slab rows of ``names`` back to back, each on a 512-byte boundary, padded to a page per row."""
+    for name, size in zip(names, row_bytes):
+        if size % IO_ALIGN:
+            raise ValueError(
+                f"row images: {name}'s slab row is {size} B, not a multiple of {IO_ALIGN}"
+            )
     offsets, at = [], 0
     for size in row_bytes:
         offsets.append(at)
         at += size
     return RowImageLayout(
+        names=tuple(names),
         row_bytes=tuple(row_bytes),
         name_offsets=tuple(offsets),
         image_bytes=at,
         row_stride=-(-at // PAGE) * PAGE,
-        segments=tuple(segments),
+        segments=segments,
     )
 
 
@@ -153,7 +202,9 @@ def row_image_layouts(layout: Exl3ExpertLayout, layer_ids: Iterable[int]) -> dic
     for layer in sorted(layer_ids):
         g = layout.layer_geometry[layer]
         if g not in by_geometry:
-            by_geometry[g] = row_image_layout(layer_segments(layout, layer))
+            by_geometry[g] = row_image_layout(
+                layer_segments(layout, layer), names=EXL3_ROW_IMAGES.names
+            )
         out[layer] = by_geometry[g]
     return out
 
@@ -216,8 +267,10 @@ def manifest_json(
     image_layouts: RowImageLayout | Mapping[int, RowImageLayout],
     fingerprint: dict,
     digests: Mapping[int, Sequence[str]],
+    *,
+    fmt: RowImageFormat = EXL3_ROW_IMAGES,
 ) -> dict:
-    """The manifest of a complete image set.
+    """The manifest of a complete image set of format ``fmt``.
 
     ``image_layouts`` is each layer's image layout, or one layout every layer shares.
     ``digests[layer_id][expert]`` is ``row_digest`` of that expert's image.
@@ -227,6 +280,10 @@ def manifest_json(
     distinct: list[dict] = []
     layers = {}
     for layer, d in sorted(digests.items()):
+        if image_layouts[layer].names != fmt.names:
+            raise ValueError(
+                f"row images: layer {layer}'s layout streams {image_layouts[layer].names}, not {fmt.format}'s names"
+            )
         form = image_layouts[layer].to_json()
         if form not in distinct:
             distinct.append(form)
@@ -236,8 +293,8 @@ def manifest_json(
             "digests": list(d),
         }
     return {
-        "format": FORMAT,
-        "version": VERSION,
+        "format": fmt.format,
+        "version": fmt.version,
         "complete": True,
         "layouts": distinct,
         "source": fingerprint,
@@ -245,14 +302,14 @@ def manifest_json(
     }
 
 
-def write_manifest(root: str, manifest: dict) -> None:
+def write_manifest(root: str, manifest: dict, *, fmt: RowImageFormat = EXL3_ROW_IMAGES) -> None:
     """Write ``manifest`` into ``root``'s image dir atomically.
 
     Atomic means tmp file, fsync, rename, fsync of the directory. Call it only after
     every layer file is written and fsynced: the manifest is what makes the set
     readable.
     """
-    directory = row_image_dir(root)
+    directory = row_image_dir(root, fmt)
     tmp = os.path.join(directory, MANIFEST + ".tmp")
     with open(tmp, "w") as f:
         json.dump(manifest, f)
@@ -266,15 +323,15 @@ def write_manifest(root: str, manifest: dict) -> None:
         os.close(fd)
 
 
-def read_manifest(root: str) -> dict:
-    """Load ``root``'s manifest; raises ``ValueError`` if it does not exist."""
-    path = os.path.join(row_image_dir(root), MANIFEST)
+def read_manifest(root: str, *, fmt: RowImageFormat = EXL3_ROW_IMAGES) -> dict:
+    """Load ``root``'s manifest of format ``fmt``; raises ``ValueError`` if it does not exist."""
+    path = os.path.join(row_image_dir(root, fmt), MANIFEST)
     try:
         with open(path) as f:
             return json.load(f)
     except FileNotFoundError:
         raise ValueError(
-            f"row images: {path} is missing; build the images with scripts/dsv41/build_row_images.py"
+            f"row images: {path} is missing; build the images with {fmt.builder}"
         ) from None
 
 
@@ -302,39 +359,40 @@ class RowImageSet(msgspec.Struct, frozen=True, kw_only=True):
         return distinct.pop()
 
 
-def open_row_images(
+def validate_row_images(
     roots: Sequence[str],
-    layout: Exl3ExpertLayout,
-    source_root: str,
-    layer_ids: Iterable[int],
+    *,
+    fmt: RowImageFormat,
+    image_layouts: Mapping[int, RowImageLayout],
+    source: dict,
+    source_name: str,
+    num_experts: int,
 ) -> RowImageSet:
-    """The images of ``layer_ids`` on every root.
+    """The images of every layer of ``image_layouts`` on every root, for any format.
 
-    Raises ``ValueError`` unless each root's manifest is complete, describes this
-    exact layout and source (each layer's image layout from its own row geometry),
-    carries the same row digests as the others, and its files have their full size.
+    Raises ``ValueError`` unless each root's manifest is complete, is of format ``fmt``, records ``source`` as what
+    it was built from (``source_name`` names it in errors), gives each layer its layout of ``image_layouts``, carries
+    the same row digests as the others, and its files have their full size.
     """
     if not roots:
         raise ValueError("row images need at least one root")
-    layer_ids = sorted(layer_ids)
-    image_layouts = row_image_layouts(layout, layer_ids)
-    want_source = source_fingerprint(layout, source_root)
+    layer_ids = sorted(image_layouts)
     first_digests = None
     paths: dict[int, list[str]] = {layer: [] for layer in layer_ids}
     for root in roots:
-        m = read_manifest(root)
-        where = row_image_dir(root)
-        if m.get("format") != FORMAT or m.get("version") != VERSION:
+        m = read_manifest(root, fmt=fmt)
+        where = row_image_dir(root, fmt)
+        if m.get("format") != fmt.format or m.get("version") != fmt.version:
             raise ValueError(
-                f"row images at {where}: format {m.get('format')!r} v{m.get('version')!r}, expected {FORMAT!r} v{VERSION}"
+                f"row images at {where}: format {m.get('format')!r} v{m.get('version')!r}, expected {fmt.format!r} v{fmt.version}"
             )
         if m.get("complete") is not True:
             raise ValueError(
                 f"row images at {where}: the manifest is not marked complete"
             )
-        if m.get("source") != want_source:
+        if m.get("source") != source:
             raise ValueError(
-                f"row images at {where}: built from a different source than {source_root}"
+                f"row images at {where}: built from a different source than {source_name}"
             )
         layers = m.get("layers", {})
         missing = [layer for layer in layer_ids if str(layer) not in layers]
@@ -343,34 +401,80 @@ def open_row_images(
         written = m.get("layouts", [])
         digests = {layer: layers[str(layer)]["digests"] for layer in layer_ids}
         for layer in layer_ids:
-            entry = layers[str(layer)]
-            index = entry.get("layout")
-            if not isinstance(index, int) or not 0 <= index < len(written):
-                raise ValueError(f"row images at {where}: layer {layer} names no image layout")
-            if written[index] != image_layouts[layer].to_json():
-                raise ValueError(
-                    f"row images at {where}: layer {layer} was built for a different image layout than this "
-                    "checkpoint's"
+            paths[layer].append(
+                _validated_layer_path(
+                    where=where,
+                    entry=layers[str(layer)],
+                    written=written,
+                    layer=layer,
+                    image_layout=image_layouts[layer],
+                    num_digests=len(digests[layer]),
+                    num_experts=num_experts,
                 )
-            if len(digests[layer]) != layout.num_experts:
-                raise ValueError(
-                    f"row images at {where}: layer {layer} has {len(digests[layer])} digests for {layout.num_experts} experts"
-                )
-            path = os.path.join(where, entry["file"])
-            size = os.path.getsize(path) if os.path.exists(path) else -1
-            want = layout.num_experts * image_layouts[layer].row_stride
-            if size != want:
-                raise ValueError(f"row images: {path} is {size} B, expected {want}")
-            paths[layer].append(path)
+            )
         if first_digests is None:
             first_digests = digests
         elif digests != first_digests:
             raise ValueError(
-                f"row images at {where}: row digests differ from {row_image_dir(roots[0])}'s"
+                f"row images at {where}: row digests differ from {row_image_dir(roots[0], fmt)}'s"
             )
     return RowImageSet(
         roots=tuple(roots),
-        layouts=image_layouts,
-        num_experts=layout.num_experts,
+        layouts=dict(image_layouts),
+        num_experts=num_experts,
         paths={layer: tuple(p) for layer, p in paths.items()},
+    )
+
+
+def _validated_layer_path(
+    *,
+    where: str,
+    entry: dict,
+    written: list,
+    layer: int,
+    image_layout: RowImageLayout,
+    num_digests: int,
+    num_experts: int,
+) -> str:
+    """The file of one layer's manifest ``entry``; raises unless it names this layout, a digest per expert and a full file."""
+    index = entry.get("layout")
+    if not isinstance(index, int) or not 0 <= index < len(written):
+        raise ValueError(f"row images at {where}: layer {layer} names no image layout")
+    if written[index] != image_layout.to_json():
+        raise ValueError(
+            f"row images at {where}: layer {layer} was built for a different image layout than this "
+            "checkpoint's"
+        )
+    if num_digests != num_experts:
+        raise ValueError(
+            f"row images at {where}: layer {layer} has {num_digests} digests for {num_experts} experts"
+        )
+    path = os.path.join(where, entry["file"])
+    size = os.path.getsize(path) if os.path.exists(path) else -1
+    want = num_experts * image_layout.row_stride
+    if size != want:
+        raise ValueError(f"row images: {path} is {size} B, expected {want}")
+    return path
+
+
+
+def open_row_images(
+    roots: Sequence[str],
+    layout: Exl3ExpertLayout,
+    source_root: str,
+    layer_ids: Iterable[int],
+) -> RowImageSet:
+    """The EXL3 images of ``layer_ids`` on every root.
+
+    Raises ``ValueError`` unless each root's manifest is complete, describes this
+    exact layout and source (each layer's image layout from its own row geometry),
+    carries the same row digests as the others, and its files have their full size.
+    """
+    return validate_row_images(
+        roots,
+        fmt=EXL3_ROW_IMAGES,
+        image_layouts=row_image_layouts(layout, layer_ids),
+        source=source_fingerprint(layout, source_root),
+        source_name=source_root,
+        num_experts=layout.num_experts,
     )
