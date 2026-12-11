@@ -414,7 +414,6 @@ def _profile_margin_floors(cfg) -> "str | None":
         return None
 
 
-
 def _check_ram_prefetch(cfg) -> None:
     """``prefetch.ram``'s prerequisite and its options' bounds, which the host refuses at enable too.
 

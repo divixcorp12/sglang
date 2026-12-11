@@ -1,5 +1,6 @@
 """The learned L+2 head file format and its serving loader (CPU)."""
 
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -169,7 +170,7 @@ def _gate(path: str, **changes) -> None:
         stack.enter_context(envs.SGLANG_EXPERT_STREAM_RAM_PREFETCH_LEARNED_HEAD.override(path))
         for name, value in {**LAUNCH_ENV, **changes}.items():
             stack.enter_context(getattr(envs, name).override(value))
-        _check_ram_prefetch()
+        _check_ram_prefetch(cfg=SimpleNamespace(model_path=os.path.dirname(path)))
 
 
 def test_gate_accepts_a_complete_learned_head_launch(tmp_path):
