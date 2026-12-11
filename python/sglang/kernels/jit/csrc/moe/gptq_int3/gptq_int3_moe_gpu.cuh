@@ -107,8 +107,11 @@ SGL_DEVICE void load_middle(const float* middle, int64_t rank, int inter, int k0
   }
 }
 
-// Steps a warp's weight words are loaded ahead of their dots, to keep enough HBM reads in flight.
-inline constexpr int kPrefetchSteps = 4;
+// Steps a warp's weight words are loaded ahead of their dots, to keep enough HBM reads in flight. Measured on the
+// RTX 5090: 4 gains ~6% for 1-2 ranks, but at 3-4 ranks its registers (212-221) cost more than it gains.
+SGL_DEVICE_HOST constexpr int prefetch_steps(int ranks) {
+  return ranks <= 2 ? 4 : 2;
+}
 
 // One lane's 16 weights of a row: the low2 word, the high1 half-word and the group's scale.
 struct RowWords {
@@ -130,7 +133,7 @@ SGL_DEVICE void load_rows(
   }
 }
 
-// Rows against C inputs over the whole width: per batch of kPrefetchSteps steps, every weight word first, then the
+// Rows against C inputs over the whole width: per batch of prefetch_steps(C) steps, every weight word first, then the
 // dots, each step's inputs loaded by load_x(k0, x). Each lane covers 16 weights per step of kWarpStep.
 template <int C, int R, typename LoadX>
 SGL_DEVICE void dot_rows(
@@ -142,6 +145,7 @@ SGL_DEVICE void dot_rows(
     int lane,
     const LoadX& load_x,
     float (&acc)[R][C]) {
+  constexpr int kPrefetchSteps = prefetch_steps(C);
   for (int base = lane * 16; base < width; base += kPrefetchSteps * kWarpStep) {
     RowWords w[kPrefetchSteps][R];
 #pragma unroll
