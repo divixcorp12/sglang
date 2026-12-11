@@ -107,24 +107,56 @@ SGL_DEVICE void load_middle(const float* middle, int64_t rank, int inter, int k0
   }
 }
 
-// Rows `rows` (row indices into the slot's projection, `width` weights each) against C inputs, from k0 on.
-template <int C, int R>
+// Steps a warp's weight words are loaded ahead of their dots, to keep enough HBM reads in flight.
+inline constexpr int kPrefetchSteps = 4;
+
+// One lane's 16 weights of a row: the low2 word, the high1 half-word and the group's scale.
+struct RowWords {
+  uint32_t lo, hi;
+  __half s;
+};
+
+// The lane's words of rows `rows` (row indices into the slot's projection, `width` weights each) at k0.
+template <int R>
+SGL_DEVICE void load_rows(
+    const uint8_t* low2, const uint8_t* high1, const __half* scales, const int (&rows)[R], int width, int k0,
+    RowWords (&w)[R]) {
+#pragma unroll
+  for (int j = 0; j < R; ++j) {
+    const int64_t row = rows[j];
+    w[j].lo = __ldg(reinterpret_cast<const uint32_t*>(low2 + row * (width / 4) + k0 / 4));
+    w[j].hi = __ldg(reinterpret_cast<const uint16_t*>(high1 + row * (width / 8) + k0 / 8));
+    w[j].s = __ldg(scales + row * (width / 128) + k0 / 128);
+  }
+}
+
+// Rows against C inputs over the whole width: per batch of kPrefetchSteps steps, every weight word first, then the
+// dots, each step's inputs loaded by load_x(k0, x). Each lane covers 16 weights per step of kWarpStep.
+template <int C, int R, typename LoadX>
 SGL_DEVICE void dot_rows(
     const uint8_t* low2,
     const uint8_t* high1,
     const __half* scales,
     const int (&rows)[R],
     int width,
-    int k0,
-    const float (&x)[C][16],
+    int lane,
+    const LoadX& load_x,
     float (&acc)[R][C]) {
+  for (int base = lane * 16; base < width; base += kPrefetchSteps * kWarpStep) {
+    RowWords w[kPrefetchSteps][R];
 #pragma unroll
-  for (int j = 0; j < R; ++j) {
-    const int64_t row = rows[j];
-    const uint32_t lo = __ldg(reinterpret_cast<const uint32_t*>(low2 + row * (width / 4) + k0 / 4));
-    const uint32_t hi = __ldg(reinterpret_cast<const uint16_t*>(high1 + row * (width / 8) + k0 / 8));
-    const __half s = __ldg(scales + row * (width / 128) + k0 / 128);
-    dot16<C>(lo, hi, __half2half2(s), x, acc[j]);
+    for (int b = 0; b < kPrefetchSteps; ++b)
+      if (base + b * kWarpStep < width) load_rows<R>(low2, high1, scales, rows, width, base + b * kWarpStep, w[b]);
+#pragma unroll
+    for (int b = 0; b < kPrefetchSteps; ++b) {
+      const int k0 = base + b * kWarpStep;
+      if (k0 >= width) break;
+      float x[C][16];
+      load_x(k0, x);
+#pragma unroll
+      for (int j = 0; j < R; ++j)
+        dot16<C>(w[b][j].lo, w[b][j].hi, __half2half2(w[b][j].s), x, acc[j]);
+    }
   }
 }
 
@@ -146,12 +178,9 @@ SGL_DEVICE void gate_up_ranks(const DecodeParams& p, int64_t slot, int64_t rank,
     rows[kGateUpOutputs + j] = p.inter + n0 + j;
   }
   float acc[2 * kGateUpOutputs][C] = {};
-#pragma unroll 2
-  for (int k0 = lane * 16; k0 < p.hidden; k0 += kWarpStep) {
-    float x[C][16];
+  dot_rows<C>(low2, high1, scales, rows, p.hidden, lane, [&](int k0, float (&x)[C][16]) {
     load_x16<C>(p.x16, token, p.hidden, k0, x);
-    dot_rows<C, 2 * kGateUpOutputs>(low2, high1, scales, rows, p.hidden, k0, x, acc);
-  }
+  }, acc);
 #pragma unroll
   for (int j = 0; j < kGateUpOutputs; ++j)
 #pragma unroll
@@ -187,12 +216,9 @@ SGL_DEVICE void down_ranks(const DecodeParams& p, int64_t slot, int64_t rank, in
   for (int j = 0; j < kDownRows; ++j)
     rows[j] = n0 + j;
   float acc[kDownRows][C] = {};
-#pragma unroll 2
-  for (int k0 = lane * 16; k0 < p.inter; k0 += kWarpStep) {
-    float x[C][16];
+  dot_rows<C>(low2, high1, scales, rows, p.inter, lane, [&](int k0, float (&x)[C][16]) {
     load_middle<C>(p.middle, rank, p.inter, k0, x);
-    dot_rows<C, kDownRows>(low2, high1, scales, rows, p.inter, k0, x, acc);
-  }
+  }, acc);
 #pragma unroll
   for (int j = 0; j < kDownRows; ++j)
 #pragma unroll
