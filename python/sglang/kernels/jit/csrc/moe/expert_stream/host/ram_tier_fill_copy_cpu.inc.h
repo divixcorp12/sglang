@@ -494,6 +494,25 @@
     return calibration_expert_bytes(copy_engine_->dma_entries(row));
   }
 
+  // A calibration's CPU jobs on a kernel that refuses non-finite inputs or weights (CpuExpertEngine::
+  // kPreparesCalibration): zeroes `row`'s staged inputs and makes each slot in [lo, lo + count) that holds no expert
+  // (free or staging, zero bytes until a read fills it) decode to finite weights, after joining a fill that may be
+  // claiming slots. A pool slot is refused: it may hold a prefetched expert. Other kernels skip this.
+  void prepare_calibration(CpuExpertEngine& cpu, int64_t row, int64_t lo, int64_t count, const std::string& prefix) {
+    if constexpr (CpuExpertEngine::kPreparesCalibration) {
+      fill_join();
+      const Tier& tier = tiers_[row];
+      for (int64_t slot = lo; slot < lo + count; ++slot)
+        if (tier.state[slot] == kSpec)
+          throw std::runtime_error(
+              prefix + "slot " + std::to_string(slot) + " of row " + std::to_string(row) +
+              " is a RAM prefetch pool slot, which this format's CPU kernel cannot time");
+      cpu.zero_calibration_inputs(row);
+      for (int64_t slot = lo; slot < lo + count; ++slot)
+        if (tier.state[slot] == kFree || tier.state[slot] == kStaging) cpu.prepare_calibration_slot(row, slot);
+    }
+  }
+
   // Runs the startup calibration of the CPU split (split_calibration.h) and fills `out`, float64
   // [kCalibRows][kCalibCols] in ms. The caller must own the tier, since it claims CPU job sequences, which are the
   // owner's. `tokens` above 1 measures per_token CPU jobs of that many rows, a verify's. device -1 copies with the test
@@ -564,6 +583,7 @@
     s.reps = static_cast<int>(reps);
     s.lanes = static_cast<int>(lanes);
     s.tokens = static_cast<int>(tokens);
+    prepare_calibration(*cpu, row, own.lo, lanes, prefix);  // the CPU lanes run on the first `lanes` slots
     cpu->write_calibration_table(row, tokens);
     s.timeout_ns = timeout_ns;
     calibrate_split(s, out);
@@ -671,6 +691,8 @@
     s.backend = backend.get();
     s.scratch = scratch;
     fill_join();  // a fill reads through group 0's reader, as a landing cell does
+    for (size_t i = 0; i < rot.rows.size(); ++i)  // the CPU runs rotate over each row's first rot.slots slots
+      prepare_calibration(*cpu, rot.rows[i], rot.lo[i], rot.slots, prefix);
     // The group's own experts (home(e) == g), read in turn so no two runs read one row image.
     const int64_t own_experts = std::max<int64_t>((experts_ - g + Wire::kNodes - 1) / Wire::kNodes, 1);
     int64_t next_expert = 0;

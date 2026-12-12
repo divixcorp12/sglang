@@ -242,9 +242,9 @@ class BasicCpuExpertEngine {
   /// Calibration only (the tier's owner, copy engine not armed, so no record writes or reads the row): makes `row`'s
   /// token table that of a verify of `tokens` tokens routing lane j by calibration_lane_mask(j) with weight 1, so a
   /// per_token CpuJob whose lanes[i] = i runs `tokens` rows of its k lanes at a served verify's cost. The row's staged
-  /// inputs are left as they are: the timing does not depend on them. The tables are the pinned rows the Python
-  /// service owns and the post kernel writes (cpu_token_table.h); the const is only the engine's own read-only view of
-  /// them.
+  /// inputs are left as they are (zero_calibration_inputs zeroes them for a kernel that checks them). The tables are
+  /// the pinned rows the Python service owns and the post kernel writes (cpu_token_table.h); the const is only the
+  /// engine's own read-only view of them.
   ///
   /// `per_lane` above 0 routes each lane by that many consecutive tokens from token lane % tokens instead (the split
   /// model's calibration, split_calibration.h kSplitCellHit): a job of k lanes then runs k * per_lane (token, expert)
@@ -276,6 +276,24 @@ class BasicCpuExpertEngine {
     for (int64_t t = 0; t < tokens; ++t)
       for (int64_t lane = 0; lane < kLanes; ++lane)
         store(table + CpuTokenTable::kHeaderBytes + 4 * kLanes + 4 * (t * kLanes + lane), std::bit_cast<uint32_t>(1.0f));
+  }
+
+  /// True for a kernel that refuses non-finite inputs or weights (gptq_int3, status 2): calibration must then hand its
+  /// jobs well-formed slots (Kernel::calibration_slot) and inputs. Other kernels time whatever the slots hold.
+  static constexpr bool kPreparesCalibration = requires(const Layer& l) { Kernel::calibration_slot(l, 0); };
+
+  /// Calibration only, kPreparesCalibration: zeroes `row`'s staged inputs (not its token table), so a job's sums are 0
+  /// whatever its slots' codes. Before the copy engine arms no forward has staged them.
+  void zero_calibration_inputs(int64_t row) const {
+    uint8_t* x = const_cast<uint8_t*>(config_.x_base) + row * config_.x_stride;
+    const int64_t bytes = config_.tokens > 1 ? config_.tokens * config_.x_token_bytes : 2 * config_.hidden;
+    std::memset(x, 0, static_cast<size_t>(bytes));
+  }
+
+  /// Calibration only, kPreparesCalibration: makes host slot `slot` of `row`, which holds no expert, decode to finite
+  /// weights.
+  void prepare_calibration_slot(int64_t row, int64_t slot) const {
+    Kernel::calibration_slot(*config_.layers->get(row), static_cast<int32_t>(slot));
   }
 
   /// Tier owner only: the first of `n` consecutive sequences for jobs it will submit, in order. An unsubmitted sequence
