@@ -1,6 +1,6 @@
 """The flat tables the native RAM-miss reader runs from.
 
-``Exl3RamMissTables`` and ``row_image_ram_miss_tables`` flatten any format's row images
+``RamMissTables`` and ``row_image_ram_miss_tables`` flatten any format's row images
 and each layer's pinned slabs into the int64 tensors the native thread reads;
 ``open_service_row_image_set`` opens the images. ``exl3_ram_miss_tables`` and
 ``open_service_row_images`` are their EXL3 callers.
@@ -25,7 +25,7 @@ from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES
 
 
 @dataclass(frozen=True)
-class Exl3RamMissTables:
+class RamMissTables:
     """The flat tables the native RAM-miss reader runs from.
 
     Dimensions: ``L`` streamed layers (ascending layer id is row order), ``E`` experts
@@ -86,7 +86,7 @@ def exl3_ram_miss_tables(
     policy: Optional[SplitPolicy] = None,
     source_root: Optional[str] = None,
     row_images: Optional[RowImageSet] = None,
-) -> Exl3RamMissTables:
+) -> RamMissTables:
     """Tables for the streamed layers in ``slabs_by_layer`` (ascending id is row order).
 
     ``row_images`` is an ``open_row_images`` set over ``roots``, split across them as
@@ -160,7 +160,7 @@ def row_image_ram_miss_tables(
     images: RowImageSet,
     roots: Sequence[str] = (),
     policy: Optional[SplitPolicy] = None,
-) -> Exl3RamMissTables:
+) -> RamMissTables:
     """The native reader's tables over any format's row images, each layer's from its own image layout.
 
     - ``names``: the format's streamed slab names in image order (EXL3's ``EXL3_STREAMED_NAMES``, GPTQ INT3's
@@ -203,7 +203,7 @@ def row_image_ram_miss_tables(
     slabs, capacity = _slab_table(
         layer_ids, slabs_by_layer, row_bytes, {name: index for index, name in enumerate(names)}
     )
-    return Exl3RamMissTables(
+    return RamMissTables(
         layer_ids=layer_ids,
         paths=paths,
         source_paths=copied,

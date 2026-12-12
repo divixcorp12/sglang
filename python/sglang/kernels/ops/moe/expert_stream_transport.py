@@ -2045,7 +2045,7 @@ class ExpertStreamHost:
     """The C++-owned pinned-slot bookkeeping of every streamed layer and its request
     service.
 
-    ``tables`` is an ``Exl3RamMissTables``; ``page`` a ``new_page`` tensor of the
+    ``tables`` is a ``RamMissTables``; ``page`` a ``new_page`` tensor of the
     ``lanes``-lane wire (kept as ``self.wire``, which every lane-sized tensor follows); ``slot_map``
     an int32 ``[layers, experts]`` tensor filled with -1 (pinned for a real device).
     Row ``r`` is streamed layer ``tables.layer_ids[r]``. ``variant`` is the host build
