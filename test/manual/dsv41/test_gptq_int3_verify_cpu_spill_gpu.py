@@ -60,8 +60,9 @@ def _export_and_images(tmp_path):
     return export_root, sha, roots
 
 
-def _engine_env(export_root, sha, roots) -> contextlib.ExitStack:
-    """The EXL3 twin's engine settings, with the recipe's INT3 row images on both roots."""
+def _engine_env(export_root, sha, roots, split='{"calibration": false}') -> contextlib.ExitStack:
+    """The EXL3 twin's engine settings, with the recipe's INT3 row images on both roots; ``split`` is
+    SGLANG_EXPERT_STREAM_CPU_SPLIT."""
     from sglang.srt.environ import envs
 
     stack = contextlib.ExitStack()
@@ -75,7 +76,7 @@ def _engine_env(export_root, sha, roots) -> contextlib.ExitStack:
         (envs.SGLANG_EXPERT_STREAM_SHADOW_PREFETCH, '{"pull_mode": "off"}'),
         (envs.SGLANG_EXPERT_STREAM_ENABLE_FUSED_PLAN, True),
         (envs.SGLANG_EXPERT_STREAM_COPY_MODE, "copy_engine"),
-        (envs.SGLANG_EXPERT_STREAM_CPU_SPLIT, '{"calibration": false}'),
+        (envs.SGLANG_EXPERT_STREAM_CPU_SPLIT, split),
         (envs.SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES, VICTIMS),
         # The test's eager loads into RAM leave the miss order alone (case a's lane 0).
         (envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_EAGER_COUNTS, False),
@@ -292,3 +293,96 @@ def test_a_verify_below_top_k_hot_slots_spills_to_the_cpu_and_stays_exact(tmp_pa
             assert updater.gather_overflow[0].item() == overflows, "an armed verify overflowed"
         finally:
             service.shutdown()
+
+
+def _arm_with_calibration(tmp_path: str, split: str, poison_x: bool) -> None:
+    """Child: bind the engine with SGLANG_EXPERT_STREAM_CPU_SPLIT ``split``, capture a verify, then arm the copy engine,
+    which calibrates first. A refused calibration job aborts this process. ``poison_x`` fills the staged inputs with NaN.
+    """
+    import pathlib
+
+    from sglang.srt.layers.moe.expert_engine import quant_hook
+    from sglang.srt.layers.moe.expert_engine import service as service_module
+    from sglang.srt.layers.moe.expert_engine.formats import get_format
+    from sglang.srt.layers.moe.expert_engine.formats.gptq_int3 import GptqInt3ExpertFormat
+    from sglang.srt.layers.moe.expert_engine.profiles import get_profile_by_name
+    from sglang.srt.layers.moe.expert_format import STREAMER_ATTRIBUTE
+    from sglang.srt.layers.moe.expert_hot_cache import ExpertHotCacheManager
+    from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
+    from sglang.test.kernels.gptq_int3_gpu_reference import router_weights
+
+    export_root, sha, roots = _export_and_images(pathlib.Path(tmp_path))
+    service_module.ExpertEngineService._instance = None
+    with _engine_env(export_root, sha, roots, split=split):
+        service = service_module.ExpertEngineService.bind(
+            expert_format=get_format("gptq_int3"), profile=get_profile_by_name("mimo_v26")
+        )
+        try:
+            model, layer = torch.nn.Module(), torch.nn.Module()
+            layer.layer_id, layer.top_k = LAYER, TOP_K
+            layer.int3_num_experts, layer.int3_hidden, layer.int3_inter = EXPERTS, HIDDEN, INTER
+            fmt = GptqInt3ExpertFormat.for_layer(layer)
+            fmt.max_gather_rows = 8
+            streamer = ExpertStreamer(layer, fmt.names, layer_id=LAYER, format=fmt)
+            setattr(layer, STREAMER_ATTRIBUTE, streamer)
+            model.add_module("expert_layer", layer)
+            ExpertPinnedHostCache(streamer, TIER, **fmt.pinned_tier_options(layer))
+            manager = ExpertHotCacheManager.from_model(
+                model, budget_bytes=HOT * streamer.bytes_per_expert, seed_path=None, dynamic=True,
+                update_prefill_tokens=16, min_residence_forwards=0, benefit_ratio=0.0,
+                graph_gather_batch_size=TOKENS, graph_gather_miss_lanes=0, update_decode_forwards=1,
+                gpu_residency_update=True, insert_on_miss=2,
+            )  # fmt: skip
+            gen = torch.Generator().manual_seed(214)
+            x = (torch.randn((TOKENS, HIDDEN), generator=gen) * 0.5).to("cuda", torch.float16)
+            weights = router_weights(gen, TOKENS, experts=EXPERTS, top_k=TOP_K).reshape(TOKENS, TOP_K).cuda()
+            ids = torch.tensor([list(range(TOP_K))] * TOKENS, device="cuda", dtype=torch.int32)
+            quant_hook.apply(layer, streamer, x, weights, ids, None, cast=False)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                quant_hook.apply(layer, streamer, x, weights, ids, None, cast=False)
+            manager.discard_graph_capture_routes()
+            groups = service.cpu_experts
+            # No CPU lane is typed before arming, so no forward has staged an input: the rows keep their startup zeros.
+            assert not bool(groups.x_rows.any())
+            if poison_x:
+                inputs = 2 * HIDDEN * groups.services[0].tokens  # the staged fp16 inputs, before the token table
+                groups.x_rows[:, :inputs].view(torch.float16).fill_(float("nan"))
+            service._copy_decodes = service_module.COPY_ENGINE_ARM_DECODES
+            service._arm_copy_engine()
+            assert service._copy_armed
+            armed = {
+                "calibrated": [s.calibrated for s in groups.services],
+                "split_model": service._split_model_refiner is not None,
+            }
+            print("F214 armed " + json.dumps(armed), flush=True)
+        finally:
+            service.shutdown()
+
+
+@pytest.mark.parametrize(
+    "split, poison_x",
+    [('{"calibration": true}', False), ('{"calibration": true}', True), ('{"calibration": false, "model": true}', False)],
+    ids=["split", "split-nan-inputs", "split-model"],
+)
+def test_arming_calibrates_on_ram_slots_that_hold_no_expert(tmp_path, split, poison_x):
+    """Arming times real CPU INT3 jobs on a row's first RAM slots (the staging slot, free slots: zero FP16 scales) and
+    on staged inputs no forward wrote. The kernel refused that job (status 2), which aborted the scheduler at arming
+    (MiMo serving launch e6). Calibration must hand it well-formed slots and inputs; the split model's must too."""
+    from sglang.test.expert_stream_ram_miss_fixtures import spawn_child
+
+    script = (
+        f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})\n"
+        "import test_gptq_int3_verify_cpu_spill_gpu as t\n"
+        "t._arm_with_calibration(sys.argv[1], sys.argv[2], sys.argv[3] == '1')\n"
+    )
+    result = spawn_child(script, tmp_path, split, int(poison_x), timeout_s=1800)
+    assert "refused its input" not in result.stderr, result.stderr[-3000:]
+    assert result.returncode == 0, result.stderr[-3000:]
+    lines = [line for line in result.stdout.splitlines() if line.startswith("F214 armed ")]
+    assert len(lines) == 1, result.stdout[-3000:]
+    armed = json.loads(lines[0].removeprefix("F214 armed "))
+    if json.loads(split)["calibration"]:
+        assert armed["calibrated"] and all(armed["calibrated"]), armed
+    else:
+        assert armed["split_model"], (armed, result.stderr[-3000:])
