@@ -1,7 +1,10 @@
-"""The MiMo INT3 recipe parses as the measured launch and names only live settings and socket-1 cores."""
+"""The MiMo INT3 recipe parses as the measured launch and names only live settings and socket-1 cores; its engine arm
+passes the launch gate as GPTQ INT3."""
 
 import argparse
+import os
 
+import pytest
 import recipe
 
 
@@ -53,11 +56,12 @@ def test_every_setting_is_a_registered_live_name():
     from sglang.srt.environ import Envs
     from sglang.srt.layers.moe.expert_engine.removed_env import REMOVED_ENV
 
-    names = [name for name in recipe.base_env() if name.startswith("SGLANG_")]
-    assert names
-    for name in names:
-        assert name in vars(Envs), name
-        assert name not in REMOVED_ENV, name
+    for env in (recipe.base_env(), recipe.engine_env()):
+        names = [name for name in env if name.startswith("SGLANG_")]
+        assert names
+        for name in names:
+            assert name in vars(Envs), name
+            assert name not in REMOVED_ENV, name
 
 
 def test_the_server_and_its_team_stay_on_socket_1_off_the_free_cores():
@@ -76,3 +80,133 @@ def test_the_command_takes_the_gpu_lock_once_and_ends_in_the_argv():
     assert command.count(recipe.GPU_LOCK) == 1
     assert command[command.index("-c") + 1] == recipe.SERVER_CORES
     assert command[-len(args.argv(python="py")) :] == args.argv(python="py")
+
+
+def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fraction():
+    from sglang.srt.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    separate = recipe.ServerArgs(breakable_graph=True).argv()
+    engine = recipe.ServerArgs(engine=True).argv()
+    ns = parser.parse_args(engine[3:])
+    assert ns.cuda_graph_backend_decode == "breakable"
+    assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
+    assert ns.expert_distribution_recorder_mode == "per_pass"
+    assert float(ns.mem_fraction_static) == recipe.ENGINE_MEM_FRACTION_STATIC
+    fraction = separate.index("--mem-fraction-static") + 1
+    assert engine[:fraction] == separate[:fraction]
+    assert engine[fraction + 1 : len(separate)] == separate[fraction + 1 :]
+    assert engine[len(separate) :] == ["--expert-distribution-recorder-mode", "per_pass"]
+
+
+def test_the_engine_arm_names_no_separate_path_setting():
+    env = recipe.engine_env()
+    assert not [name for name in env if "GPTQ_INT3" in name]
+    for name in ("HF_HUB_OFFLINE", "TMPDIR", "OMP_NUM_THREADS", "PYTORCH_CUDA_ALLOC_CONF"):
+        assert env[name] == recipe.base_env()[name]
+
+
+def test_the_engine_budgets_hold_the_direct_floor_inside_the_card_and_the_ram():
+    routes = (recipe.SPEC_STEPS + 1) * 8
+    assert 1 <= recipe.GRAPH_GATHER_VICTIM_LANES < routes
+    assert recipe.HOT_SLOTS_PER_LAYER >= 2 * recipe.GRAPH_GATHER_VICTIM_LANES
+    slot_mib = recipe.INT3_ROW_BYTES / 2**20
+    assert recipe.HOT_GPU_MB >= recipe.HOT_SLOTS_PER_LAYER * recipe.MOE_LAYERS * slot_mib
+    used = (
+        recipe.SEPARATE_GRAPH_PEAK_MIB + recipe.EAGER_MODULES_MIB + recipe.GATHER_STAGING_MIB + recipe.HOT_GPU_MB
+    )
+    assert used <= recipe.CARD_MIB - recipe.VRAM_MARGIN_MIB
+    # A node homes every other expert of a layer.
+    assert recipe.PINNED_ROWS_PER_NODE_PER_LAYER <= recipe.EXPERTS_PER_MOE_LAYER // 2
+    assert recipe.PINNED_HOST_MB == sum(int(part.split(":")[1]) for part in recipe.PINNED_HOST_NUMA_MB.split(","))
+    # 243 GiB were available on 2026-12-11; keep at least 40 GiB of it beside the server's other host memory.
+    assert recipe.PINNED_HOST_MB <= (243 - 40 - 20) * 1024
+
+
+def test_the_engine_server_stays_on_node_0_off_the_free_cores_and_the_ram_thread():
+    node_0 = _cpus("0-27,56-83")
+    free = _cpus("52-55,108-111")
+    server = _cpus(recipe.ENGINE_SERVER_CORES)
+    assert server <= node_0 and not server & free
+    assert recipe.ENGINE_SPIN_CORE in node_0 and recipe.ENGINE_SPIN_CORE not in server
+    command = recipe.ServerArgs(engine=True).command(python="py")
+    assert command[command.index("-c") + 1] == recipe.ENGINE_SERVER_CORES
+    assert "numactl" not in command and command.count(recipe.GPU_LOCK) == 1
+
+
+@pytest.fixture
+def engine_environ():
+    """The engine arm's env in os.environ, restored afterwards (the gate itself writes some names)."""
+    saved = dict(os.environ)
+    for name in [name for name in os.environ if name.startswith("SGLANG_EXPERT_STREAM_")]:
+        del os.environ[name]
+    os.environ.update(recipe.engine_env())
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
+def test_the_engine_arm_resolves_without_the_dsv4_only_features(engine_environ):
+    from sglang.srt.layers.moe.expert_engine.config import resolved_config
+
+    stream = resolved_config().stream
+    assert not stream.prefetch.ram.enabled
+    assert not stream.cpu_experts.two_stage.enabled
+    assert not stream.draft.cpu_experts
+    assert not stream.tiers.mirror.dynamic and not stream.tiers.mirror.weights
+    assert stream.tiers.mirror.dirs == recipe.ROW_IMAGE_ROOTS
+    assert stream.copy.graph_gather_victim_lanes == recipe.GRAPH_GATHER_VICTIM_LANES
+    assert stream.copy.graph_gather_miss_lanes == 0
+
+
+def _gate_view(argv: list[str]) -> argparse.Namespace:
+    """The parsed launch with its CUDA graph config resolved as parse_cuda_graph_config does for these flags."""
+    from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+    from sglang.srt.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    ns = parser.parse_args(argv[3:])
+    off = {"backend": "disabled"} if ns.disable_cuda_graph else {}
+    decode = {
+        **off,
+        "backend": ns.cuda_graph_backend_decode,
+        "max_bs": int(ns.cuda_graph_max_bs_decode),
+        "bs": [int(bs) for bs in ns.cuda_graph_bs_decode],
+    }
+    ns.cuda_graph_config = CudaGraphConfig.from_dict({"decode": decode, "prefill": off})
+    return ns
+
+
+@pytest.mark.skipif(not os.path.isdir(recipe.MODEL_PATH), reason="needs the MiMo INT3 export (divix01)")
+def test_the_engine_arm_passes_the_launch_gate_as_gptq_int3(engine_environ, monkeypatch):
+    """The gate falls back to the NVFP4 rules silently when it cannot read the export's config, so the resolved
+    requirements are asserted, not only that the gate accepted the launch."""
+    from sglang.srt.arg_groups import memory_hook
+    from sglang.srt.arg_groups.expert_stream_requirements import expert_stream_requirements_for
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    cfg = _gate_view(recipe.ServerArgs(engine=True).argv())
+    assert cfg.cuda_graph_config.decode.backend == Backend.BREAKABLE
+    assert cfg.cuda_graph_config.prefill.backend == Backend.DISABLED
+    monkeypatch.setattr(memory_hook, "resolving_view", lambda args: args)
+    requirements = expert_stream_requirements_for(cfg, cfg)
+    assert requirements.label == "GPTQ_INT3"
+    assert requirements.graph_gather_host_source == "pinned_tier"
+    memory_hook.handle_offload_compatibility(cfg)
+
+
+@pytest.mark.skipif(
+    not all(os.path.isdir(root) for root in recipe.ROW_IMAGE_ROOTS.split(":")),
+    reason="needs the INT3 row images (divix01)",
+)
+def test_the_engine_arm_opens_the_row_images_of_its_export(engine_environ):
+    """Reads the export manifest, one payload header and each root's image manifest, never a payload."""
+    from sglang.srt.layers.moe.expert_engine.config import stream_config
+    from sglang.srt.layers.moe.expert_engine.formats.gptq_int3 import gptq_int3_row_images
+
+    tiers = stream_config().tiers
+    images = gptq_int3_row_images(tuple(recipe.ROW_IMAGE_ROOTS.split(":")), tiers)
+    assert len(images.layouts) == recipe.MOE_LAYERS
+    assert images.num_experts == recipe.EXPERTS_PER_MOE_LAYER
