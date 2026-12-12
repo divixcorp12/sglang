@@ -241,7 +241,8 @@ def test_a_verify_below_top_k_hot_slots_spills_to_the_cpu_and_stays_exact(tmp_pa
                 replay([fresh(TOP_K)] * TOKENS)
             assert len(vram()) == HOT
 
-            # (c) Before the copy engine arms, forced lanes cannot be the CPU's: the replay overflows, the re-run is exact.
+            # (c) Before the copy engine arms, forced lanes cannot be the CPU's: the replay overflows, the re-run is
+            # exact.
             routes = [fresh(TOP_K) for _ in range(TOKENS)]
             assert replay(routes) == 1
             assert manager.take_verify_overflow()
