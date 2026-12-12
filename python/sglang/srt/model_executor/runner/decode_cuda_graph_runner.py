@@ -224,7 +224,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     pluggable self.backend that handles the actual capture/replay.
     """
 
-    # Set by eager_only(): a DSpark verify whose graphed expert gather overflowed is re-run eagerly.
+    # Set by eager_only(): a DSpark or EAGLE verify whose graphed expert gather overflowed is re-run eagerly.
     _eager_only = False
     dllm_input_preparation = None
     dllm_attention = None

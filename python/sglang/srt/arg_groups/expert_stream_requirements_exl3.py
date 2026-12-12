@@ -11,8 +11,9 @@ It registers :data:`exl3_expert_stream_requirements`, which requires:
   pinned host tier (never the host arena). It needs DIRECT residency: the GPU
   residency update with ``SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2``.
 * A ``stat`` or ``per_pass`` recorder under dynamic residency.
-* Speculative decoding as DSpark: its verify eager (decode graphs disabled), or in the breakable decode graph on DIRECT
-  residency at 1-64 miss lanes with a static verify (§33.8). The target's CPU experts serve that graphed verify; with
+* A speculative verify eager (decode graphs disabled), or, for DSpark and EAGLE (whose workers re-run a verify the
+  narrowed gather flagged), in the breakable decode graph on DIRECT residency at 1-64 miss lanes with a static verify
+  (§33.8). The target's CPU experts serve that graphed verify; with
   SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES (and a lane per route: MISS_LANES unset) the lanes past the victims
   are theirs (spill).
 * A copy mode the native engine has: ``sm_copy`` or ``copy_engine``, never the legacy streamer's ``dma``.
@@ -149,21 +150,24 @@ def check_dspark_cpu_experts(cfg) -> None:
         load_resident_set(draft.resident_path)
 
 
-_EAGER_VERIFY_REMEDY = "or pass --cuda-graph-backend-decode disabled to run the DSpark verify eagerly"
+_EAGER_VERIFY_REMEDY = "or pass --cuda-graph-backend-decode disabled to run the verify eagerly"
 # The target's CPU experts compute in the captured graph's copy wait, so its verify cannot go eager.
-_CPU_EXPERTS_VERIFY_REMEDY = "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS serves the DSpark verify only in the decode graph"
+_CPU_EXPERTS_VERIFY_REMEDY = "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS serves the verify only in the decode graph"
+# Admitted to a graphed verify on the narrowed gather: their workers re-run an overflowed verify eagerly
+# (speculative/expert_gather_reverify.py).
+_GRAPHED_VERIFY_ALGORITHMS = frozenset({"DSPARK", "EAGLE"})
 
 
 def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
     """A speculative verify in the breakable decode graph (DSV41_REFERENCE.md §33.7-§33.8).
 
-    Only DSpark's static verify, on DIRECT residency at W miss lanes: a verify routes more than a few lanes,
-    and only DIRECT's gather flags the misses it cannot serve, which the DSpark worker re-runs eagerly.
+    Only a DSpark or EAGLE static verify, on DIRECT residency at W miss lanes: a verify routes more than a few lanes,
+    and only DIRECT's gather flags the misses it cannot serve, which those workers re-run eagerly.
     """
     algorithm = cfg.speculative_algorithm
-    if str(algorithm).upper() != "DSPARK":
+    if str(algorithm).upper() not in _GRAPHED_VERIFY_ALGORITHMS:
         raise ValueError(
-            f"EXL3 expert caching graphs the verify of DSpark only, not {algorithm}; {remedy}"
+            f"EXL3 expert caching graphs the verify of DSpark or EAGLE only, not {algorithm}; {remedy}"
         )
     stream = resolved_config().stream
     copy = stream.copy
@@ -174,7 +178,7 @@ def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
         and (1 <= lanes <= 64 or (lanes == 0 and copy.graph_gather_victim_lanes > 0))
     ):
         raise ValueError(
-            "EXL3 expert caching runs a DSpark verify in the decode graph only with "
+            "EXL3 expert caching runs a DSpark or EAGLE verify in the decode graph only with "
             "SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER=1, SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, "
             "SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2 and SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES=1-64, "
             f"or unset with SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES (got {lanes}): a lane per route needs "
@@ -182,23 +186,23 @@ def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
         )
     if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static":
         raise ValueError(
-            "EXL3 expert caching runs a DSpark verify in the decode graph with SGLANG_RAGGED_VERIFY_MODE=static only "
-            f"(compact mode reads the host); {remedy}"
+            "EXL3 expert caching runs a DSpark or EAGLE verify in the decode graph with SGLANG_RAGGED_VERIFY_MODE=static "
+            f"only (compact mode reads the host); {remedy}"
         )
     if stream.cpu_experts.enabled and not copy.graph_gather_victim_lanes:
         # The tested shape is a lane per route plus VICTIM_LANES; a narrowed MISS_LANES verify with CPU experts and no
         # spill has never run on a GPU.
         raise ValueError(
-            "a graphed DSpark verify with SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs "
+            "a graphed speculative verify with SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs "
             "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES (a lane per route: unset "
             "SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES)"
         )
 
 
 def _verify_routes(cfg) -> "int | None":
-    """Routes a DSpark verify gathers a layer (tokens x top-k), or None when the gate cannot know them.
+    """Routes a speculative verify gathers a layer (tokens x top-k), or None when the gate cannot know them.
 
-    The verify has ``--speculative-num-draft-tokens``, else block size + 1, tokens; top-k is the checkpoint's
+    The verify has ``--speculative-num-draft-tokens``, else DSpark's block size + 1, tokens; top-k is the checkpoint's
     ``num_experts_per_tok`` in a local ``config.json``. A block size left to the draft's config or a remote model path
     gives None, and the bound is left to ``GpuResidencyUpdater._init_insert_direct`` at startup.
     """
@@ -223,10 +227,10 @@ def _check_victim_lanes(cfg) -> None:
     victims = stream.copy.graph_gather_victim_lanes
     if not victims:
         return
-    if str(getattr(cfg, "speculative_algorithm", None)).upper() != "DSPARK":
+    if str(getattr(cfg, "speculative_algorithm", None)).upper() not in _GRAPHED_VERIFY_ALGORITHMS:
         raise ValueError(
-            f"SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES={victims} spills the graphed DSpark verify; "
-            "pass --speculative-algorithm DSPARK or unset it"
+            f"SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES={victims} spills the graphed DSpark or EAGLE verify; "
+            "pass --speculative-algorithm DSPARK or EAGLE, or unset it"
         )
     if not stream.cpu_experts.enabled:
         raise ValueError(
@@ -243,7 +247,7 @@ def _check_victim_lanes(cfg) -> None:
         # GpuResidencyUpdater._init_insert_direct refuses 1 <= V < miss lanes after the 7-15 minute load.
         raise ValueError(
             f"SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES={victims} must be below the {routes} routes of the "
-            "DSpark verify (its tokens x the model's top-k)"
+            "speculative verify (its tokens x the model's top-k)"
         )
 
 
@@ -275,8 +279,8 @@ def check_async_promotions(*, label: str) -> None:
 
 
 def check_speculative_decode(cfg, graph: CudaGraphConfig) -> None:
-    """CPU experts need the breakable decode graph; a speculative verify in a decode graph must be the graphed DSpark
-    verify (``_check_graphed_verify``); victim lanes need that verify."""
+    """CPU experts need the breakable decode graph; a speculative verify in a decode graph must be a graphed DSpark or
+    EAGLE verify (``_check_graphed_verify``); victim lanes need that verify."""
     cpu_experts = resolved_config().stream.cpu_experts.enabled
     speculative = getattr(cfg, "speculative_algorithm", None) is not None
     if cpu_experts and graph.decode.backend != Backend.BREAKABLE:
