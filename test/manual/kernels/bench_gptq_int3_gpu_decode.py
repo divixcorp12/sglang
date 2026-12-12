@@ -7,7 +7,6 @@ replay and the bytes read per replay exceed L2 (96 MiB) many times over. Run und
 """
 
 import argparse
-import time
 
 import torch
 
@@ -78,36 +77,14 @@ def bench_gpu(tokens: int, shared: bool, groups: int, replays: int) -> None:
     )
 
 
-def bench_cpu(threads: int, calls: int) -> None:
-    from sglang.test.kernels.gptq_int3_gpu_reference import CpuInt3Reference, random_slabs
-
-    slots = 64
-    cpu = CpuInt3Reference(random_slabs(slots, HIDDEN, INTER, seed=1), 0.0, threads=threads)
-    x = torch.randn((1, HIDDEN)).half()
-    weights = torch.full((1, TOP_K), 1.0 / TOP_K)
-    routes = [torch.arange(g * TOP_K, (g + 1) * TOP_K).reshape(1, TOP_K) for g in range(slots // TOP_K)]
-    cpu.forward(x, routes[0], weights)
-    start = time.perf_counter()
-    for i in range(calls):
-        cpu.forward(x, routes[i % len(routes)], weights)
-    seconds = (time.perf_counter() - start) / calls
-    print(
-        f"CPU INT3 kernel, {threads} threads: {seconds * 1e3:.2f} ms/layer (1 token, {TOP_K} experts), "
-        f"{seconds * 1e3 / TOP_K:.3f} ms/expert, {TOP_K * expert_bytes() / seconds / 1e9:.1f} GB/s"
-    )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--groups", type=int, default=16)
     parser.add_argument("--replays", type=int, default=50)
-    parser.add_argument("--cpu-threads", type=int, default=0, help="also time the CPU kernel with this many threads")
     args = parser.parse_args()
     print(f"{torch.cuda.get_device_name()}; one expert's planes are {expert_bytes()} bytes")
     for tokens, shared in ((1, False), (2, False), (4, False), (4, True)):
         bench_gpu(tokens, shared, args.groups, args.replays)
-    if args.cpu_threads:
-        bench_cpu(args.cpu_threads, 40)
 
 
 if __name__ == "__main__":

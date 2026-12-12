@@ -9,8 +9,6 @@ import hashlib
 import itertools
 import json
 import os
-import platform
-import shutil
 import subprocess
 import threading
 import time
@@ -31,13 +29,16 @@ from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (
     prepare_projection,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kernels.gptq_int3_cpu_bridge import (
+    BRIDGE,
+    CSRC,
+    CXX,
+    NATIVE,
+    build_bridge,
+    invoke,
+)
 
 register_cpu_ci(est_time=90, suite="base-a-test-cpu")
-ROOT = Path(__file__).resolve().parents[5]
-CSRC = ROOT / "python/sglang/kernels/jit/csrc"
-HERE = Path(__file__).parent
-CXX = os.environ.get("CXX") or shutil.which("g++")
-NATIVE = platform.system() == "Linux" and platform.machine() == "x86_64" and CXX
 
 
 def pack(code, dim=0):
@@ -78,62 +79,7 @@ def native(request, tmp_path_factory):
         pytest.skip("no AVX2")
     if request.param == "skylake-avx512" and "avx512bw" not in features:
         pytest.skip("no AVX512BW")
-    out = tmp_path_factory.mktemp("int3") / "kernel.so"
-    subprocess.run(
-        [
-            CXX,
-            "-std=c++20",
-            "-O3",
-            "-ffp-contract=off",
-            "-pthread",
-            "-shared",
-            "-fPIC",
-            f"-march={request.param}",
-            f"-I{CSRC}",
-            str(HERE / "gptq_int3_cpu_bridge.cpp"),
-            str(CSRC / "moe/gptq_int3/kernel.cpp"),
-            "-o",
-            str(out),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    lib = C.CDLL(str(out))
-    ptr = C.c_void_p
-    lib.forward.argtypes = (
-        [C.c_int] * 5 + [ptr] * 6 + [C.c_int] * 2 + [C.c_float, C.c_int, ptr]
-    )
-    lib.forward.restype = C.c_int
-    lib.unpack.argtypes = [ptr, ptr, ptr, C.c_int]
-    lib.half_convert.argtypes = [ptr, ptr, C.c_int]
-    lib.half_roundtrip.argtypes = [ptr]
-    return lib
-
-
-def invoke(lib, slab, x, slots, weights, out, *, threads=3, mode=0, window=0, limit=0):
-    spec = GptqInt3CpuTrait(limit).layer_spec(slab, slab[SLAB_NAMES[0]].shape[0])
-    pointers = (C.c_void_p * 6)(*(p for p, _ in spec.slabs))
-    strides = (C.c_uint64 * 6)(*(b for _, b in spec.slabs))
-    err = C.create_string_buffer(512)
-    status = lib.forward(
-        spec.hidden,
-        spec.intermediate,
-        spec.capacity,
-        x.shape[0],
-        slots.shape[1],
-        pointers,
-        strides,
-        x.data_ptr(),
-        slots.data_ptr(),
-        weights.data_ptr(),
-        out.data_ptr(),
-        mode,
-        threads,
-        limit,
-        window,
-        err,
-    )
-    return status, err.value.decode()
+    return build_bridge(tmp_path_factory.mktemp("int3") / "kernel.so", march=request.param)
 
 
 def fixture(h=256, i=128):
@@ -1031,7 +977,7 @@ def test_native_sanitizers(tmp_path):
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
             "-fno-sanitize-recover=all",
-            str(HERE / "gptq_int3_cpu_bridge.cpp"),
+            str(BRIDGE),
             str(CSRC / "moe/gptq_int3/kernel.cpp"),
             "-o",
             str(exe),

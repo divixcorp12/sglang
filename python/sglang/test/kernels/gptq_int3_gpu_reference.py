@@ -1,17 +1,24 @@
 """The CPU INT3 kernel as the GPU INT3 kernels' reference, and synthetic INT3 experts for their tests.
 
-The reference is the production CPU kernel (``GptqInt3Moe.forward``, ``kernels/ops/moe/gptq_int3_moe.py``), not a
+The reference is the engine's CPU kernel (``GptqInt3CpuKernel``, run through ``gptq_int3_cpu_bridge.cpp``), not a
 re-derivation of its arithmetic, so a GPU result is held against what the CPU lanes compute.
 """
 
 from __future__ import annotations
 
+import atexit
+import ctypes
+import functools
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Mapping
 
 import torch
 
-from sglang.srt.layers.moe.cpu_experts.gptq_int3 import SLAB_NAMES, GptqInt3CpuTrait
+from sglang.srt.layers.moe.cpu_experts.gptq_int3 import SLAB_NAMES
 from sglang.srt.layers.moe.gptq_int3_fused_moe import gptq_int3_slab_shapes
+from sglang.test.kernels.gptq_int3_cpu_bridge import NATIVE, build_bridge, invoke
 
 # Part bit 0: group 0's CPU hits (exl3_route_tables.cuh).
 PART_HITS = 1
@@ -32,38 +39,42 @@ def random_slabs(slots: int, hidden: int, inter: int, seed: int) -> dict[str, to
     return slabs
 
 
+@functools.cache
+def _bridge() -> ctypes.CDLL:
+    """The bridge built once per process for this CPU's widest ISA, as the engine's host module builds the kernel."""
+    if not NATIVE:
+        raise RuntimeError("the CPU INT3 reference needs x86-64 Linux and a C++20 compiler (CXX or g++)")
+    directory = tempfile.mkdtemp(prefix="gptq-int3-reference-")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    return build_bridge(Path(directory) / "kernel.so", march="native")
+
+
+
 class CpuInt3Reference:
     """One layer's experts on the CPU INT3 kernel: ``forward`` overwrites ``out`` with every row's sum of routes."""
 
     def __init__(self, slabs: Mapping[str, torch.Tensor], act_limit: float, threads: int = 4):
-        from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
-
         self.slabs = {name: slabs[name].contiguous() for name in SLAB_NAMES}
-        capacity = self.slabs[SLAB_NAMES[0]].shape[0]
-        self.spec = GptqInt3CpuTrait(act_limit).layer_spec(self.slabs, capacity)
-        self.pointers = torch.tensor([p for p, _ in self.spec.slabs], dtype=torch.int64)
-        self.strides = torch.tensor([b for _, b in self.spec.slabs], dtype=torch.int64)
         self.act_limit = act_limit
-        self.native = gptq_int3_moe_type()(threads, torch.empty(0, dtype=torch.int32))
+        self.threads = threads
+        self.lib = _bridge()
 
     def forward(self, x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """x [rows, H] (taken as FP16), slots [rows, k] (-1: no route), weights [rows, k]; returns fp32 [rows, H]."""
         x16 = x.detach().to("cpu", torch.float16).contiguous()
         out = torch.zeros(x16.shape, dtype=torch.float32)
-        self.native.forward(
-            self.spec.hidden,
-            self.spec.intermediate,
-            self.spec.capacity,
-            float(self.act_limit),
-            self.pointers,
-            self.strides,
+        status, error = invoke(
+            self.lib,
+            self.slabs,
             x16,
             slots.detach().to("cpu", torch.int32).contiguous(),
             weights.detach().to("cpu", torch.float32).contiguous(),
             out,
-            torch.empty(0, dtype=torch.uint8),
-            0,
+            threads=self.threads,
+            limit=float(self.act_limit),
         )
+        if status:
+            raise RuntimeError(f"GPTQ INT3 CPU kernel refused the call: {error}")
         return out
 
 
