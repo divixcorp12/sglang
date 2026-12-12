@@ -157,3 +157,50 @@ class GptqInt3FusedMoE:
             act_limit,
         )
         return out
+
+
+
+def gptq_int3_graph_tokens(*, routes: int, top_k: int) -> int:
+    """The tokens a graph gather of ``routes`` routes holds; raises unless it is whole tokens of at most
+    ``GPU_MAX_TOKENS`` (the decode kernel's limit)."""
+    if routes % top_k:
+        raise ValueError(f"GPTQ INT3 in-graph MoE needs graph_gather_rows ({routes}) to be a multiple of top_k ({top_k})")
+    tokens = routes // top_k
+    if tokens > GPU_MAX_TOKENS:
+        raise ValueError(
+            f"GPTQ INT3 in-graph MoE: a graph gather of {routes} routes is {tokens} tokens of top-{top_k}, over the "
+            f"decode kernel's {GPU_MAX_TOKENS} tokens; lower the graph-gather batch size"
+        )
+    return tokens
+
+
+def gptq_int3_fused_moe_for(layer, streamer) -> GptqInt3FusedMoE:
+    """The layer's in-graph INT3 MoE, built on first use (a warmup forward, before capture), with
+    ``exl3_fused_moe_for``'s checks of the hot cache. ``forget_graph_path_state`` drops it."""
+    fused = getattr(layer, "_gptq_int3_fused_moe", None)
+    if fused is None:
+        cache = streamer.hot_cache
+        rows = streamer.graph_gather_rows
+        top_k = layer.top_k
+        tokens = gptq_int3_graph_tokens(routes=rows, top_k=top_k)
+        updater = getattr(cache, "device_residency", None)
+        direct = getattr(updater, "insert_direct", False) and streamer.row_backend.leased
+        if direct and cache.capacity < top_k:
+            raise ValueError(
+                f"GPTQ INT3 DIRECT needs at least top_k resident slots per token ({cache.capacity} < {top_k})"
+            )
+        if not direct and cache.scratch_rows < rows:
+            raise ValueError(f"GPTQ INT3 in-graph MoE needs a scratch row per route ({cache.scratch_rows} < {rows})")
+        if cache.reserves_prefetch_pull_row:
+            raise ValueError("GPTQ INT3 in-graph MoE does not cover a prefetch-pull row (expert prefetch is off)")
+        fused = GptqInt3FusedMoE(
+            cache.tensors,
+            cache.capacity + cache.scratch_rows,
+            hidden=layer.int3_hidden,
+            inter=layer.int3_inter,
+            top_k=top_k,
+            device=cache.device,
+            tokens=tokens,
+        )
+        layer._gptq_int3_fused_moe = fused
+    return fused

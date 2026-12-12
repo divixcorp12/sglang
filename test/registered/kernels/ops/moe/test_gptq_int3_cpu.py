@@ -265,21 +265,16 @@ def test_native_repack_equals_reference_adapter():
     assert torch.equal(repacked.high1, reference.high1)
 
 
-def test_format_is_explicit_cpu_only_and_keeps_slab_lifetimes():
+def test_format_is_explicit_and_its_class_trait_keeps_slab_lifetimes():
     from sglang.srt.layers.moe.expert_engine.formats import (
         format_for_quantization_config,
         get_format,
     )
 
-    fmt = get_format("gptq_int3")()
-    assert fmt.supports_cpu_experts and not fmt.engine_served
-    assert not fmt.supports_draft and not fmt.supports_graph_gather
+    # The engine asks the registered class, not an instance, for the trait (cpu_trait_for).
+    fmt = get_format("gptq_int3")
     assert format_for_quantization_config({"quant_method": "gptq", "bits": 3}) is None
     _, _, slabs, _, _, _ = fixture()
-    layer = torch.nn.Module()
-    for name, tensor in slabs.items():
-        setattr(layer, name, tensor)
-    assert fmt.layer_dims(layer) == (2, 256)
     trait = fmt.cpu_trait(source="target")
     spec = trait.layer_spec(slabs, 2)
     assert spec.params == (128,)
@@ -289,8 +284,6 @@ def test_format_is_explicit_cpu_only_and_keeps_slab_lifetimes():
     )
     with pytest.raises(ValueError):
         fmt.cpu_trait(source="draft")
-    with pytest.raises(NotImplementedError):
-        fmt.moe_apply(None)
 
 
 @pytest.mark.parametrize(

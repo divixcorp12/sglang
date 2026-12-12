@@ -176,6 +176,7 @@ class MirrorConfig(_Config):
 class TiersConfig(_Config):
     _ENV: ClassVar[dict[str, str]] = {
         "expert_dir": "SGLANG_EXPERT_STREAM_EXPERT_DIR",
+        "expert_manifest_sha256": "SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256",
         "file_cache_dir": "SGLANG_EXPERT_STREAM_FILE_CACHE_DIR",
         "pinned_host_mb": "SGLANG_EXPERT_STREAM_PINNED_HOST_MB",
         "pinned_host_numa_mb": "SGLANG_EXPERT_STREAM_PINNED_HOST_NUMA_MB",
@@ -188,6 +189,8 @@ class TiersConfig(_Config):
 
     # The format's read-only source shard directory, and the engine's writable file-cache directory: two knobs.
     expert_dir: str = ""
+    # The trusted hash of expert_dir's export manifest; only formats that verify an export read it.
+    expert_manifest_sha256: str = ""
     file_cache_dir: str = ""
     pinned_host_mb: int = 0
     # "node:MiB,node:MiB", summing to pinned_host_mb.

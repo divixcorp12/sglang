@@ -162,6 +162,70 @@ def test_the_moe_keeps_its_slabs_alive(layer):
 
 
 
+def _engine_layer(slabs):
+    """A layer and streamer as the engine leaves them for the in-graph apply: DIRECT, every slot resident, and a
+    graph gather of the decode kernel's GPU_MAX_TOKENS tokens."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.moe.gptq_int3_fused_moe import GPU_MAX_TOKENS
+
+    model = torch.nn.Module()
+    model.add_module("experts", torch.nn.Module())
+    layer = model.experts
+    layer.layer_id, layer.top_k = 1, TOP_K
+    layer.int3_num_experts, layer.int3_hidden, layer.int3_inter = SLOTS, HIDDEN, INTER
+    cache = SimpleNamespace(
+        tensors=slabs,
+        capacity=SLOTS,
+        scratch_rows=0,
+        device=torch.device("cuda"),
+        device_residency=SimpleNamespace(insert_direct=True),
+        reserves_prefetch_pull_row=False,
+    )
+    streamer = SimpleNamespace(
+        hot_cache=cache, graph_gather_rows=GPU_MAX_TOKENS * TOP_K, row_backend=SimpleNamespace(leased=True)
+    )
+    return model, layer, streamer
+
+
+def test_the_formats_moe_apply_matches_the_cpu_kernel_over_hot_slots_and_cpu_lanes(layer):
+    """``moe_apply`` (what quant_hook.apply calls in the graph) builds the layer's INT3 MoE once for up to 4 tokens and
+    runs it with no SwiGLU clamp: over the hot slots plus the CPU lanes' seeded partials it matches the CPU kernel for
+    1 to 4 tokens; ``forget_graph_path_state`` drops the cached MoE so the next apply rebuilds it."""
+    from sglang.srt.layers.moe.expert_engine.formats import SlotApplyArgs, get_format
+    from sglang.srt.layers.moe.hot_cache_dummy_extend import forget_graph_path_state
+    from sglang.test.kernels.gptq_int3_gpu_reference import PART_HITS, CpuInt3Reference
+
+    cpu = CpuInt3Reference(layer[0], 0.0)
+    model, moe, streamer = _engine_layer(layer[1])
+    fmt = get_format("gptq_int3").for_layer(moe)
+    keep = torch.ones(1, device="cuda")
+    gen = torch.Generator().manual_seed(700)
+    built = None
+    for tokens in (1, 2, 3, 4):
+        partial = torch.zeros((tokens, HIDDEN), dtype=torch.float32).pin_memory()
+        x, weights, remap = _decode_inputs(gen, tokens)
+        slots, shaped = remap.reshape(tokens, TOP_K), lambda w: w.reshape(tokens, TOP_K)
+        picked = sorted(set(remap.tolist()))[1::2]
+        on_cpu = torch.isin(remap, torch.tensor(picked))
+        partial.copy_(cpu.forward(x, slots, shaped(torch.where(on_cpu, weights, torch.zeros_like(weights)))))
+        words = torch.tensor([(1 << len(picked)) - 1, PART_HITS], dtype=torch.int32, device="cuda")
+        lanes = (words, torch.tensor(picked, dtype=torch.int32, device="cuda"), partial.data_ptr(), 0)
+        args = SlotApplyArgs(streamer=streamer, keep=keep, swiglu_limit=None, cpu=lanes)
+        # The router's int32 remap, shaped [tokens, top_k], as the gather returns it.
+        got = fmt.moe_apply(moe, x.cuda(), remap.to(torch.int32).reshape(tokens, TOP_K).cuda(), weights.cuda(), args)
+        _assert_close(got, cpu.forward(x, slots, shaped(weights)))
+        built = built or moe._gptq_int3_fused_moe
+        assert moe._gptq_int3_fused_moe is built
+    assert forget_graph_path_state(model) == 1 and not hasattr(moe, "_gptq_int3_fused_moe")
+    x, weights, remap = _decode_inputs(gen, 1)
+    args = SlotApplyArgs(streamer=streamer, keep=keep, swiglu_limit=None)
+    got = fmt.moe_apply(moe, x.cuda(), remap.cuda(), weights.cuda(), args)
+    _assert_close(got, cpu.forward(x, remap.reshape(1, TOP_K), weights.reshape(1, TOP_K)))
+    assert moe._gptq_int3_fused_moe is not built
+
+
+
 def _prefill_inputs(gen, tokens, drop):
     ids = torch.stack([torch.randperm(SLOTS, generator=gen)[:TOP_K] for _ in range(tokens)])
     if drop:

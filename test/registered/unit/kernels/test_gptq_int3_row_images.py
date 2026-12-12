@@ -4,10 +4,12 @@ Every export here is a few experts of small dims under ``tmp_path``; the builder
 the drives.
 """
 
+import contextlib
 import hashlib
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -364,4 +366,129 @@ def test_the_table_builder_lays_out_int3_slabs_from_int3_names_and_layouts(tmp_p
         ]
     with pytest.raises(ValueError, match="do not hold the names"):
         row_image_ram_miss_tables(names=EXL3_STREAMED_NAMES, **kwargs)
+
+
+
+# ---- GptqInt3ExpertFormat over the configured row images ----
+
+
+@contextlib.contextmanager
+def _engine_env(case, *, reader="uring_direct", dirs=None, weights="", sha=None):
+    """The engine envs a MiMo INT3 launch sets: the image roots as the mirror, the export and its trusted hash."""
+    from sglang.srt.environ import envs
+
+    mirror = {"dirs": os.pathsep.join(case.roots) if dirs is None else dirs, "weights": weights}
+    with contextlib.ExitStack() as stack:
+        for field, value in (
+            (envs.SGLANG_EXPERT_STREAM_MIRROR, json.dumps(mirror)),
+            (envs.SGLANG_EXPERT_STREAM_EXPERT_DIR, case.export_root),
+            (envs.SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256, case.sha if sha is None else sha),
+            (envs.SGLANG_EXPERT_STREAM_FILE_READER, reader),
+        ):
+            stack.enter_context(field.override(value))
+        yield
+
+
+def _int3_format(layer_id):
+    """The format of a layer as ``GptqInt3MoEMethod.create_weights`` leaves it."""
+    from sglang.srt.layers.moe.expert_engine.formats.gptq_int3 import GptqInt3ExpertFormat
+
+    layer = torch.nn.Module()
+    layer.layer_id = layer_id
+    layer.int3_num_experts, layer.int3_hidden, layer.int3_inter = EXPERTS, HIDDEN, INTERMEDIATE
+    assert GptqInt3ExpertFormat.layer_dims(layer) == (EXPERTS, HIDDEN)
+    return GptqInt3ExpertFormat.for_layer(layer)
+
+
+def test_the_formats_specs_are_its_image_rows():
+    """The native reader lands image bytes ``[name_offset, + row_bytes)`` straight into each slab row, so the specs the
+    pinned slabs are allocated from (slab shapes) must be the image layout's rows (plane shapes), name for name."""
+    fmt = _int3_format(1)
+    layout = gri.gptq_int3_row_image_layout(hidden_size=HIDDEN, intermediate_size=INTERMEDIATE)
+    specs = fmt.tensor_specs(None)
+    assert tuple(spec.name for spec in specs) == fmt.names == layout.names
+    assert [spec.row_bytes for spec in specs] == list(layout.row_bytes)
+    assert [(spec.row_shape, spec.dtype) for spec in specs] == list(_SHAPES.values())
+    assert fmt.num_experts(None) == EXPERTS and fmt.source(None, "w13_low2") is None
+
+
+def test_the_formats_engine_tables_read_the_configured_images_export_and_mirror_split(tmp_path):
+    """``engine_tables`` takes the roots, the split weights, the export and its hash from the resolved config: its
+    tables are the builder's over those images, and a launch missing any of them is refused naming the env."""
+    case, export = _built(tmp_path)
+    formats = {layer: _int3_format(layer) for layer in LAYERS}
+    slabs = {
+        layer: {name: torch.empty((2, *shape), dtype=dtype) for name, (shape, dtype) in _SHAPES.items()}
+        for layer in LAYERS
+    }
+    streamers = {
+        layer: SimpleNamespace(format=formats[layer], pinned_host_cache=SimpleNamespace(tensors=slabs[layer]))
+        for layer in LAYERS
+    }
+    want = row_image_ram_miss_tables(
+        names=SLAB_NAMES,
+        image_layouts={layer: case.layout for layer in LAYERS},
+        num_experts=EXPERTS,
+        slabs_by_layer=slabs,
+        images=gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS),
+        roots=case.roots,
+        policy=StaticSplitPolicy((3.0, 1.0)),
+    )
+    with _engine_env(case, weights="3:1"):
+        got = formats[LAYERS[0]].engine_tables(streamers)
+    assert (got.paths, got.source_paths, got.parts, got.row_images) == (
+        want.paths, want.source_paths, want.parts, want.row_images
+    )
+    for name in ("file_sizes", "extents", "starts", "segments", "slabs", "row_bytes"):
+        assert torch.equal(getattr(got, name), getattr(want, name)), name
+    for env, error, match in (
+        (dict(reader="uring"), RuntimeError, "uring_direct"),
+        (dict(reader="mmap"), ValueError, "uring_direct"),
+        (dict(dirs=""), RuntimeError, "SGLANG_EXPERT_STREAM_MIRROR's dirs"),
+        (dict(sha=""), ValueError, "SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256"),
+        (dict(sha="0" * 64), ValueError, "SHA mismatch"),
+    ):
+        with _engine_env(case, **env), pytest.raises(error, match=match):
+            formats[LAYERS[0]].engine_tables(streamers)
+
+
+@_needs_uring
+def test_the_formats_default_row_source_reads_the_export_planes(tmp_path):
+    """The eager path's row source is the layer's images on the configured roots: it lands the export's own planes,
+    and its file bytes per expert (which put the layer in the pinned tier) are one image."""
+    case, export = _built(tmp_path)
+    layer = LAYERS[1]
+    fmt = _int3_format(layer)
+    with _engine_env(case):
+        source = fmt.default_row_source(None, fmt.tensor_specs(None), "auto")
+        assert fmt.file_source_bytes_per_expert(None, source) == case.layout.image_bytes
+        assert fmt.file_source_bytes_per_expert(None, None) is None
+        experts = [3, 0]
+        out = {name: _page_aligned_rows(name, len(experts)) for name in SLAB_NAMES}
+        source.read(torch.tensor(experts), out)
+        for slot, expert in enumerate(experts):
+            planes = export.load(layer, expert)
+            assert all(_same_bytes(out[name][slot], planes[name]) for name in SLAB_NAMES), expert
+        with pytest.raises(ValueError, match="no row source kind 'shards'"):
+            fmt.default_row_source(None, fmt.tensor_specs(None), "shards")
+    with _engine_env(case, dirs=""), pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_MIRROR's dirs"):
+        fmt.default_row_source(None, fmt.tensor_specs(None), "auto")
+
+
+def test_a_graph_gather_wider_than_the_decode_kernel_is_refused_before_staging():
+    """The decode kernel holds GPU_MAX_TOKENS tokens: the hot-cache build's plan_graph_gather (before staging is
+    reserved) and the in-graph MoE's builder refuse a wider gather instead of failing at the first replay."""
+    from sglang.srt.layers.moe.gptq_int3_fused_moe import gptq_int3_fused_moe_for
+
+    fmt = _int3_format(1)
+    streamer = SimpleNamespace(layer=SimpleNamespace(top_k=8), pinned_host_cache=None)
+    fmt.plan_graph_gather(streamer, 32, 32)
+    with pytest.raises(ValueError, match="5 tokens of top-8, over the decode kernel's 4 tokens"):
+        fmt.plan_graph_gather(streamer, 8, 40)
+    with pytest.raises(ValueError, match="multiple of top_k"):
+        fmt.plan_graph_gather(streamer, 12, 12)
+    layer = torch.nn.Module()
+    layer.top_k = 8
+    with pytest.raises(ValueError, match="over the decode kernel's 4 tokens"):
+        gptq_int3_fused_moe_for(layer, SimpleNamespace(hot_cache=None, graph_gather_rows=40))
 

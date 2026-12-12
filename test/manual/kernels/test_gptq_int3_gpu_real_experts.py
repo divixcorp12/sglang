@@ -1,15 +1,19 @@
 """GPU GPTQ INT3 decode and prefill against the CPU INT3 kernel on real MiMo REAP288 W3 experts.
 
-Manual: needs the sealed export and a CUDA device. Set ``GPTQ_INT3_REAL_ROOT`` to the export root; run with ``-s`` to
-see each layer's relative L2 errors.
+Manual: needs the sealed export and a CUDA device. Set ``GPTQ_INT3_REAL_ROOT`` to the export root, and for the engine
+path ``GPTQ_INT3_REAL_IMAGE_ROOTS`` to the row-image roots (os.pathsep-separated, e.g.
+``/mnt/nvme0/mimo_int3:/mnt/nvme2/mimo_int3``); run with ``-s`` to see each layer's relative L2 errors. Both are only
+read.
 """
 
+import json
 import os
 
 import pytest
 import torch
 
 ROOT = os.environ.get("GPTQ_INT3_REAL_ROOT", "")
+IMAGE_ROOTS = os.environ.get("GPTQ_INT3_REAL_IMAGE_ROOTS", "")
 MANIFEST_SHA256 = "7b1445ed9cd90d94cfc98e3cde385c618d4a133dc8adcd0cf031f890aa6b5c65"
 LAYERS = (1, 10, 20, 30, 40, 50, 60, 69)
 EXPERTS_PER_LAYER = 16
@@ -125,6 +129,70 @@ def test_real_experts_router_weights_decode(exported, layer):
         plain = _report("router decode", layer, limit, plain)
         seeded = _report("router decode, CPU lanes", layer, limit, seeded)
         assert float(plain.max()) <= BOUND and float(seeded.max()) <= BOUND
+
+
+
+@pytest.mark.skipif(not IMAGE_ROOTS, reason="requires GPTQ_INT3_REAL_IMAGE_ROOTS")
+@pytest.mark.parametrize("layer", (LAYERS[0], LAYERS[-1]))
+def test_real_moe_apply_over_row_image_slots_matches_cpu(exported, layer):
+    """The engine path end to end on real experts, read-only: the format's row source reads the slots from the row
+    images on GPTQ_INT3_REAL_IMAGE_ROOTS (they must be the export's planes), and ``moe_apply`` over them, with CPU lanes
+    seeding half the slots, matches the CPU kernel for 1 to 4 tokens."""
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.expert_engine.formats import SlotApplyArgs, get_format
+    from sglang.test.kernels.gptq_int3_gpu_reference import PART_HITS, CpuInt3Reference, relative_l2
+
+    cpu_slabs = _layer_slabs(exported, layer)
+    moe = torch.nn.Module()
+    moe.layer_id, moe.top_k = layer, TOP_K
+    moe.int3_num_experts, moe.int3_hidden, moe.int3_inter = 288, cpu_slabs["w2_low2"].shape[1], cpu_slabs["w13_low2"].shape[1] // 2
+    fmt = get_format("gptq_int3").for_layer(moe)
+    with ExitStack() as stack:
+        for field, value in (
+            (envs.SGLANG_EXPERT_STREAM_MIRROR, json.dumps({"dirs": IMAGE_ROOTS})),
+            (envs.SGLANG_EXPERT_STREAM_EXPERT_DIR, ROOT),
+            (envs.SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256, MANIFEST_SHA256),
+            (envs.SGLANG_EXPERT_STREAM_FILE_READER, "uring_direct"),
+        ):
+            stack.enter_context(field.override(value))
+        source = fmt.default_row_source(None, fmt.tensor_specs(None), "auto")
+        host = {s.name: torch.empty((EXPERTS_PER_LAYER, *s.row_shape), dtype=s.dtype) for s in fmt.tensor_specs(None)}
+        source.read(torch.arange(EXPERTS_PER_LAYER), host)
+    for name, want in cpu_slabs.items():
+        assert torch.equal(host[name].view(torch.uint8), want.view(torch.uint8)), name
+    cache = SimpleNamespace(
+        tensors={name: t.cuda() for name, t in host.items()},
+        capacity=EXPERTS_PER_LAYER,
+        scratch_rows=0,
+        device=torch.device("cuda"),
+        device_residency=SimpleNamespace(insert_direct=True),
+        reserves_prefetch_pull_row=False,
+    )
+    streamer = SimpleNamespace(hot_cache=cache, graph_gather_rows=4 * TOP_K, row_backend=SimpleNamespace(leased=True))
+    cpu = CpuInt3Reference(cpu_slabs, 0.0, threads=16)
+    gen = torch.Generator().manual_seed(2000 + layer)
+    keep = torch.ones(1, device="cuda")
+    errors = []
+    for tokens in (1, 2, 3, 4):
+        partial = torch.zeros((tokens, fmt.hidden), dtype=torch.float32).pin_memory()
+        for _ in range(3):
+            remap = torch.cat([torch.randperm(EXPERTS_PER_LAYER, generator=gen)[:TOP_K] for _ in range(tokens)])
+            weights = torch.softmax(torch.randn(tokens * TOP_K, generator=gen), 0).half().float()
+            x = torch.randn((tokens, fmt.hidden), generator=gen).half()
+            slots = remap.reshape(tokens, TOP_K)
+            picked = sorted(set(remap.tolist()))[::2]
+            on_cpu = torch.isin(remap, torch.tensor(picked))
+            partial.copy_(cpu.forward(x, slots, torch.where(on_cpu, weights, 0.0).reshape(tokens, TOP_K)))
+            words = torch.tensor([(1 << len(picked)) - 1, PART_HITS], dtype=torch.int32, device="cuda")
+            lanes = (words, torch.tensor(picked, dtype=torch.int32, device="cuda"), partial.data_ptr(), 0)
+            args = SlotApplyArgs(streamer=streamer, keep=keep, swiglu_limit=None, cpu=lanes)
+            got = fmt.moe_apply(moe, x.cuda(), slots.to(torch.int32).cuda(), weights.cuda(), args)
+            errors.append(relative_l2(got, cpu.forward(x, slots, weights.reshape(tokens, TOP_K))))
+    errors = _report("moe_apply over row images", layer, 0.0, errors)
+    assert float(errors.max()) <= BOUND
 
 
 
