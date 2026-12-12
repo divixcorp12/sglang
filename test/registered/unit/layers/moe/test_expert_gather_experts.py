@@ -64,12 +64,14 @@ class TestStagingFloor(_ClearStaging):
         self.assertEqual(self._staged_rows(), 80)
 
     def test_max_gather_rows_caps_the_floor(self):
+        """The cap bounds the deduplicated padding too (NO_DEDUP_LIMIT is 64): staging and the kernel's padded view
+        are the cap's 8 rows."""
         _, streamer = _streamer(experts=80, max_gather_rows=8)
         ids = torch.tensor([[1, 2], [3, 1]])
         source_ids, compact_ids = streamer._plan_eager_routes(ids)
-        streamer._gather_cached(source_ids, compact_ids, ids)
-        # NO_DEDUP_LIMIT still pads deduplicated staging to 64 rows.
-        self.assertEqual(self._staged_rows(), 64)
+        _, rows = streamer._gather_cached(source_ids, compact_ids, ids)
+        self.assertEqual(self._staged_rows(), 8)
+        self.assertEqual(rows["rows"].shape[0], 8)
 
 
 class TestGatherExperts(_ClearStaging):
