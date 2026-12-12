@@ -1,12 +1,7 @@
-"""Host work as eager breaks of a breakable CUDA graph: the GPTQ INT3 CPU expert call and V2's offload copies.
+"""Host work as eager breaks of a breakable CUDA graph: V2's offload copies.
 
-Both replay bit-identically to the eager path with new inputs on every replay.
+They replay bit-identically to the eager path with new inputs on every replay.
 """
-
-import itertools
-import threading
-from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -40,88 +35,6 @@ def _replay(graph):
     with enable_breakable_cuda_graph():
         graph.replay()
     torch.cuda.synchronize()
-
-
-def _int3_runtime(*, slots, forward):
-    """GptqInt3Runtime's surface as a layer cache uses it, around a stand-in kernel ``forward(x, slot_ids, w, out)``."""
-    landed = [0]
-    gate = threading.Condition()
-
-    def land(ticket):
-        with gate:
-            landed[0] = ticket
-            gate.notify_all()
-
-    def call(hidden, intermediate, capacity, limit, ptrs, sizes, x, slot_ids, w, out, late, ticket):
-        if late.numel():
-            with gate:
-                assert gate.wait_for(lambda: landed[0] == ticket, timeout=60)
-        forward(x, slot_ids, w, out)
-
-    def load_into(layer, expert, planes):
-        # The expert's id is written into its slot, where the stand-in kernel reads it back.
-        for plane in planes.values():
-            plane.fill_(expert)
-
-    return SimpleNamespace(
-        experts_per_layer=slots,
-        caches={},
-        max_rows=4096,
-        max_routes=8,
-        native=SimpleNamespace(forward=call, land=land),
-        reader=SimpleNamespace(load_into=load_into),
-        pool=ThreadPoolExecutor(max_workers=2),
-        no_late=torch.empty(0, dtype=torch.uint8),
-        next_ticket=itertools.count(1).__next__,
-        record_loads=lambda count, seconds: None,
-        record_forward=lambda rows, experts, seconds: None,
-        record_layer=lambda rows, entered, copied, computed, left: None,
-    )
-
-
-def test_int3_cpu_experts_break_reads_each_replays_routes_and_hidden_states(monkeypatch):
-    """The CPU expert call is a break that reads the replay's own hidden states and routes, given as the model gives
-    them (a StandardTopKOutput, which a break would otherwise see as a plain tuple), and returns the eager bits."""
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-    from sglang.srt.layers.moe.cpu_experts.gptq_int3 import SLAB_NAMES
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
-
-    h, i, num_experts, k, rows = 256, 128, 24, 8, 4
-
-    def forward(x, slot_ids, w, out):
-        tag = experts.cache.slabs[SLAB_NAMES[0]][:, 0, 0].to(torch.float32)
-        valid = slot_ids >= 0
-        scale = torch.where(valid, w * (tag[slot_ids.clamp(min=0).long()] + 1), torch.zeros_like(w))
-        out.copy_(scale.sum(1, keepdim=True) * x.float())
-
-    runtime = _int3_runtime(slots=32, forward=forward)
-    monkeypatch.setattr(gptq_int3_moe, "gptq_int3_runtime", lambda config: runtime)
-    experts = gptq_int3_moe.GptqInt3CpuExperts(
-        config=None, layer_id=1, num_experts=num_experts, top_k=k, hidden_size=h, intermediate_size=i
-    )
-    g = torch.Generator().manual_seed(5)
-
-    def inputs():
-        ids = torch.stack([torch.randperm(num_experts, generator=g)[:k] for _ in range(rows)])
-        return torch.randn((rows, h), generator=g).bfloat16(), ids, torch.rand((rows, k), generator=g)
-
-    x, ids, weights = (t.cuda() for t in inputs())
-    logits = torch.zeros((rows, num_experts), device="cuda")
-
-    def model():
-        hidden = x * 2
-        routed = experts(hidden, StandardTopKOutput(weights * 1, ids + 0, logits))
-        return routed + 1
-
-    graph, output = _capture(model)
-    assert len(graph._break_fns) == 1
-    for _ in range(3):
-        new_x, new_ids, new_weights = inputs()
-        x.copy_(new_x)
-        ids.copy_(new_ids)
-        weights.copy_(new_weights)
-        _replay(graph)
-        assert torch.equal(output, model())
 
 
 def test_offloaded_modules_onload_in_breaks_and_replay_the_eager_bits():

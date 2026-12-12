@@ -366,28 +366,8 @@ class Envs:
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE = EnvStr("")
 
     # ===================================================================
-    # Experimental MiMo GPTQ INT3 CPU experts (no expert engine)
+    # MiMo
     # ===================================================================
-    # The trusted export-manifest SHA256 of a mimo-hybrid-gptq-v1 checkpoint, from its verification receipt. Setting
-    # it is the opt-in; a checkpoint that declares the format is refused without it.
-    SGLANG_GPTQ_INT3_MANIFEST_SHA256 = EnvStr(None)
-    # Adapted experts kept in host memory per MoE layer (about 14.7 MB each for MiMo V2.6 Pro).
-    SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER = EnvInt(64)
-    # CPU expert worker threads, including the calling thread.
-    SGLANG_GPTQ_INT3_THREADS = EnvInt(16)
-    # Cores for those workers in order, as a cpulist ("1-27,28-51"). The first entry is worker 0's, the calling
-    # scheduler thread: it is held there while a call runs and has its own affinity between calls. Keep that core in
-    # the server's CPU mask, or the thread moves twice per call. Empty: unpinned. It must name at least
-    # SGLANG_GPTQ_INT3_THREADS cores.
-    SGLANG_GPTQ_INT3_CORES = EnvStr("")
-    # Threads that read, verify and adapt missing experts.
-    SGLANG_GPTQ_INT3_LOAD_THREADS = EnvInt(16)
-    # Background threads that check every expert file once at startup (SHA and policy), so a decode-time miss
-    # takes the validated fast path instead of hashing. 0: files are checked on their first miss.
-    SGLANG_GPTQ_INT3_VERIFY_THREADS = EnvInt(4)
-    # That startup pass keeps the experts it checks in each layer's free slots, so the first requests find most of
-    # their experts resident. The slots' memory is committed during startup instead of as requests arrive.
-    SGLANG_ENABLE_GPTQ_INT3_PRELOAD = EnvBool(False)
     # MiMo's input embedding table stays in host memory (1.75 GiB of VRAM on V2.6 Pro) and a forward gathers its rows
     # there, for a card the dense weights do not fit. Needs CUDA graphs off: the gather leaves the device.
     SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING = EnvBool(False)

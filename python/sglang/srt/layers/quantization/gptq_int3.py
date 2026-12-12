@@ -34,8 +34,8 @@ def streams_gptq_int3_experts(quant_config: Any, prefix: str) -> bool:
     """Whether the MoE layer whose experts module is at ``prefix`` serves its GPTQ INT3 experts through the engine.
 
     True when streaming is on, ``quant_config`` is an FP8 config whose loader set ``is_gptq_int3_experts``, and the
-    module is a MiMo V2.6 target MoE layer (layers 1.., not the MTP draft). The MiMo model asks this to choose between
-    the engine and the separate ``GptqInt3CpuExperts`` path.
+    module is a MiMo V2.6 target MoE layer (layers 1.., not the MTP draft). The MiMo model refuses an INT3 target
+    layer for which this is False: the engine is the only path for its experts.
     """
     from sglang.srt.layers.moe.expert_engine.profiles.mimo_v26 import MimoV26Profile
     from sglang.srt.layers.quantization.fp8 import Fp8Config
@@ -124,7 +124,7 @@ class GptqInt3MoEMethod(FusedMoEMethodBase):
         if not (self.streamed and stream_config().enabled):
             raise NotImplementedError(
                 "GPTQ INT3 FusedMoE experts are served only by the expert engine; "
-                "with streaming off MiMo builds GptqInt3CpuExperts instead"
+                "set SGLANG_EXPERT_STREAM_ENABLE=1"
             )
         layer.int3_num_experts = num_experts
         layer.int3_hidden = hidden_size

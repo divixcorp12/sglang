@@ -6,15 +6,11 @@ not a Python replacement of the kernel. Optional GPTQ_INT3_REAL_ROOT reads one s
 
 import ctypes as C
 import hashlib
-import itertools
 import json
 import os
 import subprocess
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,7 +19,6 @@ import torch
 from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (
     SLAB_NAMES,
     ExportedExperts,
-    GptqInt3CpuTrait,
     load_exported_expert,
     prepare_expert,
     prepare_projection,
@@ -130,41 +125,6 @@ def canonical_decode(t):
     ).half()
 
 
-def stand_in_runtime(*, slots, forward, load_into, record_loads=lambda count, seconds: None):
-    """GptqInt3Runtime's surface as a layer cache uses it, around a stand-in kernel ``forward(x, slot_ids, w, out)``.
-
-    As the native call does, the stand-in reads a call's late slots only once the call's ticket has landed."""
-    gate = threading.Condition()
-    landed = [0]
-
-    def land(ticket):
-        with gate:
-            landed[0] = ticket
-            gate.notify_all()
-
-    def call(hidden, intermediate, capacity, limit, ptrs, sizes, x, slot_ids, w, out, late, ticket):
-        if late.numel():
-            with gate:
-                assert gate.wait_for(lambda: landed[0] == ticket, timeout=60)
-        forward(x, slot_ids, w, out)
-
-    return SimpleNamespace(
-        experts_per_layer=slots,
-        caches={},
-        max_rows=4096,
-        max_routes=8,
-        native=SimpleNamespace(forward=call, land=land),
-        reader=SimpleNamespace(load_into=load_into),
-        pool=ThreadPoolExecutor(max_workers=4),
-        no_late=torch.empty(0, dtype=torch.uint8),
-        next_ticket=itertools.count(1).__next__,
-        record_loads=record_loads,
-        record_forward=lambda rows, experts, seconds: None,
-        record_layer=lambda rows, entered, copied, computed, left: None,
-    )
-
-
-
 def test_adapter_preserves_every_code_and_scale_bit():
     t, w = projection(256, 256, 4)
     p = prepare_projection(t)
@@ -181,34 +141,6 @@ def test_adapter_preserves_every_code_and_scale_bit():
         p.scales.view(torch.int16), t["scales"].t().contiguous().view(torch.int16)
     )
     assert p.scales.data_ptr() != t["scales"].data_ptr()
-
-
-def test_native_repack_equals_reference_adapter():
-    """The serving path's native plane repacking (GptqInt3Moe.adapt) must give the reference adapter's exact bytes."""
-    if not NATIVE:
-        pytest.skip("requires x86-64 Linux and a C++20 compiler")
-    from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
-
-    native = gptq_int3_moe_type()(1, torch.empty(0, dtype=torch.int32))
-    for n, k, seed in ((256, 384, 11), (384, 1024, 12)):
-        t, _ = projection(n, k, seed)
-        reference = prepare_projection(t)
-        repacked = prepare_projection(t, repack=native.adapt)
-        assert torch.equal(repacked.low2, reference.low2)
-        assert torch.equal(repacked.high1, reference.high1)
-        assert torch.equal(repacked.scales.view(torch.int16), reference.scales.view(torch.int16))
-
-    def off_boundary(q, low, high):
-        shifted = [torch.empty(p.numel() + 1, dtype=torch.uint8)[1:].view(p.shape) for p in (low, high)]
-        native.adapt(q, *shifted)
-        low.copy_(shifted[0])
-        high.copy_(shifted[1])
-
-    # Rows of whole cache lines whose planes start off a 64-byte boundary: the aligned stores must not be used.
-    t, _ = projection(384, 1024, 12)
-    reference, repacked = prepare_projection(t), prepare_projection(t, repack=off_boundary)
-    assert torch.equal(repacked.low2, reference.low2)
-    assert torch.equal(repacked.high1, reference.high1)
 
 
 def test_format_is_explicit_and_its_class_trait_keeps_slab_lifetimes():
@@ -329,71 +261,6 @@ def test_export_reader_binds_manifest_payload_and_owner(tmp_path, bad):
             )
 
 
-@pytest.mark.parametrize("workers", [0, 2])
-def test_slot_load_fast_path_writes_load_bytes_and_still_refuses_a_swapped_file(tmp_path, workers):
-    """A validated file's reload repacks straight into a cache slot while it reads, skipping the SHA and checks: it must
-    write exactly load()'s planes, and a same-size file swapped in afterwards must still be hashed and refused. Expert 0
-    is reloaded after expert 1 went through the reload's buffer, and without workers a reload reads a band of codes,
-    repacks it and reads the next: a band repacked before it is read repacks expert 1's. With workers, ranges of a
-    band's rows are written by different threads and the planes must be whole on return. The two files keep their
-    tensors at different offsets, and a reload must take its own file's."""
-    if not NATIVE:
-        pytest.skip("requires x86-64 Linux and a C++20 compiler")
-    from safetensors.torch import save
-
-    from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
-
-    # Expert 1's gate and up codes are 32 groups, which a reload reads and repacks in two bands.
-    experts = [fixture()[0], [projection(n, k, s)[0] for n, k, s in ((128, 1024, 4), (128, 1024, 5), (1024, 128, 6))]]
-    files = {}
-    for expert, canonical in enumerate(experts):
-        prefix = f"model.layers.1.mlp.experts.{expert}."
-        raw = save(
-            {
-                prefix + n + "." + f: t
-                for n, p in zip(("gate_proj", "up_proj", "down_proj"), canonical)
-                for f, t in p.items()
-            },
-            # The export's headers differ in length too: a tensor is not at the same offset in every file.
-            metadata={"pad": "x" * (8 * expert)},
-        )
-        relative = f"experts/layer-01/expert-{expert:03d}/weights.safetensors"
-        target = tmp_path / relative
-        target.parent.mkdir(parents=True)
-        target.write_bytes(raw)
-        files[relative] = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-    manifest = {
-        "status": "completed",
-        "format": "mimo-hybrid-gptq-v1",
-        "expert_policy": {"quant_method": "gptq", "bits": 3, "group_size": 128, "sym": True, "desc_act": False},
-        "files": files,
-    }
-    encoded = json.dumps(manifest).encode()
-    (tmp_path / "export-manifest.json").write_bytes(encoded)
-    native = gptq_int3_moe_type()(1, torch.empty(0, dtype=torch.int32))
-    reader = ExportedExperts(
-        tmp_path,
-        expected_manifest_sha256=hashlib.sha256(encoded).hexdigest(),
-        repack=native.adapt,
-        reload=native.reload,
-        repack_workers=workers,
-    )
-    references = [prepare_expert(*(prepare_projection(p) for p in canonical)) for canonical in experts]
-    for expert in (0, 0, 1, 1, 0):  # An expert's first read takes load(), a later one the validated fast path.
-        reference = references[expert]
-        planes = {name: torch.full(reference[name].shape, 0x55, dtype=reference[name].dtype) for name in SLAB_NAMES}
-        reader.load_into(1, expert, planes)
-        for name in SLAB_NAMES:
-            expected = reference[name].reshape(-1).view(torch.uint8)
-            assert torch.equal(planes[name].reshape(-1).view(torch.uint8), expected), (expert, name)
-    assert native.reload_buffers() == 1  # the three reloads shared one buffer: each gave it back to the next
-    swapped = target.with_suffix(".new")
-    swapped.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
-    os.replace(swapped, target)
-    with pytest.raises(ValueError):
-        reader.load_into(1, 1, {name: torch.empty_like(references[1][name]) for name in SLAB_NAMES})
-
-
 def test_half_and_bestla_bits(native):
     half = np.empty(65536, dtype=np.uint16)
     native.half_roundtrip(half.ctypes.data)
@@ -491,145 +358,6 @@ def test_a_run_of_any_length_gives_each_row_the_bits_it_has_alone(native):
         status, error = invoke(native, slab, x[:run], slots[:run], weights[:run], batch)
         assert status == 0, error
         assert torch.equal(batch, alone[:run]), f"a run of {run} routes"
-
-
-
-def test_a_pinned_team_holds_its_caller_on_the_first_core_for_the_call_only():
-    """The calling thread runs its share of a pinned team's job on the team's first core. It must have its own affinity
-    back when the call returns: threads it starts later inherit that mask, and one left at a single core would confine
-    every loader and torch thread to it."""
-    if not NATIVE:
-        pytest.skip("requires x86-64 Linux and a C++20 compiler")
-    from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
-
-    allowed = os.sched_getaffinity(0)
-    if len(allowed) < 3:
-        pytest.skip("needs three CPUs")
-    away, *cores = sorted(allowed)[:3]
-    _, decoded, slab, x, slots, weights = fixture()
-    spec = GptqInt3CpuTrait(0).layer_spec(slab, 2)
-    native = gptq_int3_moe_type()(2, torch.tensor(cores, dtype=torch.int32))
-    out = torch.zeros((3, 256))
-    try:
-        # Leaves the thread on `away` and free to run anywhere: only the call can put it on the team's first core.
-        os.sched_setaffinity(0, {away})
-        os.sched_setaffinity(0, allowed)
-        native.forward(
-            spec.hidden,
-            spec.intermediate,
-            spec.capacity,
-            0.0,
-            torch.tensor([p for p, _ in spec.slabs], dtype=torch.int64),
-            torch.tensor([b for _, b in spec.slabs], dtype=torch.int64),
-            x,
-            slots,
-            weights,
-            out,
-            torch.empty(0, dtype=torch.uint8),
-            0,
-        )
-        cpu = C.CDLL(None).sched_getcpu()
-        assert os.sched_getaffinity(0) == allowed
-    finally:
-        os.sched_setaffinity(0, allowed)
-    assert cpu == cores[0]
-    torch.testing.assert_close(out, reference(decoded, x, slots, weights), atol=2e-6, rtol=0.003)
-
-
-def test_a_call_reads_a_late_slot_only_once_it_has_landed_and_gives_the_same_bits():
-    """A call admitted while an expert is still loading computes the other experts' routes first and reads the late
-    slot once its ticket has landed. Its output must be bit for bit the call's with every expert resident: what a
-    token decodes to may not depend on which experts were in the cache."""
-    if not NATIVE:
-        pytest.skip("requires x86-64 Linux and a C++20 compiler")
-    from sglang.kernels.ops.moe.gptq_int3_moe import gptq_int3_moe_type
-
-    def expert(seeds):
-        canonical = [projection(n, k, s)[0] for (n, k), s in zip(((128, 256), (128, 256), (256, 128)), seeds)]
-        return prepare_expert(*(prepare_projection(t) for t in canonical))
-
-    one, other = expert((1, 2, 3)), expert((4, 5, 6))
-    slab = {name: torch.stack((one[name], other[name])) for name in SLAB_NAMES}
-    spec = GptqInt3CpuTrait(0).layer_spec(slab, 2)
-    pointers = torch.tensor([p for p, _ in spec.slabs], dtype=torch.int64)
-    strides = torch.tensor([b for _, b in spec.slabs], dtype=torch.int64)
-    native = gptq_int3_moe_type()(3, torch.empty(0, dtype=torch.int32))
-    g = torch.Generator().manual_seed(9)
-    rows = 12
-    x = (torch.randn((rows, 256), generator=g) * 0.1).half()
-    weights = torch.rand((rows, 3), generator=g)
-    none_late, slot_one_late = torch.empty(0, dtype=torch.uint8), torch.tensor([0, 1], dtype=torch.uint8)
-
-    def run(slots, late, ticket):
-        out = torch.zeros((rows, 256))
-        native.forward(
-            spec.hidden, spec.intermediate, spec.capacity, 0.0, pointers, strides, x, slots, weights, out, late, ticket
-        )
-        return out
-
-    def fill(slot, planes):
-        for name in SLAB_NAMES:
-            slab[name][slot].copy_(planes[name])
-
-    # Rows that route to both slots in either order, and rows that only route to slot 0: nothing is late for those.
-    for ticket, slots in enumerate(
-        (torch.randint(-1, 2, (rows, 3), generator=g, dtype=torch.int32), torch.zeros((rows, 3), dtype=torch.int32)),
-        start=7,
-    ):
-        resident = run(slots, none_late, 0)
-        fill(1, one)  # what a slot holds before its expert is written: another expert's planes
-        if bool((slots == 1).any()):
-            assert not torch.equal(run(slots, none_late, 0), resident)
-
-        def land():
-            time.sleep(0.05)
-            fill(1, other)
-            native.land(ticket)
-
-        lander = threading.Thread(target=land)
-        lander.start()
-        staged = run(slots, slot_one_late, ticket)
-        lander.join()
-        assert torch.equal(staged, resident)
-
-
-def test_a_failed_load_fails_its_call_and_leaves_the_expert_out_of_the_cache(monkeypatch):
-    """A missing expert's load fails while its call is computing the resident ones. The call must end with the load's
-    error and the expert must not stay resident: its slot holds no expert, and a later call would sum garbage."""
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-
-    h, i, num_experts, slots, k = 256, 128, 40, 16, 8
-    broken = {5}
-
-    def load_into(layer, expert, planes):
-        if expert in broken:
-            raise OSError(f"expert {expert} cannot be read")
-        for plane in planes.values():
-            plane.fill_(expert)
-
-    def forward(x, slot_ids, w, out):
-        tag = experts.cache.slabs[SLAB_NAMES[0]][:, 0, 0].to(torch.float32)
-        out.copy_((w * (tag[slot_ids.long()] + 1)).sum(1, keepdim=True) * x.float())
-
-    runtime = stand_in_runtime(slots=slots, forward=forward, load_into=load_into)
-    monkeypatch.setattr(gptq_int3_moe, "gptq_int3_runtime", lambda config: runtime)
-    experts = gptq_int3_moe.GptqInt3CpuExperts(
-        config=None, layer_id=1, num_experts=num_experts, top_k=k, hidden_size=h, intermediate_size=i
-    )
-    cache = experts.cache
-    ids = torch.arange(k).reshape(1, k)
-    weights = torch.full((1, k), 0.125)
-    x = torch.ones((1, h))
-    with pytest.raises(OSError, match="expert 5"):
-        experts(x, SimpleNamespace(topk_ids=ids, topk_weights=weights))
-    assert set(cache.slot_of) == set(range(k)) - broken
-    assert int(cache.lookup[5]) == -1 and not bool(cache.late.any())
-    assert len(cache.free) == slots - (k - 1)
-
-    broken.clear()
-    out = experts(x, SimpleNamespace(topk_ids=ids, topk_weights=weights))
-    torch.testing.assert_close(out, 0.125 * (ids + 1).sum() * x)
-
 
 
 @pytest.mark.parametrize(
@@ -753,211 +481,6 @@ def test_actual_exported_expert(native, owner):
             )
         )
     )
-
-
-def test_model_layer_cpu_experts_on_real_export(monkeypatch):
-    """The model's MoE stand-in (verified reader, LRU slots, JIT FFI Team) against the independent decoder.
-
-    Eight slots serve four rows of eight distinct real experts each: the batch runs as four expert groups and each row
-    alone as one call evicting the previous row's experts; a slot mix-up, a stale lookup, a lost partial sum or a
-    skipped padding route changes the sum.
-    """
-    path = os.environ.get("GPTQ_INT3_REAL_ROOT")
-    if not path or not NATIVE:
-        pytest.skip("set GPTQ_INT3_REAL_ROOT on x86-64 Linux for the model-layer path")
-    from types import SimpleNamespace
-
-    from safetensors.torch import load_file
-
-    from sglang.srt.environ import envs
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-
-    monkeypatch.setattr(gptq_int3_moe, "_RUNTIME", None)
-    config = SimpleNamespace(
-        name_or_path=path,
-        experimental_quantization=dict(
-            format="mimo-hybrid-gptq-v1",
-            routed_experts=dict(quant_method="gptq", bits=3, group_size=128, sym=True, desc_act=False),
-        ),
-    )
-    layer = 32
-    ids = torch.arange(32, dtype=torch.int64).reshape(4, 8) * 9 % 288
-    ids[2, 5] = -1
-    weights = torch.rand((4, 8), generator=torch.Generator().manual_seed(7)) / 4
-    with (
-        envs.SGLANG_GPTQ_INT3_MANIFEST_SHA256.override(
-            "7b1445ed9cd90d94cfc98e3cde385c618d4a133dc8adcd0cf031f890aa6b5c65"
-        ),
-        envs.SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER.override(8),
-        envs.SGLANG_GPTQ_INT3_THREADS.override(8),
-        envs.SGLANG_GPTQ_INT3_LOAD_THREADS.override(4),
-        envs.SGLANG_GPTQ_INT3_VERIFY_THREADS.override(0),
-    ):
-        experts = gptq_int3_moe.GptqInt3CpuExperts(
-            config=config, layer_id=layer, num_experts=288, top_k=8, hidden_size=6144, intermediate_size=2048
-        )
-    assert experts.rows_per_call == 1
-    # A reload buffer per loader thread from the start: a buffer made once memory is full gets no 2 MiB pages.
-    assert experts.runtime.native.reload_buffers() == 4
-    x = (torch.randn(4, 6144, generator=torch.Generator().manual_seed(3)) * 0.02).half().float()
-    topk = SimpleNamespace(topk_ids=ids, topk_weights=weights)
-    first = experts(x, topk)
-    second = experts(x, topk)
-    assert torch.equal(first, second)
-
-    expected = torch.zeros_like(first)
-    for t in range(4):
-        for r in range(8):
-            e = int(ids[t, r])
-            if e < 0:
-                continue
-            tensor = load_file(f"{path}/experts/layer-{layer:02d}/expert-{e:03d}/weights.safetensors")
-            decoded = [
-                canonical_decode({k.split(f".{n}.")[1]: v for k, v in tensor.items() if f".{n}." in k})
-                for n in ("gate_proj", "up_proj", "down_proj")
-            ]
-            one = reference(decoded, x[t : t + 1].half(), torch.zeros((1, 1), dtype=torch.int32), weights[t : t + 1, r : r + 1])
-            expected[t] += one[0]
-    rel = torch.linalg.vector_norm(first - expected) / torch.linalg.vector_norm(expected)
-    assert rel < 0.002, float(rel)
-    rows = torch.cat([experts(x[t : t + 1], SimpleNamespace(topk_ids=ids[t : t + 1], topk_weights=weights[t : t + 1]))
-                      for t in range(4)])
-    torch.testing.assert_close(rows, first, rtol=1e-5, atol=1e-6)
-    assert experts.runtime.native.reload_buffers() == 4  # the reloads above fitted the reserved ones
-    print(json.dumps(dict(model_layer=layer, relative_l2=float(rel), loads=experts.runtime.loads)))
-
-
-def test_a_batch_over_more_experts_than_slots_loads_each_expert_once(monkeypatch):
-    """A prefill-sized batch routing to more experts than the layer's slots: every needed expert is read once per batch,
-    not once per row chunk, and the output is the routed sum, bitwise the same whatever an earlier batch left resident."""
-    from types import SimpleNamespace
-
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-
-    h, i, num_experts, slots, k, rows = 256, 128, 40, 16, 8, 50
-    loads = []
-
-    def load_into(layer, expert, planes):
-        # The expert's id is written into its slot, where the stand-in kernel reads it back.
-        for plane in planes.values():
-            plane.fill_(expert)
-
-    def forward(x, slot_ids, w, out):
-        assert x.shape[0] <= experts.rows_per_group_call or x.shape[0] <= experts.rows_per_call
-        tag = experts.cache.slabs[SLAB_NAMES[0]][:, 0, 0].to(torch.float32)
-        valid = slot_ids >= 0
-        scale = torch.where(valid, w * (tag[slot_ids.clamp(min=0).long()] + 1), torch.zeros_like(w))
-        out.copy_(scale.sum(1, keepdim=True) * x.float())
-
-    shapes = gptq_int3_moe._slab_shapes(h, i)
-    runtime = stand_in_runtime(
-        slots=slots, forward=forward, load_into=load_into, record_loads=lambda count, seconds: loads.append(count)
-    )
-    monkeypatch.setattr(gptq_int3_moe, "gptq_int3_runtime", lambda config: runtime)
-    experts = gptq_int3_moe.GptqInt3CpuExperts(
-        config=None, layer_id=1, num_experts=num_experts, top_k=k, hidden_size=h, intermediate_size=i
-    )
-    assert experts.rows_per_call == slots // k
-    experts.rows_per_group_call = 7  # several calls per group
-
-    g = torch.Generator().manual_seed(11)
-    ids = torch.stack([torch.randperm(num_experts, generator=g)[:k] for _ in range(rows)])
-    ids[3, 2] = -1
-    ids[9] = -1  # a padding row
-    weights = torch.rand((rows, k), generator=g)
-    x = torch.randn((rows, h), generator=g).half().float()
-    topk = SimpleNamespace(topk_ids=ids, topk_weights=weights)
-    expected = (torch.where(ids >= 0, weights * (ids + 1), torch.zeros_like(weights)).sum(1, keepdim=True)) * x
-    needed = ids[ids >= 0].unique().numel()
-
-    first = experts(x, topk)
-    assert sum(loads) == needed
-    torch.testing.assert_close(first, expected)
-    loads.clear()
-    second = experts(x, topk)
-    assert sum(loads) < needed  # what the first batch left resident is reused
-    assert torch.equal(second, first)  # whatever was resident
-    # A call within one native call keeps the row path.
-    small = SimpleNamespace(topk_ids=ids[:2], topk_weights=weights[:2])
-    torch.testing.assert_close(experts(x[:2], small), expected[:2])
-
-
-def test_the_startup_pass_fills_free_slots_and_never_evicts(monkeypatch):
-    """An expert the startup pass offered is served from its slot without a load; an offer for a resident expert or a
-    full layer changes nothing, so the pass cannot displace what a request loaded."""
-    from types import SimpleNamespace
-
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-
-    h, i, num_experts, slots, k = 256, 128, 40, 16, 8
-    loaded = []
-
-    def load_into(layer, expert, planes):
-        loaded.append(expert)
-        for plane in planes.values():
-            plane.fill_(expert)
-
-    def forward(x, slot_ids, w, out):
-        # Each slot holds its expert's id, as load_into and the offered rows write it.
-        tag = experts.cache.slabs[SLAB_NAMES[0]][:, 0, 0].to(torch.float32)
-        out.copy_((w * (tag[slot_ids.long()] + 1)).sum(1, keepdim=True) * x.float())
-
-    runtime = stand_in_runtime(slots=slots, forward=forward, load_into=load_into)
-    monkeypatch.setattr(gptq_int3_moe, "gptq_int3_runtime", lambda config: runtime)
-    experts = gptq_int3_moe.GptqInt3CpuExperts(
-        config=None, layer_id=1, num_experts=num_experts, top_k=k, hidden_size=h, intermediate_size=i
-    )
-    cache = experts.cache
-    assert runtime.caches[1] is cache
-
-    def row(expert):
-        return {
-            name: torch.full(shape, expert, dtype=dtype)
-            for name, (shape, dtype) in gptq_int3_moe._slab_shapes(h, i).items()
-        }
-
-    # A request's experts first: 20..27 are loaded, not offered.
-    ids = torch.arange(20, 28).reshape(1, k)
-    weights = torch.full((1, k), 0.125)
-    x = torch.ones((1, h))
-    experts(x, SimpleNamespace(topk_ids=ids, topk_weights=weights))
-    assert sorted(loaded) == list(range(20, 28))
-    assert not cache.offer(20, row(20))  # resident already
-    assert [cache.offer(e, row(e)) for e in range(12)] == [True] * 8 + [False] * 4  # 8 free slots, then full
-    assert set(cache.slot_of) == set(range(20, 28)) | set(range(8))
-
-    loaded.clear()
-    mixed = torch.tensor([[0, 1, 2, 3, 20, 21, 22, 23]])
-    out = experts(x, SimpleNamespace(topk_ids=mixed, topk_weights=weights))
-    assert loaded == []  # offered and loaded experts alike are resident
-    torch.testing.assert_close(out, 0.125 * (mixed + 1).sum() * x)
-
-
-def test_the_startup_pass_fills_every_layers_slots_at_the_same_pace():
-    """The startup pass offers the layers' experts in turn, so their slots fill, and commit their memory, at the same
-    pace: a layer filled on its own takes one stretch of the box's memory whole, a slow stretch included."""
-    from types import SimpleNamespace
-
-    from sglang.srt.layers.moe.cpu_experts import gptq_int3_moe
-
-    layers, experts = (1, 2, 3), range(5)
-    offered = []
-    runtime = SimpleNamespace(
-        reader=SimpleNamespace(
-            files={f"experts/layer-{layer:02d}/expert-{e:03d}/weights.safetensors" for layer in layers for e in experts},
-            load=lambda layer, expert: None,
-        ),
-        preload=True,
-        caches={
-            layer: SimpleNamespace(offer=lambda expert, row, layer=layer: offered.append(layer) or True)
-            for layer in layers
-        },
-    )
-    gptq_int3_moe.GptqInt3Runtime._verify_all(runtime, 1)
-    assert len(offered) == len(layers) * len(experts)
-    for end in range(1, len(offered) + 1):
-        counts = [offered[:end].count(layer) for layer in layers]
-        assert max(counts) - min(counts) <= 1, offered
 
 
 def test_native_sanitizers(tmp_path):

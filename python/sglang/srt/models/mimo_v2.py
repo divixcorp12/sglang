@@ -480,10 +480,11 @@ def _routed_expert_path(
     """How a MoE layer's routed experts (the module at ``prefix``) are served.
 
     "gptq_int3_engine": the GPTQ INT3 export's experts on the expert engine (a FusedMoE with GptqInt3MoEMethod).
-    "gptq_int3_cpu": the INT3 export with the engine off, on the separate GptqInt3CpuExperts path.
     "fused_moe": every other checkpoint, the quant config's FusedMoE.
+    An INT3 export's target layer that the engine does not stream is refused: nothing else serves its experts.
     """
-    from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
+    from sglang.srt.layers.moe.expert_engine.formats.gptq_int3_declared import (
+        HYBRID_FORMAT,
         declares_gptq_int3_experts,
     )
     from sglang.srt.layers.quantization.gptq_int3 import streams_gptq_int3_experts
@@ -492,7 +493,11 @@ def _routed_expert_path(
         return "fused_moe"
     if streams_gptq_int3_experts(quant_config, prefix):
         return "gptq_int3_engine"
-    return "gptq_int3_cpu"
+    raise ValueError(
+        f"{prefix}: the checkpoint's {HYBRID_FORMAT} GPTQ INT3 routed experts are served only by the expert engine; "
+        "set SGLANG_EXPERT_STREAM_ENABLE=1 and launch with the GPTQ INT3 engine settings that "
+        "`python benchmarks/mimo_int3/recipe.py` prints"
+    )
 
 
 def _routed_experts(
@@ -501,24 +506,8 @@ def _routed_experts(
     layer_id: int,
     quant_config: Optional[QuantizationConfig],
     prefix: str,
-    gptq_int3_cpu: bool,
 ) -> nn.Module:
-    """The layer's routed experts: the quant config's FusedMoE, or the experimental GPTQ INT3 CPU experts."""
-    if gptq_int3_cpu:
-        from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import GptqInt3CpuExperts
-
-        if get_parallel().tp_size != 1 or get_exec().moe.ep_num_redundant_experts:
-            raise ValueError(
-                "GPTQ INT3 CPU experts serve tensor parallel size 1 without redundant experts"
-            )
-        return GptqInt3CpuExperts(
-            config=config,
-            layer_id=layer_id,
-            num_experts=config.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
-        )
+    """The layer's routed experts: the quant config's FusedMoE."""
     experts_type = get_moe_impl_class(quant_config)
     return experts_type(
         num_experts=config.n_routed_experts + get_exec().moe.ep_num_redundant_experts,
@@ -593,13 +582,11 @@ class MiMoV2MoE(nn.Module):
         self.routed_expert_path = _routed_expert_path(
             config=config, quant_config=quant_config, prefix=experts_prefix, is_nextn=is_nextn
         )
-        self.gptq_int3_cpu = self.routed_expert_path == "gptq_int3_cpu"
         self.experts = _routed_experts(
             config=config,
             layer_id=self.layer_id,
             quant_config=quant_config,
             prefix=experts_prefix,
-            gptq_int3_cpu=self.gptq_int3_cpu,
         )
 
         # Streamed experts (MXFP4, or INT3 on the engine) take slot ids from the engine's gather,
@@ -629,7 +616,7 @@ class MiMoV2MoE(nn.Module):
             # and requires the output format to be standard. We use quant_config to determine the output format.
             output_format=(
                 TopKOutputFormat.STANDARD
-                if quant_config is None or self.streams_experts or self.gptq_int3_cpu
+                if quant_config is None or self.streams_experts
                 else None
             ),
         )
@@ -1457,8 +1444,8 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         # None unless streamed routed experts (MXFP4 or GPTQ INT3) can be skipped; see Source.init_new.
         self.skip_checkpoint_weight = self._streamed_expert_skip_hook()
         # The hybrid GPTQ INT3 export keeps its unchanged tensors under nonexpert/; its experts are read per layer
-        # by GptqInt3CpuExperts or the expert engine, so the loader never opens their 19,872 files.
-        from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
+        # by the expert engine, so the loader never opens their 19,872 files.
+        from sglang.srt.layers.moe.expert_engine.formats.gptq_int3_declared import (
             declares_gptq_int3_experts,
         )
 

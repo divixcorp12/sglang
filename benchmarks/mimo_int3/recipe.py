@@ -1,17 +1,14 @@
 """The MiMo-V2.6-Pro REAP288 W3 decode recipe: routed experts in GPTQ INT3 on the CPU, everything else on the GPU.
 
-This is the launch of server run s1eaglebandtask at 3f95b2627d (2026-12-03): mean decode 237.8 ms/token over ten
+It started as the launch of server run s1eaglebandtask at 3f95b2627d (2026-12-03): mean decode 237.8 ms/token over ten
 32-token prompts, first prompt 17.9 s, peak VRAM 24,900 MiB. Until now it lived only in two scratch scripts on divix01
 (`/mnt/nvme4/mimo-reap/int3-perf-v1/serve_decode.sh` and `run_config.sh`); every later MiMo measurement starts here.
 The handoff `docs/superpowers/handoffs/2026-12-09-mimo-dsv41-perf-port-and-toggle-names.md` says what DSV4.1 work
 can carry over and what each step needs.
 
-Two arms, measured on the same box until cutover (F214). The separate arm (`base_env`, `ServerArgs()`) keeps the INT3
-experts off the expert-stream engine: they have their own per-layer cache and loader
-(`layers/moe/cpu_experts/gptq_int3_moe.py`), configured by the `SGLANG_GPTQ_INT3_*` names below; with
-`breakable_graph=True` it is the 204.9 ms/token baseline. The engine arm (`engine_env`, `ServerArgs(engine=True)`)
-serves them through the engine on DSV4.1's route: a DIRECT GPU hot cache, CPU INT3 experts for its misses and row
-images mirrored on two drives.
+Since cutover (F214) the expert-stream engine is the only path for the INT3 experts, on DSV4.1's route: a DIRECT GPU
+hot cache, CPU INT3 experts for its misses and row images mirrored on two drives. The pre-engine path (its own
+per-layer cache, 204.9 ms/token with the breakable decode graph) is gone; the numbers above are that path's.
 """
 
 from __future__ import annotations
@@ -21,7 +18,7 @@ import json
 import msgspec
 
 MODEL_PATH = "/mnt/nvme2/mimo-autoround-candidates/mimo-v26-pro-reap288-w3-rtn-experimental-v1"
-# The export's manifest; the INT3 loader refuses an export whose manifest hashes to anything else.
+# The export's manifest; the engine refuses an export whose manifest hashes to anything else.
 MANIFEST_SHA256 = "7b1445ed9cd90d94cfc98e3cde385c618d4a133dc8adcd0cf031f890aa6b5c65"
 PYTHON = "/data/models/slang/.venv-upstream/bin/python"
 GPU_LOCK = "/data/models/slang/nvfp4-work/cc-gpu.lock"
@@ -29,40 +26,25 @@ GPU_LOCK = "/data/models/slang/nvfp4-work/cc-gpu.lock"
 TMPDIR = "/mnt/nvme1/pytest_scratch"
 PORT = 30218
 
-# Socket 0's cooler has failed, so the server and its expert team run on socket 1 only. 52-55 and 108-111 stay free
-# for NVMe interrupts, and the export is read from NVMe on every expert load.
-SERVER_CORES = "28-51,84-107"
-INT3_CORES = "28-51"
-INT3_THREADS = 24
-# 240 of a layer's 288 experts resident: 16,560 slots, about 243 GiB. A replay of the run's routes gave 4,099 decode
-# loads at 240 and 1,401 at 270 (ten slots per layer cost 9.5 GiB).
-EXPERTS_PER_LAYER = 240
-LOAD_THREADS = 16
-VERIFY_THREADS = 16
-# The slots do not fit one node's memory; all on node 1 would be ~4% faster per call if they did.
-NUMA = ("numactl", "--interleave=0,1")
-# The cgroup cap the runs used for the server unit.
-MEMORY_MAX = "270G"
 # The card less the 6 GiB runtime reserve other users' jobs keep (performance-v1/GPU_HOLD.json).
 VRAM_LIMIT_MIB = 26463
 
 CONTEXT_LENGTH = 4096
-MEM_FRACTION_STATIC = 0.88
 MAX_TOTAL_TOKENS = 8192
 # EAGLE on the export's three MTP layers: three steps is the most it holds, and it accepts 3.56 of 4 tokens a step.
 SPEC_STEPS = 3
 
 
-# ---- The engine arm --------------------------------------------------------------------------------------------
+# ---- The expert engine -----------------------------------------------------------------------------------------
 # Its settings are benchmarks/dsv41_baseline/arm_env.py's format-generic ones (base_env, dspark_env's verify keys);
 # the DSV4-only ones stay out: DSpark, Engram, layer-major prefill, RAM prefetch and its margin floors, mirror caps,
 # the EXL3 two-stage CPU spans and the EXL3 kernel's own pin switch.
 ROW_IMAGE_ROOTS = "/mnt/nvme0/mimo_int3:/mnt/nvme2/mimo_int3"
 # arm_env's node-0 layout (socket 0's cooler was fixed 2026-12-10): the server on 0-5 and siblings, the RAM-miss thread
 # busy-polling 26, 16 CPU expert workers a node (ThreadingConfig derives their cores).
-ENGINE_SERVER_CORES = "0-5,56-61"
-ENGINE_SPIN_CORE = 26
-ENGINE_CPU_EXPERTS_THREADS = 16
+SERVER_CORES = "0-5,56-61"
+SPIN_CORE = 26
+CPU_EXPERTS_THREADS = 16
 CUDA_HOME = "/usr/local/cuda-13.2"
 # The CPU INT3 kernel is compiled into the expert-stream host module, which builds with GCC 15 only.
 GCC15_CXX = "/opt/rh/gcc-toolset-15/root/usr/bin/g++"
@@ -77,8 +59,8 @@ GATHER_ROWS = (SPEC_STEPS + 1) * 8
 # so the gate's minimum; the CPU takes the other lanes.
 GRAPH_GATHER_VICTIM_LANES = 1
 
-# VRAM, provisional until the first engine launch measures it: the card's 32,607 MiB less a 512 MiB margin, the separate
-# arm's graph-build peak (25,566 MiB, run g3graph), the gather staging and CUDA_MODULE_LOADING=EAGER's ~1 GiB (measured
+# VRAM, provisional until the first engine launch measures it: the card's 32,607 MiB less a 512 MiB margin, the
+# pre-engine INT3 path's graph-build peak (25,566 MiB, run g3graph), the gather staging and CUDA_MODULE_LOADING=EAGER's ~1 GiB (measured
 # on DSV4.1, arm_env.MEM_FRACTION_STATIC) leaves 5,055 MiB: 5 slots a layer, 4,852 MiB.
 CARD_MIB = 32607
 VRAM_MARGIN_MIB = 512
@@ -91,10 +73,10 @@ HOT_SLOTS_PER_LAYER = (
     // (MOE_LAYERS * INT3_ROW_BYTES)
 )
 HOT_GPU_MB = -(-HOT_SLOTS_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
-# The hot cache is allocated before the KV pool is sized from what the fraction leaves. The separate launch had 8.62 GiB
+# The hot cache is allocated before the KV pool is sized from what the fraction leaves. The pre-engine launch had 8.62 GiB
 # free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; less the hot cache, staging and EAGER,
 # 2,501 MiB remain, so the reserve (1 - fraction) x card must stay under ~1.2 GiB for the pool to keep its size.
-ENGINE_MEM_FRACTION_STATIC = 0.97
+MEM_FRACTION_STATIC = 0.97
 
 # Pinned host RAM: 90 rows a layer on each node, 180 of a layer's 288 experts, 174,658 MiB (170.6 GiB of the experts'
 # 272.9). The box had 314 GiB, 243 GiB available on 2026-12-11; this leaves ~72 GiB before the server's own host memory
@@ -105,7 +87,6 @@ PINNED_HOST_MB = 2 * PINNED_NODE_MB
 PINNED_HOST_NUMA_MB = f"0:{PINNED_NODE_MB},1:{PINNED_NODE_MB}"
 
 
-
 def base_env() -> dict[str, str]:
     """The server's environment beyond PYTHONPATH, which names the tree under test."""
     return {
@@ -113,26 +94,7 @@ def base_env() -> dict[str, str]:
         "TMPDIR": TMPDIR,
         "OMP_NUM_THREADS": "8",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-        "SGLANG_GPTQ_INT3_MANIFEST_SHA256": MANIFEST_SHA256,
-        "SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER": str(EXPERTS_PER_LAYER),
-        "SGLANG_GPTQ_INT3_THREADS": str(INT3_THREADS),
-        "SGLANG_GPTQ_INT3_CORES": INT3_CORES,
-        "SGLANG_GPTQ_INT3_LOAD_THREADS": str(LOAD_THREADS),
-        "SGLANG_GPTQ_INT3_VERIFY_THREADS": str(VERIFY_THREADS),
-        # Fill the slots at startup with the experts the verification pass reads anyway.
-        "SGLANG_ENABLE_GPTQ_INT3_PRELOAD": "1",
         # The input embedding table in host RAM; needs CUDA graphs off.
-        "SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING": "1",
-    }
-
-
-def engine_env() -> dict[str, str]:
-    """The engine arm's environment beyond PYTHONPATH: base_env's model-level settings, none of its SGLANG_GPTQ_INT3_*
-    (which configure the separate path), and the expert-stream engine."""
-    separate = base_env()
-    shared = ("HF_HUB_OFFLINE", "TMPDIR", "OMP_NUM_THREADS", "PYTORCH_CUDA_ALLOC_CONF")
-    return {
-        **{name: separate[name] for name in shared},
         "SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING": "1",
         "CUDA_HOME": CUDA_HOME,
         "CXX": GCC15_CXX,
@@ -165,11 +127,11 @@ def engine_env() -> dict[str, str]:
         "SGLANG_EXPERT_STREAM_RAM_MISS_TIMEOUT_MS": "2000",
         "SGLANG_EXPERT_STREAM_COPY_MODE": "copy_engine",
         "SGLANG_EXPERT_STREAM_ENABLE_SM_SMALL_COPIES": "1",
-        # Needs --expert-distribution-recorder-mode (ServerArgs(engine=True) passes per_pass).
+        # Needs --expert-distribution-recorder-mode (ServerArgs passes per_pass).
         "SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE": "1",
-        "SGLANG_EXPERT_STREAM_NUMA_CORES": f"0:ram={ENGINE_SPIN_CORE}",
+        "SGLANG_EXPERT_STREAM_NUMA_CORES": f"0:ram={SPIN_CORE}",
         "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS": "1",
-        "SGLANG_EXPERT_STREAM_CPU_EXPERTS_THREADS": str(ENGINE_CPU_EXPERTS_THREADS),
+        "SGLANG_EXPERT_STREAM_CPU_EXPERTS_THREADS": str(CPU_EXPERTS_THREADS),
         # The graphed EAGLE verify: a lane per route, the first GRAPH_GATHER_VICTIM_LANES VRAM victims, the rest CPU lanes.
         "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES": str(GRAPH_GATHER_VICTIM_LANES),
         "SGLANG_RAGGED_VERIFY_MODE": "static",
@@ -181,12 +143,6 @@ def engine_env() -> dict[str, str]:
 class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     port: int = PORT
     host: str = "127.0.0.1"
-    # Decode in the breakable CUDA graph at batch size 1, the CPU expert call and the host embedding gather as its
-    # eager breaks; prefill stays eager (--disable-cuda-graph still sets it, the decode flag wins for decode).
-    breakable_graph: bool = False
-    # The engine arm (engine_env): always the breakable decode graph, whose copy wait runs the CPU experts, with
-    # per-pass route recording for the dynamic hot cache and ENGINE_MEM_FRACTION_STATIC.
-    engine: bool = False
 
     def argv(self, *, python: str = PYTHON) -> list[str]:
         """`sglang.launch_server` with the measured flags."""
@@ -223,7 +179,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--offload-prefetch-step",
             "2",
             "--mem-fraction-static",
-            str(ENGINE_MEM_FRACTION_STATIC if self.engine else MEM_FRACTION_STATIC),
+            str(MEM_FRACTION_STATIC),
             "--context-length",
             str(CONTEXT_LENGTH),
             "--max-running-requests",
@@ -243,34 +199,30 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "1",
             "--speculative-num-draft-tokens",
             str(SPEC_STEPS + 1),
-            *(
-                [
-                    "--cuda-graph-backend-decode",
-                    "breakable",
-                    "--cuda-graph-bs-decode",
-                    "1",
-                    "--cuda-graph-max-bs-decode",
-                    "1",
-                ]
-                if self.breakable_graph or self.engine
-                else []
-            ),
-            *(["--expert-distribution-recorder-mode", "per_pass"] if self.engine else []),
+            # Decode in the breakable CUDA graph at batch size 1, whose copy wait runs the CPU experts; prefill stays
+            # eager (--disable-cuda-graph still sets it, the decode flag wins for decode).
+            "--cuda-graph-backend-decode",
+            "breakable",
+            "--cuda-graph-bs-decode",
+            "1",
+            "--cuda-graph-max-bs-decode",
+            "1",
+            # Per-pass route recording for the dynamic hot cache.
+            "--expert-distribution-recorder-mode",
+            "per_pass",
         ]
 
     def command(self, *, python: str = PYTHON) -> list[str]:
-        """argv under the GPU lock, the memory policy and the server's cores."""
-        if self.engine:
-            # No interleave: the pinned tier binds each node's share itself (PINNED_HOST_NUMA_MB), as arm_env's arms do.
-            return ["flock", GPU_LOCK, "taskset", "-c", ENGINE_SERVER_CORES, *self.argv(python=python)]
-        return ["flock", GPU_LOCK, *NUMA, "taskset", "-c", SERVER_CORES, *self.argv(python=python)]
+        """argv under the GPU lock on the server's cores. No interleave: the pinned tier binds each node's share
+        itself (PINNED_HOST_NUMA_MB), as arm_env's arms do."""
+        return ["flock", GPU_LOCK, "taskset", "-c", SERVER_CORES, *self.argv(python=python)]
 
 
 if __name__ == "__main__":
     import shlex
     import sys
 
-    # `recipe.py engine` prints the engine arm's launch; no argument, the separate arm's.
-    engine = sys.argv[1:] == ["engine"]
-    env = engine_env() if engine else base_env()
-    print(" ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()), shlex.join(ServerArgs(engine=engine).command()))
+    # Prints the launch. `engine`, which selected the engine arm before cutover, is still accepted and changes nothing.
+    if sys.argv[1:] not in ([], ["engine"]):
+        sys.exit(f"usage: {sys.argv[0]} [engine]")
+    print(" ".join(f"{k}={shlex.quote(v)}" for k, v in base_env().items()), shlex.join(ServerArgs().command()))

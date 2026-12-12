@@ -323,6 +323,20 @@ def test_every_set_removed_name_is_listed_at_once():
     assert """SGLANG_EXPERT_STREAM_TRACE='{"draft_trigger": {"forward_us": <value>}}'""" in message
 
 
+def test_a_launch_of_the_removed_gptq_int3_path_is_refused_pointing_at_the_engine():
+    """MiMo's separate INT3 path left with F214: its manifest pin moves to the engine's, and its tuning names, which the
+    engine has no equivalent for, are refused with the launch that replaces them rather than silently ignored."""
+    old = {"SGLANG_GPTQ_INT3_MANIFEST_SHA256": "ab", **{name: "1" for name in rem.GPTQ_INT3_PATH_ENV}}
+    with pytest.raises(rem.RemovedEnvError) as error:
+        rem.check_removed_env(old)
+    message = str(error.value)
+    assert f"{len(old)} removed" in message
+    assert "SGLANG_GPTQ_INT3_MANIFEST_SHA256 -> SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256" in message
+    assert message.count("benchmarks/mimo_int3/recipe.py") == len(rem.GPTQ_INT3_PATH_ENV)
+    assert rem.translate_env(old, lambda cpu: 0) == {"SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256": "ab"}
+
+
+
 def test_a_vendored_name_the_engine_set_is_not_refused_but_any_other_still_is():
     """exl3/ext.py sets EXL3_MOE_CPU_PIN for the vendored kernel and lists it in the marker env; a child that inherits
     it must start, while the same name set by a launch script (no marker) or a name the marker does not list is refused."""

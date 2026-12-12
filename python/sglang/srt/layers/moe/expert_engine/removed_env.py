@@ -1,4 +1,5 @@
-"""Env names the expert-engine rename removed, and the startup check that refuses a stale script.
+"""Env names the expert-engine rename and MiMo's GPTQ INT3 cutover removed, and the startup check that refuses a
+stale script.
 
 The names are not aliased (``docs/hx/F145-env-merge-table.draft.md``, "Removed-name table"): setting one fails startup
 with the name that replaces it, so a launch script cannot quietly lose its settings. ``check_removed_env`` must run
@@ -59,6 +60,19 @@ ISA_CAP_NOTE = (
 )
 ISA_REPORT_NOTE = "the CPU kernel's ISA tier is compile-time now, the JIT host -march (SGLANG_JIT_HOST_MARCH)"
 ALWAYS_ON_NOTE = "always on now (lease PDL: on when the GPU supports it, sm_90+); unset it"
+GPTQ_INT3_PATH_NOTE = (
+    "MiMo's GPTQ INT3 experts run only on the expert engine, whose own SGLANG_EXPERT_STREAM_* settings size and "
+    "place its CPU experts; unset it and launch as `python benchmarks/mimo_int3/recipe.py` prints"
+)
+# The separate GPTQ INT3 path's tuning names; the engine's settings cover their jobs, but not name for name.
+GPTQ_INT3_PATH_ENV = (
+    "SGLANG_GPTQ_INT3_EXPERTS_PER_LAYER",
+    "SGLANG_GPTQ_INT3_THREADS",
+    "SGLANG_GPTQ_INT3_CORES",
+    "SGLANG_GPTQ_INT3_LOAD_THREADS",
+    "SGLANG_GPTQ_INT3_VERIFY_THREADS",
+    "SGLANG_ENABLE_GPTQ_INT3_PRELOAD",
+)
 
 # A group env is one JSON object decoded into the config struct at this path; its members are keyed by their field
 # path below it.
@@ -248,6 +262,9 @@ REMOVED_ENV: dict[str, Replacement] = {
     "SGLANG_TEST_DSV41_RAM_MISS_FAULT": _R("SGLANG_TEST_EXPERT_STREAM_RAM_MISS_FAULT", "copy.ram_miss_fault"),
     "SGLANG_DSV41_DISABLE_DSPARK_DRAFT_GRAPH": _R("SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH", "draft.disable_graph"),
     "SGLANG_DSV41_DRAFT_TOP_PROB_LOG_PATH": _R("SGLANG_EXPERT_STREAM_TRACE", "trace.draft_top_prob_path"),
+    # MiMo's separate GPTQ INT3 CPU path, whose experts the engine serves now (F214).
+    "SGLANG_GPTQ_INT3_MANIFEST_SHA256": _R("SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256", "tiers.expert_manifest_sha256"),
+    **{name: _R(NO_REPLACEMENT, "", GPTQ_INT3_PATH_NOTE) for name in GPTQ_INT3_PATH_ENV},
 }
 
 
