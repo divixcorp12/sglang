@@ -94,10 +94,10 @@ def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fracti
     assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
     assert ns.expert_distribution_recorder_mode == "per_pass"
     assert float(ns.mem_fraction_static) == recipe.ENGINE_MEM_FRACTION_STATIC
-    assert int(ns.offload_num_in_group) == recipe.ENGINE_OFFLOAD_NUM_IN_GROUP
-    # Only the fraction and the o_proj share differ from the separate breakable launch.
+    # Only the fraction differs from the separate breakable launch; o_proj stays 3 layers in 5 in host RAM.
     differ = [i for i, (a, b) in enumerate(zip(engine, separate)) if a != b]
-    assert [separate[i - 1] for i in differ] == ["--offload-num-in-group", "--mem-fraction-static"]
+    assert [separate[i - 1] for i in differ] == ["--mem-fraction-static"]
+    assert int(ns.offload_num_in_group) == 3
     assert engine[len(separate) :] == ["--expert-distribution-recorder-mode", "per_pass"]
 
 
@@ -111,19 +111,19 @@ def test_the_engine_arm_names_no_separate_path_setting():
 def test_the_engine_budgets_hold_the_direct_floor_inside_the_card_and_the_ram():
     routes = (recipe.SPEC_STEPS + 1) * recipe.TOP_K
     assert 1 <= recipe.GRAPH_GATHER_VICTIM_LANES < routes
-    # gptq_int3_fused_moe_for refuses DIRECT with fewer slots than a token's routes (run e2 died on 5).
-    assert recipe.HOT_SLOTS_PER_LAYER >= max(recipe.TOP_K, 2 * recipe.GRAPH_GATHER_VICTIM_LANES)
-    slot_mib = recipe.INT3_ROW_BYTES / 2**20
-    assert recipe.HOT_GPU_MB >= recipe.HOT_SLOTS_PER_LAYER * recipe.MOE_LAYERS * slot_mib
-    # The 14 more o_proj in host RAM are the engine arm's extra layer of every 5, over 70 layers.
-    assert recipe.ENGINE_OPROJ_FREED_MIB == 70 // 5 * (recipe.ENGINE_OFFLOAD_NUM_IN_GROUP - 3) * 192
-    used = recipe.ENGINE_NON_HOT_PEAK_MIB - recipe.ENGINE_OPROJ_FREED_MIB + recipe.HOT_GPU_MB
-    assert used <= recipe.CARD_MIB - recipe.VRAM_MARGIN_MIB
-    # A node homes every other expert of a layer.
+    # The residency's DIRECT floor (_init_insert_direct); the in-graph MoE needs no top_k slots under spill.
+    assert recipe.HOT_SLOTS_PER_LAYER >= 2 * recipe.GRAPH_GATHER_VICTIM_LANES
+    slot_layer_mib = recipe.MOE_LAYERS * recipe.INT3_ROW_BYTES / 2**20
+    assert recipe.HOT_GPU_MB >= recipe.HOT_SLOTS_PER_LAYER * slot_layer_mib
+    # The memory a capture starts with, from run e2's, must hold the capture run e3 ran out in and the margin.
+    hot_freed = (recipe.E2_HOT_SLOTS_PER_LAYER - recipe.HOT_SLOTS_PER_LAYER) * slot_layer_mib
+    assert recipe.E2_CAPTURE_FREE_MIB + hot_freed >= recipe.CAPTURE_MIN_MIB + recipe.VRAM_MARGIN_MIB
+    # A node homes every other expert of a layer, and both nodes pin the same share.
     assert recipe.PINNED_ROWS_PER_NODE_PER_LAYER <= recipe.EXPERTS_PER_MOE_LAYER // 2
-    assert recipe.PINNED_HOST_MB == sum(int(part.split(":")[1]) for part in recipe.PINNED_HOST_NUMA_MB.split(","))
-    # 243 GiB were available on 2026-12-11; keep at least 40 GiB of it beside the server's other host memory.
-    assert recipe.PINNED_HOST_MB <= (243 - 40 - 20) * 1024
+    assert recipe.PINNED_HOST_NUMA_MB == f"0:{recipe.PINNED_HOST_MB // 2},1:{recipe.PINNED_HOST_MB // 2}"
+    # The owner's cap (2026-12-12): about 150 GB pinned; 183 GB took ~15 min to pin.
+    assert 148e9 <= recipe.PINNED_HOST_MB * 2**20 <= 152e9
+
 
 
 def test_the_engine_server_stays_on_node_0_off_the_free_cores_and_the_ram_thread():

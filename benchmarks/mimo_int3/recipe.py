@@ -75,27 +75,26 @@ EXPERTS_PER_MOE_LAYER = 288
 # so the gate's minimum; the CPU takes the other lanes.
 GRAPH_GATHER_VICTIM_LANES = 1
 
-# VRAM. DIRECT's floor is a resident slot per route of a token, top_k a layer (gptq_int3_fused_moe_for refuses fewer):
-# 8 slots, 7,763 MiB. Run e2 (2026-12-11, 5 slots, o_proj of 3 layers in 5 in host RAM) peaked at 31,314 MiB in graph
-# capture, 26,462 without its hot cache; 8 slots fit the card less a 512 MiB margin only with 4 of every 5 o_proj in
-# host RAM, 14 more at 201.3 MB (192 MiB) each (the offloader's memory_allocated steps).
-CARD_MIB = 32607
-VRAM_MARGIN_MIB = 512
-ENGINE_NON_HOT_PEAK_MIB = 26462
-ENGINE_OFFLOAD_NUM_IN_GROUP = 4
-ENGINE_OPROJ_FREED_MIB = 14 * 192
+# VRAM, provisional until an engine launch completes graph capture. The KV pool is pinned (--max-total-tokens), so a
+# hot slot a layer (970 MiB) comes out of the memory left for the capture. Run e2 (2026-12-11; 5 slots, o_proj of 3
+# layers in 5 in host RAM) began capturing the verify graph with 0.75 GiB (768 MiB) free. Run e3 (2026-12-12; 8 slots,
+# 4 in 5) began with 809 MiB and ran out mid-capture asking 192 MiB with 181 free: a capture takes at least 820 MiB.
 TOP_K = 8
-HOT_SLOTS_PER_LAYER = TOP_K
+VRAM_MARGIN_MIB = 512
+E2_HOT_SLOTS_PER_LAYER = 5
+E2_CAPTURE_FREE_MIB = 768
+CAPTURE_MIN_MIB = 820
+# 5 slots leave e2's 768 MiB, short of the capture and the margin; 4 leave 1,738 MiB, ~400 MiB above both.
+HOT_SLOTS_PER_LAYER = 4
 HOT_GPU_MB = -(-HOT_SLOTS_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
 # The hot cache is allocated before the KV pool is sized from what the fraction leaves. The separate launch had 8.62 GiB
 # free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; the reserve (1 - fraction) x card must
 # stay under ~1.2 GiB for the pool to keep its size. Run e2 kept it at this fraction.
 ENGINE_MEM_FRACTION_STATIC = 0.97
 
-# Pinned host RAM: 90 rows a layer on each node, 180 of a layer's 288 experts, 174,658 MiB (170.6 GiB of the experts'
-# 272.9). The box had 314 GiB, 243 GiB available on 2026-12-11; this leaves ~72 GiB before the server's own host memory
-# (host embedding, offloaded o_proj, Python), so ~50 GiB if that is ~20 GiB (an estimate, not measured).
-PINNED_ROWS_PER_NODE_PER_LAYER = 90
+# Pinned host RAM: 74 rows a layer on each node, 148 of a layer's 288 experts, 143,608 MiB (150.6 GB). The owner capped
+# it near 150 GB (2026-12-12): pinning 183 GB slowed to ~1.5 GB/min once both nodes ran low, a ~15 min startup.
+PINNED_ROWS_PER_NODE_PER_LAYER = 74
 PINNED_NODE_MB = -(-PINNED_ROWS_PER_NODE_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
 PINNED_HOST_MB = 2 * PINNED_NODE_MB
 PINNED_HOST_NUMA_MB = f"0:{PINNED_NODE_MB},1:{PINNED_NODE_MB}"
@@ -133,7 +132,7 @@ def engine_env() -> dict[str, str]:
         "CUDA_HOME": CUDA_HOME,
         "CXX": GCC15_CXX,
         "SGLANG_EXL3_CPU_CXX": GCC15_CXX,
-        # The copy engine refuses to start without it (arm_env); its ~1 GiB is in HOT_GPU_MB's derivation.
+        # The copy engine refuses to start without it (arm_env); its ~1 GiB is in run e2's measured free memory.
         "CUDA_MODULE_LOADING": "EAGER",
         "SGLANG_EXPERT_STREAM_ENABLE": "1",
         "SGLANG_EXPERT_STREAM_EXPERT_DIR": MODEL_PATH,
@@ -181,7 +180,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     # eager breaks; prefill stays eager (--disable-cuda-graph still sets it, the decode flag wins for decode).
     breakable_graph: bool = False
     # The engine arm (engine_env): always the breakable decode graph, whose copy wait runs the CPU experts, with
-    # per-pass route recording for the dynamic hot cache, ENGINE_MEM_FRACTION_STATIC and ENGINE_OFFLOAD_NUM_IN_GROUP.
+    # per-pass route recording for the dynamic hot cache and ENGINE_MEM_FRACTION_STATIC.
     engine: bool = False
 
     def argv(self, *, python: str = PYTHON) -> list[str]:
@@ -215,7 +214,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--offload-group-size",
             "5",
             "--offload-num-in-group",
-            str(ENGINE_OFFLOAD_NUM_IN_GROUP if self.engine else 3),
+            "3",
             "--offload-prefetch-step",
             "2",
             "--mem-fraction-static",
