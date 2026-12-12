@@ -102,6 +102,20 @@ def test_a_format_resolves_from_its_quantization_config():
     assert format_for_quantization_config(None) is None
 
 
+def test_gptq_int3_resolves_from_the_loaders_fp8_flag_or_a_declaring_config():
+    """The INT3 export's quant method is fp8, which names no format; only the declaration says the experts are INT3."""
+    from sglang.srt.layers.moe.expert_engine.formats.gptq_int3 import GptqInt3ExpertFormat
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+    fp8 = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    assert format_for_quantization_config(fp8) is None
+    fp8.is_gptq_int3_experts = True
+    assert format_for_quantization_config(fp8) is GptqInt3ExpertFormat
+    declaring = {"quantization_config": {"quant_method": "fp8"}, "experimental_quantization": {"format": "mimo-hybrid-gptq-v1"}}
+    assert format_for_quantization_config(declaring) is GptqInt3ExpertFormat
+    assert format_for_quantization_config({"quant_method": "fp8", "format": "mimo-hybrid-gptq-v1"}) is None
+
+
 def test_a_format_resolves_from_a_quant_method_by_its_declared_name():
     assert format_for_quant_method(Exl3MoEMethod(EXL3_CONFIG, streamed=True)) is Exl3ExpertFormat
 

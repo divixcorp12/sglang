@@ -32,11 +32,14 @@ from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (
     GptqInt3CpuTrait,
 )
 from sglang.srt.layers.moe.cpu_experts.threading_config import parse_cpu_list
+from sglang.srt.layers.moe.expert_engine.formats.gptq_int3_declared import (  # noqa: F401 (re-exported until cutover)
+    HYBRID_FORMAT,
+    declares_gptq_int3_experts,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph
 
 logger = logging.getLogger(__name__)
 
-HYBRID_FORMAT = "mimo-hybrid-gptq-v1"
 # The export's routed-expert block (config.json "experimental_quantization") in the reader's POLICY terms.
 _DECLARED_POLICY = {"quant_method": "gptq", "bits": 3, "group_size": 128, "sym": True, "desc_act": False}
 # A load summary is logged after this many expert reads; arbitrary.
@@ -48,12 +51,6 @@ _LOG_EVERY_CALLS = 690
 _DECODE_ROWS = 8
 # The native job refuses a call whose float scratch exceeds 512 MiB (kernel.cpp, GptqInt3CpuKernel::prepare).
 _SCRATCH_FLOATS = 512 * 1024 * 1024 // 4
-
-
-def declares_gptq_int3_experts(config: Any) -> bool:
-    """Whether a model config declares the hybrid GPTQ INT3 export (routed experts INT3, the rest unchanged)."""
-    declared = getattr(config, "experimental_quantization", None)
-    return isinstance(declared, dict) and declared.get("format") == HYBRID_FORMAT
 
 
 def _slab_shapes(hidden: int, intermediate: int) -> dict[str, tuple[tuple[int, int], torch.dtype]]:
