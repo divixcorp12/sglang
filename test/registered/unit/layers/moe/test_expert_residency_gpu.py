@@ -2218,6 +2218,21 @@ class TestInsertOnMissDirect(unittest.TestCase):
             self.assertFalse(bool(updater.victim_valid[:, 1:].any()))
             self.assertTrue(bool(updater.victim_valid[:, 0].all()))
 
+    def test_spill_refuses_a_layer_below_twice_its_victim_lanes(self):
+        """GPTQ INT3's in-graph MoE builds with fewer slots than top_k under spill (gptq_int3_fused_moe_for) on this
+        floor alone: a live victim lane needs a slot no route of the forward reads, so one slot for a lane is refused."""
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS.override(True), envs.SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES.override(
+            1
+        ), self.assertRaisesRegex(ValueError, "budget provides 1 resident slots; required capacity is 2"):
+            # Two slots for each of the first two layers, one left for the third.
+            _manager(
+                _model(), gpu=True, seed_scale=(0, 0, 0), graph_gather_batch_size=2,
+                budget_bytes=56 * (2 * LAYERS - 1), **DIRECT,
+            )
+
+
     def test_victimless_lanes_take_the_idle_destination_in_both_paths(self):
         """Two misses, one victim: lane 0 is live at the victim, lanes 1-3 are not and get (slot_dump, -1), the marker
         the post spills to the CPU; their routes remap past every slot column. The torch chain and the fused (wide)

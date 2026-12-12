@@ -176,7 +176,8 @@ def gptq_int3_graph_tokens(*, routes: int, top_k: int) -> int:
 
 def gptq_int3_fused_moe_for(layer, streamer) -> GptqInt3FusedMoE:
     """The layer's in-graph INT3 MoE, built on first use (a warmup forward, before capture), with
-    ``exl3_fused_moe_for``'s checks of the hot cache. ``forget_graph_path_state`` drops it."""
+    ``exl3_fused_moe_for``'s checks of the hot cache but its DIRECT top_k floor. ``forget_graph_path_state`` drops
+    it."""
     fused = getattr(layer, "_gptq_int3_fused_moe", None)
     if fused is None:
         cache = streamer.hot_cache
@@ -185,9 +186,12 @@ def gptq_int3_fused_moe_for(layer, streamer) -> GptqInt3FusedMoE:
         tokens = gptq_int3_graph_tokens(routes=rows, top_k=top_k)
         updater = getattr(cache, "device_residency", None)
         direct = getattr(updater, "insert_direct", False) and streamer.row_backend.leased
-        if direct and cache.capacity < top_k:
+        # DIRECT needs no top_k slots: a live victim lane takes a slot no route reads (the residency keeps capacity
+        # >= 2 x victim lanes), and every other miss is a CPU lane remapped to slot_dump, which the kernel skips.
+        if direct and cache.scratch_rows:
             raise ValueError(
-                f"GPTQ INT3 DIRECT needs at least top_k resident slots per token ({cache.capacity} < {top_k})"
+                f"GPTQ INT3 DIRECT needs a hot cache without scratch rows, not {cache.scratch_rows}: forced CPU "
+                "routes remap to slot_dump, past the last hot slot, and a scratch row would be a slot the kernel reads"
             )
         if not direct and cache.scratch_rows < rows:
             raise ValueError(f"GPTQ INT3 in-graph MoE needs a scratch row per route ({cache.scratch_rows} < {rows})")
