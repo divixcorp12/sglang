@@ -2,6 +2,7 @@
 passes the launch gate as GPTQ INT3."""
 
 import argparse
+import math
 import os
 
 import pytest
@@ -94,9 +95,12 @@ def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fracti
     assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
     assert ns.expert_distribution_recorder_mode == "per_pass"
     assert float(ns.mem_fraction_static) == recipe.ENGINE_MEM_FRACTION_STATIC
-    # Only the fraction differs from the separate breakable launch; o_proj stays 3 layers in 5 in host RAM.
+    # Only the fraction and the prefill chunk differ from the separate breakable launch, whose chunk stays the context;
+    # o_proj stays 3 layers in 5 in host RAM.
     differ = [i for i, (a, b) in enumerate(zip(engine, separate)) if a != b]
-    assert [separate[i - 1] for i in differ] == ["--mem-fraction-static"]
+    assert [separate[i - 1] for i in differ] == ["--mem-fraction-static", "--chunked-prefill-size", "--max-prefill-tokens"]
+    assert int(ns.chunked_prefill_size) == int(ns.max_prefill_tokens) == recipe.ENGINE_PREFILL_CHUNK == 2048
+    assert separate[separate.index("--chunked-prefill-size") + 1] == str(recipe.CONTEXT_LENGTH)
     assert int(ns.offload_num_in_group) == 3
     assert engine[len(separate) :] == ["--expert-distribution-recorder-mode", "per_pass"]
 
@@ -115,15 +119,38 @@ def test_the_engine_budgets_hold_the_direct_floor_inside_the_card_and_the_ram():
     assert recipe.HOT_SLOTS_PER_LAYER >= 2 * recipe.GRAPH_GATHER_VICTIM_LANES
     slot_layer_mib = recipe.MOE_LAYERS * recipe.INT3_ROW_BYTES / 2**20
     assert recipe.HOT_GPU_MB >= recipe.HOT_SLOTS_PER_LAYER * slot_layer_mib
-    # The memory a capture starts with, from run e2's, must hold the capture run e3 ran out in and the margin.
-    hot_freed = (recipe.E2_HOT_SLOTS_PER_LAYER - recipe.HOT_SLOTS_PER_LAYER) * slot_layer_mib
-    assert recipe.E2_CAPTURE_FREE_MIB + hot_freed >= recipe.CAPTURE_MIN_MIB + recipe.VRAM_MARGIN_MIB
     # A node homes every other expert of a layer, and both nodes pin the same share.
     assert recipe.PINNED_ROWS_PER_NODE_PER_LAYER <= recipe.EXPERTS_PER_MOE_LAYER // 2
     assert recipe.PINNED_HOST_NUMA_MB == f"0:{recipe.PINNED_HOST_MB // 2},1:{recipe.PINNED_HOST_MB // 2}"
     # The owner's cap (2026-12-12): about 150 GB pinned; 183 GB took ~15 min to pin.
     assert 148e9 <= recipe.PINNED_HOST_MB * 2**20 <= 152e9
 
+
+def test_the_eager_staging_the_budget_counts_is_the_one_attach_allocates():
+    """The recipe's staging is the INT3 format's max_gather_rows rows of its six planes, preallocated by the format."""
+    from sglang.srt.layers.moe.expert_engine.formats import get_format
+    from sglang.srt.layers.moe.gptq_int3_fused_moe import gptq_int3_slab_shapes
+
+    int3 = get_format("gptq_int3")
+    assert int3.preallocate_eager_staging and recipe.EAGER_STAGING_ROWS == int3.max_gather_rows
+    # MiMo's hidden 6144 and expert intermediate 2048 give the recipe's row.
+    row_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in gptq_int3_slab_shapes(6144, 2048).values())
+    assert row_bytes == recipe.INT3_ROW_BYTES and recipe.EAGER_STAGING_MIB == 450
+
+
+def test_the_engine_arm_keeps_the_margin_after_capture_with_the_staging_counted():
+    """The staging (450 MiB) now comes out of what capture leaves; the 2,048-token chunk's smaller SWA pool (630 MiB)
+    pays for it. From e4's 840 MiB after capture: 840 + 630 - 450 = 1,020 MiB, about 1 GiB, above the margin."""
+    slot_layer_mib = recipe.MOE_LAYERS * recipe.INT3_ROW_BYTES / 2**20
+    # MiMo: 60 of 70 layers are SWA; each EAGLE step is one MTP layer, also SWA.
+    assert recipe.SWA_TOKEN_BYTES == 322_560 and recipe.ENGINE_SWA_FREED_MIB == 630
+    extra = recipe.ENGINE_SWA_FREED_MIB - recipe.EAGER_STAGING_MIB
+    # Run e2's model: the memory a capture starts with must hold the capture run e3 ran out in and the margin.
+    e2_freed = (recipe.E2_HOT_SLOTS_PER_LAYER - recipe.HOT_SLOTS_PER_LAYER) * slot_layer_mib
+    assert recipe.E2_CAPTURE_FREE_MIB + e2_freed + extra >= recipe.CAPTURE_MIN_MIB + recipe.VRAM_MARGIN_MIB
+    # Run e4's measurement: what its capture left must hold the margin.
+    e4_freed = (recipe.E4_HOT_SLOTS_PER_LAYER - recipe.HOT_SLOTS_PER_LAYER) * slot_layer_mib
+    assert recipe.E4_AFTER_CAPTURE_FREE_MIB + e4_freed + extra == 1020 >= recipe.VRAM_MARGIN_MIB
 
 
 def test_the_engine_server_stays_on_node_0_off_the_free_cores_and_the_ram_thread():

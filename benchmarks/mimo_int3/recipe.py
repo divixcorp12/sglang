@@ -84,9 +84,24 @@ VRAM_MARGIN_MIB = 512
 E2_HOT_SLOTS_PER_LAYER = 5
 E2_CAPTURE_FREE_MIB = 768
 CAPTURE_MIN_MIB = 820
-# 5 slots leave e2's 768 MiB, short of the capture and the margin; 4 leave 1,738 MiB, ~400 MiB above both.
+# 5 slots leave e2's 768 MiB, short of the capture and the margin; 4 leave 1,738 MiB before the eager staging below.
+# Run e4 (2026-12-12; 4 slots, 3 in 5) began capturing with 1.84 GiB (1,884 MiB), took 1.02 GiB, left 0.82 GiB (840 MiB).
 HOT_SLOTS_PER_LAYER = 4
 HOT_GPU_MB = -(-HOT_SLOTS_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
+E4_HOT_SLOTS_PER_LAYER = 4
+E4_AFTER_CAPTURE_FREE_MIB = 840
+# INT3's eager staging, max_gather_rows rows, is allocated as the layers attach, before the KV pool is sized; e4 took it
+# lazily at its first prefill and ran out of memory. The pool does not shrink for it (--max-total-tokens pins 8,192 full
+# tokens, the request cap 4,742 SWA tokens, both below what memory allows), so it comes out of the free memory.
+EAGER_STAGING_ROWS = 32
+EAGER_STAGING_MIB = EAGER_STAGING_ROWS * INT3_ROW_BYTES // 2**20
+# To make room the engine arm prefills in 2,048-token chunks (owner, 2026-12-12); prompts longer than a chunk take more.
+# Its SWA pool is the request cap (one request, one chunk in flight), so each token of chunk dropped frees a token in
+# the target's 60 SWA layers and in the three MTP drafts' one each (8 KV heads, K 192 + V 128 dims, BF16).
+ENGINE_PREFILL_CHUNK = 2048
+E4_PREFILL_CHUNK = CONTEXT_LENGTH
+SWA_TOKEN_BYTES = (60 + 3) * 8 * (192 + 128) * 2
+ENGINE_SWA_FREED_MIB = (E4_PREFILL_CHUNK - ENGINE_PREFILL_CHUNK) * SWA_TOKEN_BYTES // 2**20
 # The hot cache is allocated before the KV pool is sized from what the fraction leaves. The separate launch had 8.62 GiB
 # free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; the reserve (1 - fraction) x card must
 # stay under ~1.2 GiB for the pool to keep its size. Run e2 kept it at this fraction.
@@ -224,9 +239,9 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--max-running-requests",
             "1",
             "--chunked-prefill-size",
-            str(CONTEXT_LENGTH),
+            str(ENGINE_PREFILL_CHUNK if self.engine else CONTEXT_LENGTH),
             "--max-prefill-tokens",
-            str(CONTEXT_LENGTH),
+            str(ENGINE_PREFILL_CHUNK if self.engine else CONTEXT_LENGTH),
             "--max-total-tokens",
             str(MAX_TOTAL_TOKENS),
             "--speculative-algorithm",

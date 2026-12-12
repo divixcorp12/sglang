@@ -160,6 +160,7 @@ class Exl3ExpertFormat:
     supports_dead_rows = True
     graph_source_kind = "pinned_tier"
     max_gather_rows: Optional[int] = EXL3_MAX_GATHER_ROWS
+    preallocate_eager_staging = False
     names = EXL3_STREAMED_NAMES
 
     def __init__(

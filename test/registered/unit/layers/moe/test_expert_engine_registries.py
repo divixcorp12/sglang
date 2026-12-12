@@ -156,6 +156,27 @@ def test_capabilities_of_the_gptq_int3_format():
     assert isinstance(fmt.cpu_trait(source="target"), GptqInt3CpuTrait)
 
 
+def test_the_eager_staging_padding_never_exceeds_a_formats_max_gather_rows():
+    """A deduplicated eager gather pads its staging to NO_DEDUP_LIMIT (64) rows, capped at the format's
+    max_gather_rows: padding INT3's 32-row cap to 64 doubled its staging to ~900 MiB and a served prefill ran out of
+    memory. EXL3 (cap 64) and the uncapped formats keep 64."""
+    from sglang.srt.layers.moe.expert_stream import padded_gather_rows
+
+    assert set(registered_formats()) == {"gptq_int3", "exl3", "nvfp4", "mxfp4"}
+    padded = {name: padded_gather_rows(get_format(name).max_gather_rows) for name in registered_formats()}
+    assert padded == {"gptq_int3": 32, "exl3": 64, "nvfp4": 64, "mxfp4": 64}
+
+
+def test_only_gptq_int3_preallocates_its_eager_staging():
+    """INT3's staging is allocated at attach, before the KV pool is sized; every other format keeps lazy staging, so
+    the DSV4.1 (EXL3) startup and KV pool do not change. A format that preallocates needs a cap to size it by."""
+    wants = {name: get_format(name).preallocate_eager_staging for name in registered_formats()}
+    assert wants == {"gptq_int3": True, "exl3": False, "nvfp4": False, "mxfp4": False}
+    assert all(get_format(name).max_gather_rows for name, wanted in wants.items() if wanted)
+
+
+
+
 # ---- profile registry ----
 
 

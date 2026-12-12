@@ -292,6 +292,7 @@ class Nvfp4ExpertFormat:
     requires_swiglu_limit = False
     graph_source_kind = "pinned_tier"
     max_gather_rows: Optional[int] = None
+    preallocate_eager_staging = False
     inclusive_pinned_tier = False
     names = NVFP4_STREAMED_NAMES
 

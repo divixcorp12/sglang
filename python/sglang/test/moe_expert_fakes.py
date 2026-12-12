@@ -112,8 +112,10 @@ class SpecOnlyFormat:
         tier_options: Optional[Mapping[str, object]] = None,
         max_gather_rows: Optional[int] = None,
         inclusive_pinned_tier: bool = False,
+        preallocate_eager_staging: bool = False,
     ):
         self.reference = dict(reference)
+        self.preallocate_eager_staging = preallocate_eager_staging
         # The transfer executor's bundle is six row copies, as the streamer's tensor count used to decide.
         self.supports_transfer_executor = len(self.reference) == 6
         self._tier_options = dict(tier_options or {})

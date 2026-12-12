@@ -1180,6 +1180,14 @@ def _staging_buffer(
     return buffer[:rows]
 
 
+def padded_gather_rows(max_gather_rows: int | None) -> int:
+    """Rows a deduplicated eager gather pads its staging to: ``NO_DEDUP_LIMIT``, capped at a format's ``max_gather_rows``.
+
+    No eager gather of a capped format stages more than its cap, so a floor above it only takes VRAM.
+    """
+    return _NO_DEDUP_LIMIT if max_gather_rows is None else min(_NO_DEDUP_LIMIT, max_gather_rows)
+
+
 def _pinned_staging_buffer(
     name: str,
     rows: int,
@@ -1918,7 +1926,7 @@ class ExpertStreamer:
         )
         dma_rows = None
         copy_engine_bytes = 0
-        capacity = max(row_count, _NO_DEDUP_LIMIT)
+        capacity = self._eager_capacity(row_count)
         sources = {name: self.source(name) for name in self.tensor_names}
         host_sources = {
             name: source
@@ -1968,6 +1976,28 @@ class ExpertStreamer:
         cap = self.format.max_gather_rows
         return self.num_experts if cap is None else min(self.num_experts, cap)
 
+    def _eager_capacity(self, row_count: int) -> int:
+        """Rows an eager gather of ``row_count`` experts stages, deduplicated padding included."""
+        return max(row_count, padded_gather_rows(self.format.max_gather_rows))
+
+
+    def preallocate_eager_staging(self, device: torch.device) -> None:
+        """Allocate the shared eager staging at the most rows any eager gather of this layer requests.
+
+        Run before the KV pool is sized, so memory profiling counts it and no eager gather allocates staging later.
+        """
+        cap = self.format.max_gather_rows
+        if cap is None:
+            raise ValueError(
+                f"expert format {self.format.key!r} has no max_gather_rows, so its eager staging has no "
+                "largest size to preallocate"
+            )
+        rows = max(padded_gather_rows(cap), self._staging_floor_rows())
+        for name in self.tensor_names:
+            spec = self.spec(name)
+            _staging_buffer(name, 0, rows, spec.row_shape, spec.dtype, device)
+
+
     def _gather_cached(
         self,
         source_ids: torch.Tensor,
@@ -1984,7 +2014,7 @@ class ExpertStreamer:
 
         Leading-dimension rule, shared by every eager gather: when ``should_dedup``
         applies, rows are assembled into the first ``row_count`` rows of each staging
-        buffer and the padded view of ``max(row_count, NO_DEDUP_LIMIT)`` rows is
+        buffer and the padded view of ``_eager_capacity(row_count)`` rows is
         returned, because a deduplicated gather has a different expert count on
         almost every call and that made the fused-MoE kernel 4x slower. A forward
         without dedup has a constant count and returns ``row_count`` rows.
@@ -2058,7 +2088,7 @@ class ExpertStreamer:
             return slots[compact_ids.long()].reshape(topk_ids.shape).to(
                 topk_ids.dtype
             ), cache.tensors
-        capacity = max(row_count, _NO_DEDUP_LIMIT)
+        capacity = self._eager_capacity(row_count)
         kernel_rows = capacity if should_dedup(topk_ids) else row_count
         # Allocated at a whole layer's experts from the first gather: prefill chunks
         # climb to nearly all of them, and growing one step at a time left every
@@ -2187,14 +2217,14 @@ class ExpertStreamer:
 
         Returned tensors follow the leading-dimension rule of ``_gather_cached``.
         Pinned rows are copied straight into the one staging set of
-        ``max(rows, NO_DEDUP_LIMIT)`` rows by ``gather_rows``, which admits misses in
+        ``_eager_capacity(rows)`` rows by ``gather_rows``, which admits misses in
         chunks the tier can hold, so a format's ``max_gather_rows`` bounds this path's
         VRAM as it bounds ``_gather_cached``'s.
         """
         cache = self.pinned_host_cache
         assert cache is not None
         row_count = source_ids.numel()
-        capacity = max(row_count, _NO_DEDUP_LIMIT)
+        capacity = self._eager_capacity(row_count)
         kernel_rows = capacity if should_dedup(topk_ids) else row_count
         padded = {
             name: _staging_buffer(
@@ -2652,7 +2682,7 @@ class ExpertStreamer:
             routed_miss_rows=compact_ids.numel(),
             unique_miss_rows=row_count,
         )
-        capacity = max(row_count, _NO_DEDUP_LIMIT)
+        capacity = self._eager_capacity(row_count)
         sources = {name: self.source(name) for name in self.tensor_names}
         pageable_source = any(
             source is None

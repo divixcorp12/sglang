@@ -57,6 +57,8 @@ class GptqInt3ExpertFormat:
     graph_source_kind = "pinned_tier"
     # GPU_MAX_TOKENS tokens (an EAGLE verify of 4) x top-8 routes, about 450 MiB of staging.
     max_gather_rows: Optional[int] = GPU_MAX_TOKENS * 8
+    # The engine arm leaves well under 1 GiB free after graph capture: a prefill's lazy staging ran it out of memory.
+    preallocate_eager_staging = True
     inclusive_pinned_tier = True
     names = SLAB_NAMES
 

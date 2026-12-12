@@ -2,7 +2,7 @@
 
 ``attach`` runs in ``process_weights_after_loading``: it resolves the method's format and profile, checks
 them against each other and against the model's shapes, binds the engine service and gives the layer its
-expert streamer. ``apply`` runs inside ``apply()`` for a layer whose gather the engine serves: it posts the
+expert streamer (allocating the eager staging for a format with ``preallocate_eager_staging``). ``apply`` runs inside ``apply()`` for a layer whose gather the engine serves: it posts the
 gather, then calls the format's GPU kernel over the slot ids the gather returned.
 """
 
@@ -54,7 +54,11 @@ def attach(layer: torch.nn.Module, quant_method) -> None:
     experts, hidden = expert_format.layer_dims(layer)
     check_profile_caps(profile, experts=experts, top_k=_top_k_of(layer), hidden=hidden)
     ExpertEngineService.bind(expert_format=expert_format, profile=profile, config=config)
-    setattr(layer, STREAMER_ATTRIBUTE, expert_format.build_streamer(layer))
+    streamer = expert_format.build_streamer(layer)
+    setattr(layer, STREAMER_ATTRIBUTE, streamer)
+    if expert_format.preallocate_eager_staging:
+        # Weight loading runs before the KV pool is sized, so the pool's memory profiling counts the staging.
+        streamer.preallocate_eager_staging(torch.device("cuda", torch.cuda.current_device()))
 
 
 def _top_k_of(layer: torch.nn.Module) -> Optional[int]:

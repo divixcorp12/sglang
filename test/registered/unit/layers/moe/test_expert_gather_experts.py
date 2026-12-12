@@ -64,12 +64,34 @@ class TestStagingFloor(_ClearStaging):
         self.assertEqual(self._staged_rows(), 80)
 
     def test_max_gather_rows_caps_the_floor(self):
+        """The cap bounds the deduplicated padding too (NO_DEDUP_LIMIT is 64): staging and the kernel's padded view
+        are the cap's 8 rows."""
         _, streamer = _streamer(experts=80, max_gather_rows=8)
         ids = torch.tensor([[1, 2], [3, 1]])
         source_ids, compact_ids = streamer._plan_eager_routes(ids)
+        _, rows = streamer._gather_cached(source_ids, compact_ids, ids)
+        self.assertEqual(self._staged_rows(), 8)
+        self.assertEqual(rows["rows"].shape[0], 8)
+
+
+    def test_preallocated_staging_serves_every_gather_up_to_the_cap(self):
+        """Preallocation sizes staging at the largest eager request, so a full chunk (deduplicated or not) and a
+        chunked gather above the cap allocate nothing; a format with no cap has no largest request and is refused."""
+        _, streamer = _streamer(experts=80, max_gather_rows=8)
+        streamer.preallocate_eager_staging(torch.device("cpu"))
+        buffer = expert_stream._STAGING[("rows", torch.int32, "cpu", (4,))]
+        self.assertEqual(buffer.shape[0], 8)
+        ids = torch.arange(8).reshape(2, 4)
+        source_ids, compact_ids = streamer._plan_eager_routes(ids)
         streamer._gather_cached(source_ids, compact_ids, ids)
-        # NO_DEDUP_LIMIT still pads deduplicated staging to 64 rows.
-        self.assertEqual(self._staged_rows(), 64)
+        for _ in streamer.iter_gather_experts(torch.arange(20, 40)):
+            pass
+        self.assertEqual(list(expert_stream._STAGING), [("rows", torch.int32, "cpu", (4,))])
+        self.assertIs(expert_stream._STAGING[("rows", torch.int32, "cpu", (4,))], buffer)
+        _, uncapped = _streamer(experts=80)
+        with self.assertRaisesRegex(ValueError, "no max_gather_rows"):
+            uncapped.preallocate_eager_staging(torch.device("cpu"))
+
 
 
 class TestGatherExperts(_ClearStaging):

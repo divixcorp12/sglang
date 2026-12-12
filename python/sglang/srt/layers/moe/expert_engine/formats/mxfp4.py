@@ -187,6 +187,7 @@ class Mxfp4ExpertFormat:
     supports_dead_rows = False
     graph_source_kind = "pinned_tier"
     max_gather_rows: Optional[int] = None
+    preallocate_eager_staging = False
     inclusive_pinned_tier = False
     names = MXFP4_STREAMED_NAMES
 

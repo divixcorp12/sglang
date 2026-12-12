@@ -110,6 +110,7 @@ class DenseLayerFormat:
     supports_draft = False
     supports_dead_rows = False
     max_gather_rows: Optional[int] = None
+    preallocate_eager_staging = False
     inclusive_pinned_tier = False
 
     def __init__(self, tensor_names: Iterable[str]):

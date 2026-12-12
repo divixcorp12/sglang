@@ -333,6 +333,63 @@ def test_the_methods_eager_path_equals_one_planned_call_over_the_slabs(layer, dt
     assert len(streamer.recorded) == 1 and torch.equal(streamer.recorded[0], flat[flat >= 0])
 
 
+def test_preallocated_staging_serves_a_whole_prefill_in_capped_chunks():
+    """With INT3's eager staging preallocated (what attach does before the KV pool is sized), a prefill over more
+    distinct experts than max_gather_rows runs the streamer's real hot-cache gather in chunks of the cap, allocates
+    no staging, and equals one planned call over the slabs. A lazy 64-row staging at the first prefill ran a served
+    launch out of memory."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.moe.gptq_int3_gpu import gptq_int3_moe_accumulate_planned
+    from sglang.srt.layers.moe import expert_stream
+    from sglang.srt.layers.moe.expert_engine.formats import get_format
+    from sglang.srt.layers.moe.gptq_int3_fused_moe import gptq_int3_slab_shapes
+    from sglang.srt.layers.quantization.exl3.ops import Exl3RoutePlan
+    from sglang.srt.layers.quantization.gptq_int3 import GptqInt3MoEMethod
+    from sglang.test.kernels.gptq_int3_gpu_reference import random_slabs
+    from sglang.test.moe_expert_fakes import SpecOnlyFormat
+
+    int3 = get_format("gptq_int3")
+    cap, experts, tokens = int3.max_gather_rows, int3.max_gather_rows + 16, 64
+    slabs = random_slabs(experts, HIDDEN, INTER, seed=17)
+    assert {n: (tuple(t.shape[1:]), t.dtype) for n, t in slabs.items()} == gptq_int3_slab_shapes(HIDDEN, INTER)
+    fmt = SpecOnlyFormat(slabs, max_gather_rows=cap, preallocate_eager_staging=int3.preallocate_eager_staging)
+    layer = torch.nn.Module()
+    layer.layer_id = 3
+    streamer = expert_stream.ExpertStreamer(layer, tuple(slabs), format=fmt)
+    all_miss = lambda ids: (torch.full_like(ids, -1), torch.zeros_like(ids, dtype=torch.bool))
+    streamer.hot_cache = SimpleNamespace(lookup=all_miss, capacity=1)
+    gather, chunks = streamer._gather_experts_host, []
+    streamer._gather_experts_host = lambda ids: chunks.append(ids.numel()) or gather(ids)
+    gen = torch.Generator().manual_seed(1100)
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:TOP_K] for _ in range(tokens)]).cuda()
+    weights = torch.rand((tokens, TOP_K), generator=gen).cuda()
+    x = (torch.randn((tokens, HIDDEN), generator=gen) * 0.5).half().cuda()
+    expert_stream._STAGING.clear()
+    try:
+        assert fmt.preallocate_eager_staging
+        streamer.preallocate_eager_staging(torch.device("cuda", torch.cuda.current_device()))
+        staged = dict(expert_stream._STAGING)
+        assert len(staged) == len(slabs) and {b.shape[0] for b in staged.values()} == {cap}
+        got = GptqInt3MoEMethod._apply_streamed(
+            layer=SimpleNamespace(layer_id=3), streamer=streamer, x=x, topk_weights=weights, topk_ids=ids
+        )
+        assert expert_stream._STAGING.keys() == staged.keys()
+        assert all(expert_stream._STAGING[key] is buffer for key, buffer in staged.items())
+    finally:
+        expert_stream._STAGING.clear()
+    plan = Exl3RoutePlan.from_topk(ids)
+    distinct = len(plan.experts)
+    assert distinct > cap and chunks == [cap, distinct - cap]
+    gpu = {name: t.cuda() for name, t in slabs.items()}
+    w13 = {e: tuple(gpu[n][e] for n in ("w13_low2", "w13_high1", "w13_scales")) for e in plan.experts}
+    w2 = {e: tuple(gpu[n][e] for n in ("w2_low2", "w2_high1", "w2_scales")) for e in plan.experts}
+    want = torch.zeros((tokens, HIDDEN), dtype=torch.float32, device="cuda")
+    gptq_int3_moe_accumulate_planned(want, x, weights, plan, w13, w2, None, plan.experts)
+    assert torch.equal(got, want.half())
+
+
+
 def test_wrappers_refuse_mismatches(layer):
     """Each refusal names what is wrong; none falls back."""
     from sglang.kernels.ops.moe.gptq_int3_gpu import gptq_int3_moe, gptq_int3_moe_accumulate_planned
