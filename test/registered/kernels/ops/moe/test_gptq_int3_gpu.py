@@ -209,6 +209,65 @@ def test_prefill_runs_on_every_device(layer):
             _assert_close(out, want)
 
 
+class _StagingStreamer:
+    """The streamer surface GptqInt3MoEMethod's eager path uses: chunks of ``chunk`` experts copied into one reused
+    staging set, each chunk's rows in reverse order so a row is not its expert's position."""
+
+    def __init__(self, slabs, chunk):
+        from types import SimpleNamespace
+
+        self.slabs, self.chunk = slabs, chunk
+        self.recorded = []
+        self.last_prefill_sources = None
+        self.last_gather_stats = None
+        self.background_read_stats = SimpleNamespace(rows=0)
+
+    def record_routes(self, routed):
+        self.recorded.append(routed.clone())
+
+    def prefill_fills(self, source_ids):
+        import contextlib
+
+        return contextlib.nullcontext()
+
+    def iter_gather_experts_host(self, source_ids, experts):
+        staging = {n: torch.empty((self.chunk, *t.shape[1:]), dtype=t.dtype, device=t.device) for n, t in self.slabs.items()}
+        for lo in range(0, len(experts), self.chunk):
+            chunk = experts[lo : lo + self.chunk]
+            rows = list(reversed(range(len(chunk))))
+            for expert, row in zip(chunk, rows):
+                for name, slab in self.slabs.items():
+                    staging[name][row].copy_(slab[expert])
+            yield chunk, rows, staging
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("tokens, chunk", [(5, 3), (64, 5)])
+def test_the_methods_eager_path_equals_one_planned_call_over_the_slabs(layer, dtype, tokens, chunk):
+    """GptqInt3MoEMethod's eager streamed path (row views over chunked staging rows, x cast to fp16, weights to fp32)
+    adds each expert in the plan's order, so it equals one direct call over the layer's slabs bit for bit."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.moe.gptq_int3_gpu import gptq_int3_moe_accumulate_planned
+    from sglang.srt.layers.quantization.exl3.ops import Exl3RoutePlan
+    from sglang.srt.layers.quantization.gptq_int3 import GptqInt3MoEMethod
+
+    gpu = layer[1]
+    x16, weights, ids = _prefill_inputs(torch.Generator().manual_seed(900 + tokens), tokens, drop=True)
+    x, ids = x16.cuda().to(dtype), ids.cuda()
+    streamer = _StagingStreamer(gpu, chunk)
+    got = GptqInt3MoEMethod._apply_streamed(
+        layer=SimpleNamespace(layer_id=3), streamer=streamer, x=x, topk_weights=weights.cuda(), topk_ids=ids
+    )
+    plan = Exl3RoutePlan.from_topk(ids)
+    w13 = {e: tuple(gpu[n][e] for n in ("w13_low2", "w13_high1", "w13_scales")) for e in plan.experts}
+    w2 = {e: tuple(gpu[n][e] for n in ("w2_low2", "w2_high1", "w2_scales")) for e in plan.experts}
+    want = torch.zeros((tokens, HIDDEN), dtype=torch.float32, device="cuda")
+    gptq_int3_moe_accumulate_planned(want, x.half(), weights.cuda().float(), plan, w13, w2, None, plan.experts)
+    assert got.dtype == dtype and torch.equal(got, want.to(dtype))
+    flat = ids.reshape(-1)
+    assert len(streamer.recorded) == 1 and torch.equal(streamer.recorded[0], flat[flat >= 0])
+
 
 def test_wrappers_refuse_mismatches(layer):
     """Each refusal names what is wrong; none falls back."""

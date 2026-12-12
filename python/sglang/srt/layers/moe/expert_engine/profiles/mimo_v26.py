@@ -2,8 +2,9 @@
 
 MiMo V2.6 Pro (``MiMoV2ForCausalLM``): 70 layers, layer 0 dense and layers 1-69 MoE with 384 routed experts
 (the pruned checkpoint 288), top-8, ``noaux_tc`` sigmoid routing with ``e_score_correction_bias``, hidden 6144 and
-MoE intermediate 2048. Its experts are MXFP4 (``quantization_config.store_dtype == "mxfp4"``). Scope today is streaming
-only: every routed expert is computed on the GPU, there is no learned prefetch head and no draft.
+MoE intermediate 2048. Its routed experts are MXFP4 (``quantization_config.store_dtype == "mxfp4"``) or, in the hybrid
+GPTQ INT3 export (``experimental_quantization.format == "mimo-hybrid-gptq-v1"``), GPTQ INT3 (format ``gptq_int3``). There
+is no learned prefetch head, and no draft runs on the engine: EAGLE uses the checkpoint's MTP layers.
 """
 
 from __future__ import annotations
@@ -24,24 +25,8 @@ ROUTED_EXPERT_WEIGHT_RE = re.compile(r"^model\.layers\.\d+\.mlp\.experts\.\d+\."
 ROUTED_EXPERT_MODULE_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts$")
 
 
-class MimoDraftAdapterStub:
-    """The MiMo draft adapter that is not written yet: asking for it fails at startup."""
-
-    name = "mimo_v26_draft_stub"
-    supports_cpu_experts = False
-
-    def __init__(self) -> None:
-        raise NotImplementedError("MiMo V2.6 Pro has no draft adapter yet")
-
-    def is_draft_module(self, prefix: str) -> bool:  # pragma: no cover - unreachable, __init__ raises
-        raise NotImplementedError("MiMo V2.6 Pro has no draft adapter yet")
-
-    def cpu_experts(self):  # pragma: no cover - unreachable, __init__ raises
-        raise NotImplementedError("MiMo V2.6 Pro has no draft adapter yet")
-
-
 class MimoV26Profile:
-    """``ModelProfile`` of MiMo V2.6 Pro (MXFP4 experts, streaming only)."""
+    """``ModelProfile`` of MiMo V2.6 Pro (MXFP4 or GPTQ INT3 experts, no draft)."""
 
     name = "mimo_v26"
     architectures = ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM")
@@ -94,6 +79,6 @@ class MimoV26Profile:
             model.config.num_experts_per_tok,
         )
 
-    def draft_adapter(self) -> MimoDraftAdapterStub:
-        """MiMo has no draft adapter yet: this raises, so a draft requested of MiMo fails at startup."""
-        return MimoDraftAdapterStub()
+    def draft_adapter(self) -> None:
+        """MiMo has no draft adapter: EAGLE on its MTP layers does not run on the engine."""
+        return None

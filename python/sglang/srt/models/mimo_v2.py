@@ -470,6 +470,31 @@ class MoEGate(nn.Module):
         return logits.to(torch.float32)
 
 
+def _routed_expert_path(
+    *,
+    config: MiMoV2Config,
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+    is_nextn: bool,
+) -> str:
+    """How a MoE layer's routed experts (the module at ``prefix``) are served.
+
+    "gptq_int3_engine": the GPTQ INT3 export's experts on the expert engine (a FusedMoE with GptqInt3MoEMethod).
+    "gptq_int3_cpu": the INT3 export with the engine off, on the separate GptqInt3CpuExperts path.
+    "fused_moe": every other checkpoint, the quant config's FusedMoE.
+    """
+    from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
+        declares_gptq_int3_experts,
+    )
+    from sglang.srt.layers.quantization.gptq_int3 import streams_gptq_int3_experts
+
+    if is_nextn or not declares_gptq_int3_experts(config):
+        return "fused_moe"
+    if streams_gptq_int3_experts(quant_config, prefix):
+        return "gptq_int3_engine"
+    return "gptq_int3_cpu"
+
+
 def _routed_experts(
     *,
     config: MiMoV2Config,
@@ -507,6 +532,28 @@ def _routed_experts(
     )
 
 
+def _streamed_expert_format(quant_config: Optional[QuantizationConfig]) -> Optional[type]:
+    """The expert format whose routed experts the engine streams for this checkpoint, or None when none streams.
+
+    GPTQ INT3 is checked first: its export also declares store_dtype mxfp4, so it carries ``is_fp4_experts`` too.
+    """
+    from sglang.srt.layers.moe.expert_engine.formats import get_format
+    from sglang.srt.layers.moe.expert_engine.formats.mxfp4 import (
+        Mxfp4ExpertFormat,
+        expert_stream_enabled,
+    )
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+    if quant_config is None or not expert_stream_enabled():
+        return None
+    if isinstance(quant_config, Fp8Config) and quant_config.is_gptq_int3_experts:
+        return get_format("gptq_int3")
+    if getattr(quant_config, "is_fp4_experts", False) and not getattr(
+        quant_config, "is_dsv4_fp4_experts", False
+    ):
+        return Mxfp4ExpertFormat
+    return None
+
 
 class MiMoV2MoE(nn.Module):
     def __init__(
@@ -542,24 +589,25 @@ class MiMoV2MoE(nn.Module):
             is_nextn=is_nextn,
         )
 
-        from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
-            declares_gptq_int3_experts,
+        experts_prefix = add_prefix("experts", prefix)
+        self.routed_expert_path = _routed_expert_path(
+            config=config, quant_config=quant_config, prefix=experts_prefix, is_nextn=is_nextn
         )
-
-        self.gptq_int3_cpu = declares_gptq_int3_experts(config) and not is_nextn
+        self.gptq_int3_cpu = self.routed_expert_path == "gptq_int3_cpu"
         self.experts = _routed_experts(
             config=config,
             layer_id=self.layer_id,
             quant_config=quant_config,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             gptq_int3_cpu=self.gptq_int3_cpu,
         )
 
-        # Streamed MXFP4 experts take slot ids from the engine's gather, which needs explicit STANDARD top-k ids.
+        # Streamed experts (MXFP4, or INT3 on the engine) take slot ids from the engine's gather,
+        # which needs explicit STANDARD top-k ids.
         from sglang.srt.layers.moe.expert_engine.formats.mxfp4 import streams_experts
 
-        self.streams_experts = streams_experts(
-            quant_config, add_prefix("experts", prefix)
+        self.streams_experts = self.routed_expert_path == "gptq_int3_engine" or (
+            self.routed_expert_path == "fused_moe" and streams_experts(quant_config, experts_prefix)
         )
 
         self.topk = TopK(
@@ -570,8 +618,9 @@ class MiMoV2MoE(nn.Module):
             num_expert_group=config.n_group,
             topk_group=config.topk_group,
             correction_bias=self.gate.e_score_correction_bias,
+            # The INT3 export also declares store_dtype mxfp4; its routed experts are not FP4.
             is_fp4_experts=getattr(quant_config, "is_fp4_experts", False)
-            and not self.gptq_int3_cpu,
+            and self.routed_expert_path == "fused_moe",
             scoring_func=config.scoring_func,
             quant_config=quant_config,
             routed_scaling_factor=1.0,
@@ -1405,10 +1454,10 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         self.config = config
         self.quant_config = quant_config
         self._encoder_processor = None  # lazy-created in preprocess_mm_for_encoder
-        # None unless streamed MXFP4 routed experts can be skipped; see Source.init_new.
+        # None unless streamed routed experts (MXFP4 or GPTQ INT3) can be skipped; see Source.init_new.
         self.skip_checkpoint_weight = self._streamed_expert_skip_hook()
         # The hybrid GPTQ INT3 export keeps its unchanged tensors under nonexpert/; its experts are read per layer
-        # by GptqInt3CpuExperts, so the loader never opens their 19,872 files.
+        # by GptqInt3CpuExperts or the expert engine, so the loader never opens their 19,872 files.
         from sglang.srt.layers.moe.cpu_experts.gptq_int3_moe import (
             declares_gptq_int3_experts,
         )
@@ -1661,26 +1710,19 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def _streamed_expert_skip_hook(self):
-        """Streamed MXFP4 routed experts stay on disk; the expert engine reads them, so the loader skips them."""
-        from sglang.srt.layers.moe.expert_engine.formats.mxfp4 import (
-            Mxfp4ExpertFormat,
-            expert_stream_enabled,
-        )
+        """Streamed routed experts (MXFP4, or GPTQ INT3) stay on disk; the expert engine reads them, so the loader
+        skips them."""
         from sglang.srt.layers.moe.expert_engine.profiles.mimo_v26 import (
             MimoV26Profile,
         )
 
-        quant_config = self.quant_config
-        self._experts_streamed = (
-            quant_config is not None
-            and getattr(quant_config, "is_fp4_experts", False)
-            and not getattr(quant_config, "is_dsv4_fp4_experts", False)
-            and expert_stream_enabled()
-        )
+        expert_format = _streamed_expert_format(self.quant_config)
+        self._experts_streamed = expert_format is not None
         return MimoV26Profile().streamed_weight_skip_hook(
             streaming=self._experts_streamed,
-            expert_format=Mxfp4ExpertFormat if self._experts_streamed else None,
+            expert_format=expert_format,
         )
+
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [

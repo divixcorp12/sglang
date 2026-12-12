@@ -276,13 +276,14 @@ def test_skip_hook_skips_only_streamed_routed_expert_tensors():
 
 
 def test_draft_stub_refuses_at_startup():
+    """MiMo has no engine draft: the profile returns None, and a draft requested of it is refused at startup."""
     profile = MimoV26Profile()
-    with pytest.raises(NotImplementedError, match="no draft adapter yet"):
-        profile.draft_adapter()
-    with pytest.raises(NotImplementedError, match="no draft adapter yet"):
+    assert profile.draft_adapter() is None
+    with pytest.raises(ValueError, match="has no draft adapter"):
         startup.check_requested_capabilities(
             expert_format=Mxfp4ExpertFormat, profile=profile, cpu_experts=False, draft=True
         )
+
 
 
 def test_cpu_experts_refuse_on_the_mxfp4_stub():
