@@ -547,6 +547,22 @@ def test_a_run_of_any_length_gives_each_row_the_bits_it_has_alone(native):
         assert torch.equal(batch, alone[:run]), f"a run of {run} routes"
 
 
+def test_a_job_takes_every_lane_of_the_engine_wire(native):
+    """The engine posts a 4-token EAGLE verify's routes as one job of up to 64 lanes over 4 rows, -1 where a token does
+    not route a lane's expert, and refuses at startup a kernel that takes fewer routes than its wire's lanes."""
+    _, decoded, slab, _, _, _ = fixture()
+    g = torch.Generator().manual_seed(7)
+    rows, lanes = 4, 64
+    x = (torch.randn((rows, 256), generator=g) * 0.1).half()
+    slots = torch.randint(-1, 2, (rows, lanes), generator=g, dtype=torch.int32)
+    weights = torch.rand((rows, lanes), generator=g)
+    out = torch.zeros((rows, 256))
+    status, error = invoke(native, slab, x, slots, weights, out)
+    assert status == 0, error
+    torch.testing.assert_close(out, reference(decoded, x, slots, weights), atol=2e-6, rtol=0.003)
+
+
+
 
 def test_a_pinned_team_holds_its_caller_on_the_first_core_for_the_call_only():
     """The calling thread runs its share of a pinned team's job on the team's first core. It must have its own affinity
