@@ -411,6 +411,12 @@ class Fp8Config(QuantizationConfig):
                     layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
                 )
 
+            if self.is_gptq_int3_experts:
+                # Before the FP4 branches: the INT3 export also declares store_dtype mxfp4 (is_fp4_experts).
+                from sglang.srt.layers.quantization.gptq_int3 import gptq_int3_moe_method
+
+                return gptq_int3_moe_method(self, prefix)
+
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
