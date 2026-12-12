@@ -275,7 +275,8 @@ def _page_aligned_rows(name, rows):
 
 
 def _same_bytes(a, b):
-    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+    # reshape, not contiguous: a [N, 1] scale plane counts as contiguous with a last-dim stride of N.
+    return torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
 
 
 @_needs_uring

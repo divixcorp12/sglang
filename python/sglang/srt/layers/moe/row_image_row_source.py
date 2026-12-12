@@ -36,7 +36,8 @@ class RowImageRowSource(SynchronousSubmit):
     rows of a call go to the mirror roots in turn, continuing from where the previous call stopped, so single-row
     reads alternate drives too. An extent whose file offset, length and destination are all page-aligned reads the
     root's O_DIRECT file when ``direct``; any other extent reads its buffered file. ``file_bytes_per_expert`` is the
-    layer's ``image_bytes``, the bytes one expert's rows read.
+    layer's ``image_bytes``, the bytes one expert's rows read. The io_uring reader (default: the process's shared one)
+    refuses calls from any thread but its owner, so build and read the source on that thread.
     """
 
     host_layouts = frozenset({HostSlotLayout.PER_NAME})
