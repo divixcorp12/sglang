@@ -54,8 +54,9 @@ _SYSCALLS = {
 _NODE_ROOT = "/sys/devices/system/node"
 # Linux 5.14+ (include/uapi/asm-generic/mman-common.h); older kernels refuse it with EINVAL.
 _MADV_POPULATE_WRITE = 23
-# Provisional; replaced by the divix01 measurement before merge.
-PREFAULT_THREADS_PER_NODE = 8
+# Measured on divix01 (2x Xeon 8280, 6.12, 16 GiB bound per node, two rounds): 1/2/4/8/12/16 threads per node
+# fault 5.9/7.7/9.2-11.3/12.5-14.5/16.7-16.9/15.7-15.8 GB/s in all; 12 is where it stops scaling.
+PREFAULT_THREADS_PER_NODE = 12
 
 Placement = tuple[tuple[int, int], ...]  # ((node, bytes), ...), in binding order
 
