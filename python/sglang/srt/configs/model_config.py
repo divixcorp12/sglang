@@ -655,6 +655,15 @@ class ModelConfig:
             self.is_fp4_experts = True
             logger.info("Detected MiMo-V2 mxfp4 routed-expert layout.")
 
+        # The MiMo hybrid GPTQ INT3 export declares its routed experts outside quantization_config.
+        from sglang.srt.layers.moe.expert_engine.formats.gptq_int3_declared import (
+            declares_gptq_int3_experts,
+        )
+
+        self.is_gptq_int3_experts: bool = declares_gptq_int3_experts(self.hf_config)
+        if self.is_gptq_int3_experts:
+            logger.info("Detected MiMo hybrid GPTQ INT3 routed experts.")
+
         # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
         if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
             self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()

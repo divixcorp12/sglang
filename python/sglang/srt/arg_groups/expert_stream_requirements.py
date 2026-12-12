@@ -119,13 +119,26 @@ def register_expert_stream_requirements(
         _REGISTRY[key] = requirements
 
 
+def _local_model_config(cfg: Any) -> Any:
+    """The parsed ``<model_path>/config.json``, or None when the model path is not a local directory or the file
+    cannot be read."""
+    model_path = getattr(cfg, "model_path", None)
+    if not isinstance(model_path, str) or not os.path.isdir(model_path):
+        return None
+    try:
+        with open(os.path.join(model_path, "config.json"), encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return None
+
+
 def expert_quant_method(server_args: Any, cfg: Any) -> Optional[str]:
     """The launch's quantization method, from what is known before any model loads.
 
-    In order: ``--quantization``; the quantization of the model configuration,
-    when one has been built and memoised (the second gate run, after the model
-    hooks); ``quantization_config.quant_method`` of ``<model_path>/config.json``
-    when the model path is a local directory. None when none of them names one.
+    In order: ``--quantization``; ``gptq_int3`` when ``<model_path>/config.json`` declares the MiMo hybrid GPTQ
+    INT3 export (its ``quant_method`` is ``fp8``, which would select NVFP4's rules); the quantization of the model
+    configuration, when one has been built and memoised (the second gate run, after the model hooks);
+    ``quantization_config.quant_method`` of that ``config.json``. None when none of them names one.
     """
     explicit = getattr(cfg, "quantization", None)
     if isinstance(explicit, str):
@@ -137,7 +150,14 @@ def expert_quant_method(server_args: Any, cfg: Any) -> Optional[str]:
         ResolvingConfig,
         record_of,
     )
+    from sglang.srt.layers.moe.expert_engine.formats.gptq_int3_declared import (
+        declares_gptq_int3_experts,
+    )
 
+    config = _local_model_config(cfg)
+    # Before the memoised model config, whose quantization is the export's fp8.
+    if declares_gptq_int3_experts(config):
+        return "gptq_int3"
     record = server_args
     if isinstance(record, (ResolvedView, ResolvingConfig)):
         record = record_of(record)
@@ -145,14 +165,6 @@ def expert_quant_method(server_args: Any, cfg: Any) -> Optional[str]:
     resolved = getattr(model_config, "quantization", None)
     if resolved:
         return _normalize(resolved)
-    model_path = getattr(cfg, "model_path", None)
-    if not isinstance(model_path, str) or not os.path.isdir(model_path):
-        return None
-    try:
-        with open(os.path.join(model_path, "config.json"), encoding="utf-8") as stream:
-            config = json.load(stream)
-    except (OSError, ValueError):
-        return None
     quantization = (
         config.get("quantization_config") if isinstance(config, dict) else None
     )

@@ -184,16 +184,31 @@ def get_format(name: str) -> type[ExpertFormat]:
     return getattr(importlib.import_module(module_name), class_name)
 
 
+def _declares_gptq_int3(quantization_config: Any) -> bool:
+    """Whether a mapping declares the INT3 export, or a quantization config is an ``Fp8Config`` flagged for it."""
+    if isinstance(quantization_config, Mapping):
+        from sglang.srt.layers.moe.expert_engine.formats.gptq_int3_declared import declares_gptq_int3_experts
+
+        return declares_gptq_int3_experts(quantization_config)
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+    return isinstance(quantization_config, Fp8Config) and quantization_config.is_gptq_int3_experts
+
+
 def format_for_quantization_config(quantization_config: Any) -> Optional[type[ExpertFormat]]:
     """The format a quantization config resolves to, or None when it names none.
 
     ``quantization_config`` is a ``QuantizationConfig`` (named by ``get_name()``) or a checkpoint's
-    ``quantization_config`` mapping (named by ``quant_method``); None resolves to None. A ``store_dtype`` that
-    names a format (MXFP4 inside an FP8 checkpoint) wins over the quant method, and a ModelOpt mapping
-    (``quant_method`` "modelopt") whose ``quant_algo`` is an NVFP4 one resolves like ``modelopt_fp4``.
+    ``quantization_config`` mapping (named by ``quant_method``); None resolves to None. INT3 experts win first: an
+    ``Fp8Config`` the loader flagged ``is_gptq_int3_experts``, or a mapping that declares the MiMo hybrid GPTQ INT3
+    export (``declares_gptq_int3_experts``), resolves to ``gptq_int3``. A ``store_dtype`` that names a format (MXFP4
+    inside an FP8 checkpoint) wins over the quant method, and a ModelOpt mapping (``quant_method`` "modelopt") whose
+    ``quant_algo`` is an NVFP4 one resolves like ``modelopt_fp4``.
     """
     if quantization_config is None:
         return None
+    if _declares_gptq_int3(quantization_config):
+        return get_format("gptq_int3")
     if isinstance(quantization_config, Mapping):
         method = quantization_config.get("quant_method")
         store_dtype = quantization_config.get("store_dtype")

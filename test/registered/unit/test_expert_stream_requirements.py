@@ -114,6 +114,24 @@ class TestQuantMethodResolution(_GateTest):
             args.quantization = "ModelOpt_FP4"
             self.assertEqual(expert_quant_method(args, args), "modelopt_fp4")
 
+    def test_the_gptq_int3_export_resolves_gptq_int3_on_every_gate_run(self):
+        """The MiMo INT3 export's quant_method is fp8 (registered to NVFP4); its experts are declared outside
+        quantization_config. The second gate run memoises the model config, whose quantization is that fp8."""
+        with tempfile.TemporaryDirectory() as directory:
+            config = {
+                "architectures": ["MiMoV2FlashForCausalLM"],
+                "quantization_config": {"quant_method": "fp8"},
+                "experimental_quantization": {"format": "mimo-hybrid-gptq-v1"},
+            }
+            with open(os.path.join(directory, "config.json"), "w") as stream:
+                json.dump(config, stream)
+            args = SimpleNamespace(quantization=None, model_path=directory)
+            self.assertEqual(expert_quant_method(args, args), "gptq_int3")
+            args._model_config = SimpleNamespace(quantization="fp8")
+            self.assertEqual(expert_quant_method(args, args), "gptq_int3")
+            args.quantization = "fp8"
+            self.assertEqual(expert_quant_method(args, args), "fp8")
+
 
 class TestRequirementsLookup(_GateTest):
     def test_undetermined_and_modelopt_methods_get_the_nvfp4_requirements(self):

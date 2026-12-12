@@ -22,7 +22,8 @@ free. The shared eager checks come from ``eager_expert_stream_requirements``. Th
 settings come from the process's resolved config (``ExpertStreamConfig``, the DSV4.1
 profile and the EXL3 format config). This module runs during server-args processing,
 so it imports only the gate module, ``sglang.srt.environ``, the engine config, the
-graph-config enum and the standard library.
+graph-config enum and the standard library. Its format-generic checks (the public
+``check_*`` helpers) are shared with ``expert_stream_requirements_gptq_int3.py``.
 """
 
 import dataclasses
@@ -55,16 +56,24 @@ def _direct_residency(stream) -> bool:
     return stream.residency.gpu_update and stream.residency.insert_on_miss_stage == _DIRECT
 
 
-_EAGER = eager_expert_stream_requirements(
-    "EXL3",
-    enabled=lambda: resolved_config().stream.enabled,
-    enable_hint="SGLANG_EXPERT_STREAM_ENABLE=1",
-    # The shared eager checks still apply to EXL3. Its sole GPU residency
-    # exception is the captured DIRECT path, with the graph gather as source.
-    allow_gpu_residency_update=lambda: (
+def stream_enabled() -> bool:
+    return resolved_config().stream.enabled
+
+
+def direct_graph_gather() -> bool:
+    """The captured DIRECT path, with the graph gather as source: the shared eager checks' sole GPU residency
+    exception for a pinned-tier format."""
+    return (
         resolved_config().stream.residency.insert_on_miss_stage == _DIRECT
         and resolved_config().stream.copy.graph_gather
-    ),
+    )
+
+
+_EAGER = eager_expert_stream_requirements(
+    "EXL3",
+    enabled=stream_enabled,
+    enable_hint="SGLANG_EXPERT_STREAM_ENABLE=1",
+    allow_gpu_residency_update=direct_graph_gather,
 )
 
 
@@ -248,16 +257,10 @@ def _check_copy_mode() -> None:
         )
 
 
-def _check(cfg, budgets) -> None:
-    """The eager checks, with decode allowed as a breakable CUDA graph at max batch size 1.
-
-    Everything that still needs the host (the eager MoE fallback, the Engram
-    file-table lookup) runs as an eager break; prefill stays eager. Decode ``full``
-    cannot work: the Engram lookup reads its ids on the host. A breakable decode graph
-    also turns DSV4's alt-stream overlap off (see the comment at the end).
-    """
-    stream = resolved_config().stream
-    if stream.residency.async_promotions:
+def check_async_promotions(*, label: str) -> None:
+    """Refuse ``SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS`` for a format whose rows promote through the pinned
+    host tier."""
+    if resolved_config().stream.residency.async_promotions:
         # With the GPU residency update the in-graph updater owns the hot
         # slots: a boundary only ranks victims and the gather writes missed rows
         # straight into them, so there is no promotion copy to defer. Without it,
@@ -265,22 +268,16 @@ def _check(cfg, budgets) -> None:
         # tier synchronously (ExpertHotCache._load_reserved_in_chunks). Either way
         # the flag would be ignored.
         raise ValueError(
-            "SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS has no effect on EXL3 experts: the in-graph GPU "
+            f"SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS has no effect on {label} experts: the in-graph GPU "
             "residency updater writes missed rows into hot slots during the gather, or, without it, promotions run "
             "synchronously through the pinned host tier; unset it"
         )
-    _check_copy_mode()
-    graph = cfg.cuda_graph_config
-    if not isinstance(graph, CudaGraphConfig):
-        # run_resolution_pipeline's first offload pass runs before
-        # parse_cuda_graph_config, while this is still the raw CLI value: the decode
-        # backend is not known yet, and the pass after parsing runs every check below.
-        return
-    if stream.draft.cpu_experts:
-        check_dspark_cpu_experts(cfg)
-    _check_ram_prefetch(cfg)
-    _check_mirror_caps()
-    cpu_experts = stream.cpu_experts.enabled
+
+
+def check_speculative_decode(cfg, graph: CudaGraphConfig) -> None:
+    """CPU experts need the breakable decode graph; a speculative verify in a decode graph must be the graphed DSpark
+    verify (``_check_graphed_verify``); victim lanes need that verify."""
+    cpu_experts = resolved_config().stream.cpu_experts.enabled
     speculative = getattr(cfg, "speculative_algorithm", None) is not None
     if cpu_experts and graph.decode.backend != Backend.BREAKABLE:
         # Checked before the speculative and backend rules: each would point a CPU-experts launch at the other's
@@ -292,38 +289,35 @@ def _check(cfg, budgets) -> None:
     if speculative and graph.decode.backend != Backend.DISABLED:
         _check_graphed_verify(cfg, _CPU_EXPERTS_VERIFY_REMEDY if cpu_experts else _EAGER_VERIFY_REMEDY)
     _check_victim_lanes(cfg)
-    if graph.decode.backend == Backend.DISABLED:
-        _EAGER.check(cfg, budgets)
-        return
+
+
+def check_breakable_decode(graph: CudaGraphConfig, budgets, *, label: str, full_reason: str) -> None:
+    """A decode graph that is breakable at max batch size 1, eager prefill, and both budgets for a graph gather."""
     if graph.decode.backend != Backend.BREAKABLE:
         raise ValueError(
-            "EXL3 expert caching needs --cuda-graph-backend-decode breakable "
-            "(or disabled); full decode graphs cannot run the Engram file-table lookup"
+            f"{label} expert caching needs --cuda-graph-backend-decode breakable "
+            f"(or disabled); {full_reason}"
         )
     if (graph.decode.max_bs or 0) != 1:
         raise ValueError(
-            "EXL3 expert caching captures decode graphs at max batch size 1 only; "
+            f"{label} expert caching captures decode graphs at max batch size 1 only; "
             "pass --cuda-graph-bs-decode 1 --cuda-graph-max-bs-decode 1"
         )
     if graph.prefill.backend != Backend.DISABLED:
         raise ValueError(
-            "EXL3 expert caching runs prefill eagerly; pass --cuda-graph-backend-prefill disabled"
+            f"{label} expert caching runs prefill eagerly; pass --cuda-graph-backend-prefill disabled"
         )
     if budgets.graph_gather and not budgets.pinned_budget_mb:
         raise ValueError(
-            "EXL3 graph gathers read missed rows from the pinned host tier; "
+            f"{label} graph gathers read missed rows from the pinned host tier; "
             "set SGLANG_EXPERT_STREAM_PINNED_HOST_MB"
         )
     if budgets.graph_gather and not budgets.hot_budget_mb:
-        raise ValueError("EXL3 graph gathers need SGLANG_EXPERT_STREAM_HOT_GPU_MB")
-    # Before the shared eager checks: their residency-update rule would tell a
-    # CPU-experts launch without DIRECT to turn the update off, but CPU experts need
-    # it on, at insert-on-miss stage 2.
-    _check_slot_map()
-    _check_cpu_experts(budgets)
-    _check_direct_residency(budgets)
-    # The shared eager check refuses graph gather; decode graphs may use it.
-    _EAGER.check(_EagerGraphView(cfg), dataclasses.replace(budgets, graph_gather=False))
+        raise ValueError(f"{label} graph gathers need SGLANG_EXPERT_STREAM_HOT_GPU_MB")
+
+
+def check_multi_stream_overlap_off(*, label: str) -> None:
+    """Turn ``SGLANG_OPT_USE_MULTI_STREAM_OVERLAP`` off for a breakable decode graph; refuse it when set explicitly."""
     # DSV4's alt-stream overlap still gives wrong output when captured in the
     # breakable decode graph, so this gate turns it off. One cause, the mHC stats side
     # stream (forked before the MoE break, launched on after it), is fixed by
@@ -335,10 +329,50 @@ def _check(cfg, budgets) -> None:
     if overlap.get():
         if overlap.is_set():
             raise ValueError(
-                "EXL3 expert caching's breakable decode graph gives wrong output with "
+                f"{label} expert caching's breakable decode graph gives wrong output with "
                 "SGLANG_OPT_USE_MULTI_STREAM_OVERLAP=1; unset it or set it to 0"
             )
         overlap.set(False)
+
+
+def _check(cfg, budgets) -> None:
+    """The eager checks, with decode allowed as a breakable CUDA graph at max batch size 1.
+
+    Everything that still needs the host (the eager MoE fallback, the Engram
+    file-table lookup) runs as an eager break; prefill stays eager. Decode ``full``
+    cannot work: the Engram lookup reads its ids on the host. A breakable decode graph
+    also turns DSV4's alt-stream overlap off (see ``check_multi_stream_overlap_off``).
+    """
+    stream = resolved_config().stream
+    check_async_promotions(label="EXL3")
+    _check_copy_mode()
+    graph = cfg.cuda_graph_config
+    if not isinstance(graph, CudaGraphConfig):
+        # run_resolution_pipeline's first offload pass runs before
+        # parse_cuda_graph_config, while this is still the raw CLI value: the decode
+        # backend is not known yet, and the pass after parsing runs every check below.
+        return
+    if stream.draft.cpu_experts:
+        check_dspark_cpu_experts(cfg)
+    _check_ram_prefetch(cfg)
+    _check_mirror_caps()
+    check_speculative_decode(cfg, graph)
+    if graph.decode.backend == Backend.DISABLED:
+        _EAGER.check(cfg, budgets)
+        return
+    check_breakable_decode(
+        graph, budgets, label="EXL3", full_reason="full decode graphs cannot run the Engram file-table lookup"
+    )
+    # Before the shared eager checks: their residency-update rule would tell a
+    # CPU-experts launch without DIRECT to turn the update off, but CPU experts need
+    # it on, at insert-on-miss stage 2.
+    _check_slot_map()
+    _check_two_stage_span_weights()
+    _check_cpu_experts(budgets)
+    _check_direct_residency(budgets)
+    # The shared eager check refuses graph gather; decode graphs may use it.
+    _EAGER.check(_EagerGraphView(cfg), dataclasses.replace(budgets, graph_gather=False))
+    check_multi_stream_overlap_off(label="EXL3")
 
 
 def _check_slot_map() -> None:
@@ -394,7 +428,11 @@ def _check_slot_map() -> None:
     for key, value in (("w13_weights", two_stage.w13_weights), ("w2_weights", two_stage.w2_weights)):
         if value.strip() and not two_stage.enabled:
             raise ValueError(f"SGLANG_EXPERT_STREAM_CPU_TWO_STAGE: {key} needs two_stage.enabled")
-    if two_stage.enabled:
+
+
+def _check_two_stage_span_weights() -> None:
+    """The EXL3 two-stage span weights, read when ``cpu_experts.two_stage`` is on."""
+    if resolved_config().stream.cpu_experts.two_stage.enabled:
         from sglang.srt.layers.moe.expert_engine.formats.exl3 import two_stage_span_weights
 
         two_stage_span_weights()
