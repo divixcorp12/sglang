@@ -103,7 +103,7 @@ class TestPinnedManagerStartup(unittest.TestCase):
 
         def fake_cache(streamer, capacity, **options):
             built.append((streamer.layer_id, capacity, options))
-            return SimpleNamespace(capacity=capacity, residency_bytes=0)
+            return SimpleNamespace(capacity=capacity, residency_bytes=0, startup_s={})
 
         with patch.object(expert_stream, "ExpertPinnedHostCache", fake_cache):
             streamer = model.get_submodule("0")._nvfp4_expert_streamer
