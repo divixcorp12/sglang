@@ -94,9 +94,10 @@ def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fracti
     assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
     assert ns.expert_distribution_recorder_mode == "per_pass"
     assert float(ns.mem_fraction_static) == recipe.ENGINE_MEM_FRACTION_STATIC
-    fraction = separate.index("--mem-fraction-static") + 1
-    assert engine[:fraction] == separate[:fraction]
-    assert engine[fraction + 1 : len(separate)] == separate[fraction + 1 :]
+    assert int(ns.offload_num_in_group) == recipe.ENGINE_OFFLOAD_NUM_IN_GROUP
+    # Only the fraction and the o_proj share differ from the separate breakable launch.
+    differ = [i for i, (a, b) in enumerate(zip(engine, separate)) if a != b]
+    assert [separate[i - 1] for i in differ] == ["--offload-num-in-group", "--mem-fraction-static"]
     assert engine[len(separate) :] == ["--expert-distribution-recorder-mode", "per_pass"]
 
 
@@ -108,14 +109,15 @@ def test_the_engine_arm_names_no_separate_path_setting():
 
 
 def test_the_engine_budgets_hold_the_direct_floor_inside_the_card_and_the_ram():
-    routes = (recipe.SPEC_STEPS + 1) * 8
+    routes = (recipe.SPEC_STEPS + 1) * recipe.TOP_K
     assert 1 <= recipe.GRAPH_GATHER_VICTIM_LANES < routes
-    assert recipe.HOT_SLOTS_PER_LAYER >= 2 * recipe.GRAPH_GATHER_VICTIM_LANES
+    # gptq_int3_fused_moe_for refuses DIRECT with fewer slots than a token's routes (run e2 died on 5).
+    assert recipe.HOT_SLOTS_PER_LAYER >= max(recipe.TOP_K, 2 * recipe.GRAPH_GATHER_VICTIM_LANES)
     slot_mib = recipe.INT3_ROW_BYTES / 2**20
     assert recipe.HOT_GPU_MB >= recipe.HOT_SLOTS_PER_LAYER * recipe.MOE_LAYERS * slot_mib
-    used = (
-        recipe.SEPARATE_GRAPH_PEAK_MIB + recipe.EAGER_MODULES_MIB + recipe.GATHER_STAGING_MIB + recipe.HOT_GPU_MB
-    )
+    # The 14 more o_proj in host RAM are the engine arm's extra layer of every 5, over 70 layers.
+    assert recipe.ENGINE_OPROJ_FREED_MIB == 70 // 5 * (recipe.ENGINE_OFFLOAD_NUM_IN_GROUP - 3) * 192
+    used = recipe.ENGINE_NON_HOT_PEAK_MIB - recipe.ENGINE_OPROJ_FREED_MIB + recipe.HOT_GPU_MB
     assert used <= recipe.CARD_MIB - recipe.VRAM_MARGIN_MIB
     # A node homes every other expert of a layer.
     assert recipe.PINNED_ROWS_PER_NODE_PER_LAYER <= recipe.EXPERTS_PER_MOE_LAYER // 2

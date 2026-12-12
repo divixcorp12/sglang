@@ -71,29 +71,25 @@ GCC15_CXX = "/opt/rh/gcc-toolset-15/root/usr/bin/g++"
 INT3_ROW_BYTES = 14_745_600
 MOE_LAYERS = 69
 EXPERTS_PER_MOE_LAYER = 288
-# The graph gather's staging: one row per route of a 4-token verify (GptqInt3ExpertFormat.max_gather_rows), 450 MiB.
-GATHER_ROWS = (SPEC_STEPS + 1) * 8
 # DIRECT holds 2 x victim lanes of slots a layer: DSV4.1's 8 passes the gate (below the 32 routes) but needs 15,525 MiB,
 # so the gate's minimum; the CPU takes the other lanes.
 GRAPH_GATHER_VICTIM_LANES = 1
 
-# VRAM, provisional until the first engine launch measures it: the card's 32,607 MiB less a 512 MiB margin, the separate
-# arm's graph-build peak (25,566 MiB, run g3graph), the gather staging and CUDA_MODULE_LOADING=EAGER's ~1 GiB (measured
-# on DSV4.1, arm_env.MEM_FRACTION_STATIC) leaves 5,055 MiB: 5 slots a layer, 4,852 MiB.
+# VRAM. DIRECT's floor is a resident slot per route of a token, top_k a layer (gptq_int3_fused_moe_for refuses fewer):
+# 8 slots, 7,763 MiB. Run e2 (2026-12-11, 5 slots, o_proj of 3 layers in 5 in host RAM) peaked at 31,314 MiB in graph
+# capture, 26,462 without its hot cache; 8 slots fit the card less a 512 MiB margin only with 4 of every 5 o_proj in
+# host RAM, 14 more at 201.3 MB (192 MiB) each (the offloader's memory_allocated steps).
 CARD_MIB = 32607
 VRAM_MARGIN_MIB = 512
-SEPARATE_GRAPH_PEAK_MIB = 25566
-EAGER_MODULES_MIB = 1024
-GATHER_STAGING_MIB = -(-GATHER_ROWS * INT3_ROW_BYTES // 2**20)
-HOT_SLOTS_PER_LAYER = (
-    (CARD_MIB - VRAM_MARGIN_MIB - SEPARATE_GRAPH_PEAK_MIB - GATHER_STAGING_MIB - EAGER_MODULES_MIB)
-    * 2**20
-    // (MOE_LAYERS * INT3_ROW_BYTES)
-)
+ENGINE_NON_HOT_PEAK_MIB = 26462
+ENGINE_OFFLOAD_NUM_IN_GROUP = 4
+ENGINE_OPROJ_FREED_MIB = 14 * 192
+TOP_K = 8
+HOT_SLOTS_PER_LAYER = TOP_K
 HOT_GPU_MB = -(-HOT_SLOTS_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
 # The hot cache is allocated before the KV pool is sized from what the fraction leaves. The separate launch had 8.62 GiB
-# free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; less the hot cache, staging and EAGER,
-# 2,501 MiB remain, so the reserve (1 - fraction) x card must stay under ~1.2 GiB for the pool to keep its size.
+# free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; the reserve (1 - fraction) x card must
+# stay under ~1.2 GiB for the pool to keep its size. Run e2 kept it at this fraction.
 ENGINE_MEM_FRACTION_STATIC = 0.97
 
 # Pinned host RAM: 90 rows a layer on each node, 180 of a layer's 288 experts, 174,658 MiB (170.6 GiB of the experts'
@@ -185,7 +181,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     # eager breaks; prefill stays eager (--disable-cuda-graph still sets it, the decode flag wins for decode).
     breakable_graph: bool = False
     # The engine arm (engine_env): always the breakable decode graph, whose copy wait runs the CPU experts, with
-    # per-pass route recording for the dynamic hot cache and ENGINE_MEM_FRACTION_STATIC.
+    # per-pass route recording for the dynamic hot cache, ENGINE_MEM_FRACTION_STATIC and ENGINE_OFFLOAD_NUM_IN_GROUP.
     engine: bool = False
 
     def argv(self, *, python: str = PYTHON) -> list[str]:
@@ -219,7 +215,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--offload-group-size",
             "5",
             "--offload-num-in-group",
-            "3",
+            str(ENGINE_OFFLOAD_NUM_IN_GROUP if self.engine else 3),
             "--offload-prefetch-step",
             "2",
             "--mem-fraction-static",
