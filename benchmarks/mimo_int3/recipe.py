@@ -6,11 +6,17 @@ This is the launch of server run s1eaglebandtask at 3f95b2627d (2026-12-03): mea
 The handoff `docs/superpowers/handoffs/2026-12-09-mimo-dsv41-perf-port-and-toggle-names.md` says what DSV4.1 work
 can carry over and what each step needs.
 
-The INT3 experts do not go through the expert-stream engine (`SGLANG_EXPERT_STREAM_*`): they have their own per-layer
-cache and loader (`layers/moe/cpu_experts/gptq_int3_moe.py`), configured by the `SGLANG_GPTQ_INT3_*` names below.
+Two arms, measured on the same box until cutover (F214). The separate arm (`base_env`, `ServerArgs()`) keeps the INT3
+experts off the expert-stream engine: they have their own per-layer cache and loader
+(`layers/moe/cpu_experts/gptq_int3_moe.py`), configured by the `SGLANG_GPTQ_INT3_*` names below; with
+`breakable_graph=True` it is the 204.9 ms/token baseline. The engine arm (`engine_env`, `ServerArgs(engine=True)`)
+serves them through the engine on DSV4.1's route: a DIRECT GPU hot cache, CPU INT3 experts for its misses and row
+images mirrored on two drives.
 """
 
 from __future__ import annotations
+
+import json
 
 import msgspec
 
@@ -47,6 +53,59 @@ MAX_TOTAL_TOKENS = 8192
 SPEC_STEPS = 3
 
 
+# ---- The engine arm --------------------------------------------------------------------------------------------
+# Its settings are benchmarks/dsv41_baseline/arm_env.py's format-generic ones (base_env, dspark_env's verify keys);
+# the DSV4-only ones stay out: DSpark, Engram, layer-major prefill, RAM prefetch and its margin floors, mirror caps,
+# the EXL3 two-stage CPU spans and the EXL3 kernel's own pin switch.
+ROW_IMAGE_ROOTS = "/mnt/nvme0/mimo_int3:/mnt/nvme2/mimo_int3"
+# arm_env's node-0 layout (socket 0's cooler was fixed 2026-12-10): the server on 0-5 and siblings, the RAM-miss thread
+# busy-polling 26, 16 CPU expert workers a node (ThreadingConfig derives their cores).
+ENGINE_SERVER_CORES = "0-5,56-61"
+ENGINE_SPIN_CORE = 26
+ENGINE_CPU_EXPERTS_THREADS = 16
+CUDA_HOME = "/usr/local/cuda-13.2"
+# The CPU INT3 kernel is compiled into the expert-stream host module, which builds with GCC 15 only.
+GCC15_CXX = "/opt/rh/gcc-toolset-15/root/usr/bin/g++"
+
+# An expert in the kernels' planes (w13 and w2 low2 + high1 bits, FP16 scale per 128 weights); 288 a layer, top-8.
+INT3_ROW_BYTES = 14_745_600
+MOE_LAYERS = 69
+EXPERTS_PER_MOE_LAYER = 288
+# The graph gather's staging: one row per route of a 4-token verify (GptqInt3ExpertFormat.max_gather_rows), 450 MiB.
+GATHER_ROWS = (SPEC_STEPS + 1) * 8
+# DIRECT holds 2 x victim lanes of slots a layer: DSV4.1's 8 passes the gate (below the 32 routes) but needs 15,525 MiB,
+# so the gate's minimum; the CPU takes the other lanes.
+GRAPH_GATHER_VICTIM_LANES = 1
+
+# VRAM, provisional until the first engine launch measures it: the card's 32,607 MiB less a 512 MiB margin, the separate
+# arm's graph-build peak (25,566 MiB, run g3graph), the gather staging and CUDA_MODULE_LOADING=EAGER's ~1 GiB (measured
+# on DSV4.1, arm_env.MEM_FRACTION_STATIC) leaves 5,055 MiB: 5 slots a layer, 4,852 MiB.
+CARD_MIB = 32607
+VRAM_MARGIN_MIB = 512
+SEPARATE_GRAPH_PEAK_MIB = 25566
+EAGER_MODULES_MIB = 1024
+GATHER_STAGING_MIB = -(-GATHER_ROWS * INT3_ROW_BYTES // 2**20)
+HOT_SLOTS_PER_LAYER = (
+    (CARD_MIB - VRAM_MARGIN_MIB - SEPARATE_GRAPH_PEAK_MIB - GATHER_STAGING_MIB - EAGER_MODULES_MIB)
+    * 2**20
+    // (MOE_LAYERS * INT3_ROW_BYTES)
+)
+HOT_GPU_MB = -(-HOT_SLOTS_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
+# The hot cache is allocated before the KV pool is sized from what the fraction leaves. The separate launch had 8.62 GiB
+# free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; less the hot cache, staging and EAGER,
+# 2,501 MiB remain, so the reserve (1 - fraction) x card must stay under ~1.2 GiB for the pool to keep its size.
+ENGINE_MEM_FRACTION_STATIC = 0.97
+
+# Pinned host RAM: 90 rows a layer on each node, 180 of a layer's 288 experts, 174,658 MiB (170.6 GiB of the experts'
+# 272.9). The box had 314 GiB, 243 GiB available on 2026-12-11; this leaves ~72 GiB before the server's own host memory
+# (host embedding, offloaded o_proj, Python), so ~50 GiB if that is ~20 GiB (an estimate, not measured).
+PINNED_ROWS_PER_NODE_PER_LAYER = 90
+PINNED_NODE_MB = -(-PINNED_ROWS_PER_NODE_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
+PINNED_HOST_MB = 2 * PINNED_NODE_MB
+PINNED_HOST_NUMA_MB = f"0:{PINNED_NODE_MB},1:{PINNED_NODE_MB}"
+
+
+
 def base_env() -> dict[str, str]:
     """The server's environment beyond PYTHONPATH, which names the tree under test."""
     return {
@@ -67,12 +126,67 @@ def base_env() -> dict[str, str]:
     }
 
 
+def engine_env() -> dict[str, str]:
+    """The engine arm's environment beyond PYTHONPATH: base_env's model-level settings, none of its SGLANG_GPTQ_INT3_*
+    (which configure the separate path), and the expert-stream engine."""
+    separate = base_env()
+    shared = ("HF_HUB_OFFLINE", "TMPDIR", "OMP_NUM_THREADS", "PYTORCH_CUDA_ALLOC_CONF")
+    return {
+        **{name: separate[name] for name in shared},
+        "SGLANG_ENABLE_MIMO_HOST_INPUT_EMBEDDING": "1",
+        "CUDA_HOME": CUDA_HOME,
+        "CXX": GCC15_CXX,
+        "SGLANG_EXL3_CPU_CXX": GCC15_CXX,
+        # The copy engine refuses to start without it (arm_env); its ~1 GiB is in HOT_GPU_MB's derivation.
+        "CUDA_MODULE_LOADING": "EAGER",
+        "SGLANG_EXPERT_STREAM_ENABLE": "1",
+        "SGLANG_EXPERT_STREAM_EXPERT_DIR": MODEL_PATH,
+        "SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256": MANIFEST_SHA256,
+        "SGLANG_EXPERT_STREAM_ROW_SOURCE": "row_images",
+        # A full copy per drive; no weights, so reads split equally.
+        "SGLANG_EXPERT_STREAM_MIRROR": json.dumps({"dirs": ROW_IMAGE_ROOTS}),
+        "SGLANG_EXPERT_STREAM_FILE_READER": "uring_direct",
+        "SGLANG_EXPERT_STREAM_PINNED_HOST_MB": str(PINNED_HOST_MB),
+        "SGLANG_EXPERT_STREAM_PINNED_HOST_NUMA_MB": PINNED_HOST_NUMA_MB,
+        "SGLANG_EXPERT_STREAM_HOT_GPU_MB": str(HOT_GPU_MB),
+        "SGLANG_EXPERT_STREAM_ENABLE_HOT_DYNAMIC": "1",
+        "SGLANG_EXPERT_STREAM_HOT_UPDATE_PREFILL_TOKENS": "256",
+        "SGLANG_EXPERT_STREAM_HOT_UPDATE_DECODE_FORWARDS": "1",
+        "SGLANG_EXPERT_STREAM_HOT_MIN_RESIDENCE_FORWARDS": "8",
+        "SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS": "0",
+        "SGLANG_EXPERT_STREAM_ENABLE_ASYNC_RESIDENCY_SCORES": "0",
+        "SGLANG_EXPERT_STREAM_HOT_LOG_INTERVAL": "64",
+        # DIRECT residency: the graph gather writes misses into victim slots.
+        "SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE": "1",
+        "SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE": "2",
+        "SGLANG_EXPERT_STREAM_LEGACY_PREFETCH_MAX_CANDIDATES": "0",
+        "SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER": "1",
+        "SGLANG_EXPERT_STREAM_ENABLE_FUSED_PLAN": "1",
+        "SGLANG_EXPERT_STREAM_RAM_MISS_TIMEOUT_MS": "2000",
+        "SGLANG_EXPERT_STREAM_COPY_MODE": "copy_engine",
+        "SGLANG_EXPERT_STREAM_ENABLE_SM_SMALL_COPIES": "1",
+        # Needs --expert-distribution-recorder-mode (ServerArgs(engine=True) passes per_pass).
+        "SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE": "1",
+        "SGLANG_EXPERT_STREAM_NUMA_CORES": f"0:ram={ENGINE_SPIN_CORE}",
+        "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS": "1",
+        "SGLANG_EXPERT_STREAM_CPU_EXPERTS_THREADS": str(ENGINE_CPU_EXPERTS_THREADS),
+        # The graphed EAGLE verify: a lane per route, the first GRAPH_GATHER_VICTIM_LANES VRAM victims, the rest CPU lanes.
+        "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES": str(GRAPH_GATHER_VICTIM_LANES),
+        "SGLANG_RAGGED_VERIFY_MODE": "static",
+        # Off for MiMo until it has a calibration of its own (F214, Profile).
+        "SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH": "0",
+    }
+
+
 class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     port: int = PORT
     host: str = "127.0.0.1"
     # Decode in the breakable CUDA graph at batch size 1, the CPU expert call and the host embedding gather as its
     # eager breaks; prefill stays eager (--disable-cuda-graph still sets it, the decode flag wins for decode).
     breakable_graph: bool = False
+    # The engine arm (engine_env): always the breakable decode graph, whose copy wait runs the CPU experts, with
+    # per-pass route recording for the dynamic hot cache and ENGINE_MEM_FRACTION_STATIC.
+    engine: bool = False
 
     def argv(self, *, python: str = PYTHON) -> list[str]:
         """`sglang.launch_server` with the measured flags."""
@@ -109,7 +223,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--offload-prefetch-step",
             "2",
             "--mem-fraction-static",
-            str(MEM_FRACTION_STATIC),
+            str(ENGINE_MEM_FRACTION_STATIC if self.engine else MEM_FRACTION_STATIC),
             "--context-length",
             str(CONTEXT_LENGTH),
             "--max-running-requests",
@@ -138,17 +252,25 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
                     "--cuda-graph-max-bs-decode",
                     "1",
                 ]
-                if self.breakable_graph
+                if self.breakable_graph or self.engine
                 else []
             ),
+            *(["--expert-distribution-recorder-mode", "per_pass"] if self.engine else []),
         ]
 
     def command(self, *, python: str = PYTHON) -> list[str]:
         """argv under the GPU lock, the memory policy and the server's cores."""
+        if self.engine:
+            # No interleave: the pinned tier binds each node's share itself (PINNED_HOST_NUMA_MB), as arm_env's arms do.
+            return ["flock", GPU_LOCK, "taskset", "-c", ENGINE_SERVER_CORES, *self.argv(python=python)]
         return ["flock", GPU_LOCK, *NUMA, "taskset", "-c", SERVER_CORES, *self.argv(python=python)]
 
 
 if __name__ == "__main__":
     import shlex
+    import sys
 
-    print(" ".join(f"{k}={shlex.quote(v)}" for k, v in base_env().items()), shlex.join(ServerArgs().command()))
+    # `recipe.py engine` prints the engine arm's launch; no argument, the separate arm's.
+    engine = sys.argv[1:] == ["engine"]
+    env = engine_env() if engine else base_env()
+    print(" ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()), shlex.join(ServerArgs(engine=engine).command()))
