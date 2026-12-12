@@ -106,7 +106,22 @@ def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fracti
     assert int(ns.chunked_prefill_size) == int(ns.max_prefill_tokens) == recipe.ENGINE_PREFILL_CHUNK == 2048
     assert separate[separate.index("--chunked-prefill-size") + 1] == str(recipe.CONTEXT_LENGTH)
     assert int(ns.offload_num_in_group) == 3
-    assert engine[len(separate) :] == ["--expert-distribution-recorder-mode", "per_pass"]
+    assert engine[len(separate) :] == [
+        "--expert-distribution-recorder-mode",
+        "per_pass",
+        "--weight-loader-drop-cache-after-load",
+    ]
+
+
+def test_only_the_engine_arm_drops_the_checkpoint_page_cache_before_its_tier_faults_in():
+    """Run e7 started its 143,608 MiB tier with the checkpoint's ~42 GB still cached and took 655 s to healthy."""
+    from sglang.srt.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    assert parser.parse_args(recipe.ServerArgs(engine=True).argv()[3:]).weight_loader_drop_cache_after_load is True
+    for separate in (recipe.ServerArgs(), recipe.ServerArgs(breakable_graph=True)):
+        assert parser.parse_args(separate.argv()[3:]).weight_loader_drop_cache_after_load is False
 
 
 def test_the_engine_arm_names_no_separate_path_setting():

@@ -267,6 +267,9 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
                 else []
             ),
             *(["--expert-distribution-recorder-mode", "per_pass"] if self.engine else []),
+            # The checkpoint's ~42 GB of page cache (run e7) would otherwise stand where the 143,608 MiB pinned tier
+            # faults in next, which then waits on direct reclaim and compaction. fadvise only reads the files.
+            *(["--weight-loader-drop-cache-after-load"] if self.engine else []),
         ]
 
     def command(self, *, python: str = PYTHON) -> list[str]:
