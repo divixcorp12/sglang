@@ -50,7 +50,7 @@ def _check(cfg, budgets) -> None:
     if not isinstance(graph, CudaGraphConfig):
         # The first offload pass runs before parse_cuda_graph_config; the pass after parsing runs every check below.
         return
-    check_speculative_decode(cfg, graph)
+    check_speculative_decode(cfg, graph, label=_LABEL)
     if graph.decode.backend == Backend.DISABLED:
         _EAGER.check(cfg, budgets)
         return
@@ -63,7 +63,7 @@ def _check(cfg, budgets) -> None:
     # Before the shared eager checks, as for EXL3: CPU experts need the residency update on, at stage 2.
     _check_slot_map()
     _check_cpu_experts(budgets)
-    _check_direct_residency(budgets)
+    _check_direct_residency(budgets, label=_LABEL)
     # The shared eager check refuses graph gather; decode graphs may use it.
     _EAGER.check(_EagerGraphView(cfg), dataclasses.replace(budgets, graph_gather=False))
     check_multi_stream_overlap_off(label=_LABEL)

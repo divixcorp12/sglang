@@ -11,7 +11,7 @@ does not build, a model beyond the profile's caps, or CPU experts or a draft req
 a format or profile that only has a stub, refuse at startup.
 
 The pieces around it: ``startup`` (the checks), ``row_backend`` (a layer's slot table and
-gather), ``formats/exl3_tables`` (the EXL3 flat tables the native reader runs from).
+gather), ``formats/exl3_tables`` (the flat tables the native reader runs from, for every row-image format).
 """
 
 from __future__ import annotations
@@ -132,6 +132,9 @@ CPU_STATS_LOG_BATCHES = 64
 # arming, which the module-load guard drains for.
 COPY_ENGINE_MODULE_LOADING = "EAGER"
 
+# The message prefix where no format is at hand; a service prefixes its format's key (ExpertEngineService._ram_miss).
+_RAM_MISS = "RAM miss"
+
 
 def check_copy_engine_module_loading(environ: Mapping[str, str]) -> None:
     """Refuse the copy engine unless ``CUDA_MODULE_LOADING`` is EAGER.
@@ -141,7 +144,7 @@ def check_copy_engine_module_loading(environ: Mapping[str, str]) -> None:
     value = environ.get("CUDA_MODULE_LOADING", "")
     if value != COPY_ENGINE_MODULE_LOADING:
         raise RuntimeError(
-            "exl3 RAM miss: SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine needs CUDA_MODULE_LOADING="
+            f"{_RAM_MISS}: SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine needs CUDA_MODULE_LOADING="
             f"{COPY_ENGINE_MODULE_LOADING} in the server's environment (it is {value or 'unset'}): a kernel loaded "
             "lazily after the copy engine arms can hold its copies back until the RAM-miss deadline stops the server. "
             "EAGER costs ~1 GiB of device memory; raise --mem-fraction-static by ~0.03."
@@ -252,6 +255,8 @@ class ExpertEngineService:
         # NVTX ranges around the eager host-use pause's stream sync and thread pause.
         self._sync_wait_nvtx = self.config.stream.trace.sync_wait_nvtx
         self.expert_format = expert_format
+        # Every service message's prefix, as the native error_prefix() spells it ("exl3 RAM miss" for EXL3).
+        self._ram_miss = f"{expert_format.key} RAM miss"
         self.profile = profile
         # (format, router): which transport build this service loads; refused here when the pair is not built.
         self.build_key = resolve_transport_build(expert_format=expert_format, profile=profile)
@@ -341,7 +346,7 @@ class ExpertEngineService:
         """Register a layer's slot table; only valid before the service starts."""
         if self.host is not None:
             raise RuntimeError(
-                "exl3 RAM miss: a pinned tier was built after the service started"
+                f"{self._ram_miss}: a pinned tier was built after the service started"
             )
         self.tables[layer_id] = table
 
@@ -354,7 +359,7 @@ class ExpertEngineService:
         """
         if self.host is not None:
             raise RuntimeError(
-                "exl3 RAM miss: the graph gather width was planned after the service started"
+                f"{self._ram_miss}: the graph gather width was planned after the service started"
             )
         self._gather_routes_planned = max(self._gather_routes_planned, int(routes))
         planned = max(1, int(rows))
@@ -369,7 +374,7 @@ class ExpertEngineService:
         """Plan the staging slots a row reserves under spill: the victim lanes, since only live misses stage (a forced
         miss is read into a RAM victim). Only valid before the service starts; the widest plan wins."""
         if self.host is not None:
-            raise RuntimeError("exl3 RAM miss: the staging width was planned after the service started")
+            raise RuntimeError(f"{self._ram_miss}: the staging width was planned after the service started")
         planned = max(1, int(rows))
         self._staging_planned = planned if self._staging_planned is None else max(self._staging_planned, planned)
 
@@ -378,7 +383,7 @@ class ExpertEngineService:
         """The started build's wire; raises before ``ensure_started`` fixes the lane count."""
         if self._wire is None:
             raise RuntimeError(
-                "exl3 RAM miss: the build's wire is read before the service started"
+                f"{self._ram_miss}: the build's wire is read before the service started"
             )
         return self._wire
 
@@ -418,7 +423,7 @@ class ExpertEngineService:
         )
         if short:
             raise ValueError(
-                f"exl3 RAM miss: spill reads every forced CPU miss into a RAM victim; layer {streamer.layer_id}'s "
+                f"{self._ram_miss}: spill reads every forced CPU miss into a RAM victim; layer {streamer.layer_id}'s "
                 f"node ranges (group, slots, needed) {short} are too small: raise SGLANG_EXPERT_STREAM_PINNED_HOST_NUMA_MB "
                 "or lower SGLANG_EXPERT_STREAM_HOT_GPU_MB"
             )
@@ -436,7 +441,7 @@ class ExpertEngineService:
             if short:
                 g, lo, hi, staging = short[0]
                 raise RuntimeError(
-                    f"exl3 RAM miss: SGLANG_EXPERT_STREAM_RAM_PREFETCH_SPEC_SHARE={share} leaves layer {layer_id}'s group {g} "
+                    f"{self._ram_miss}: SGLANG_EXPERT_STREAM_RAM_PREFETCH_SPEC_SHARE={share} leaves layer {layer_id}'s group {g} "
                     f"slots [{lo}, {hi}) fewer than 2 assignable slots after {staging} staging and {share} pool "
                     "slots: lower the share or raise the pinned tier"
                 )
@@ -454,16 +459,17 @@ class ExpertEngineService:
             short = full_layer_shortfall(ranges, staging_width=self.staging_width(), share=share, experts=experts)
             if short:
                 raise ValueError(
-                    f"exl3 RAM miss: layer {layer_id} is in SGLANG_EXPERT_STREAM_PINNED_HOST_FULL_LAYERS, but its {capacity} "
+                    f"{self._ram_miss}: layer {layer_id} is in SGLANG_EXPERT_STREAM_PINNED_HOST_FULL_LAYERS, but its {capacity} "
                     f"slots leave groups (group, assignable slots, homed experts) {short} short of every expert"
                 )
 
     @staticmethod
     def _configured_layer_splits(
-        tables, lanes: int, *, cpu_experts: bool, split: Optional[CpuSplitConfig] = None
+        tables, lanes: int, *, cpu_experts: bool, label: str, split: Optional[CpuSplitConfig] = None
     ) -> dict[int, list[int]]:
         """SGLANG_EXPERT_STREAM_CPU_SPLIT's layer_tables (``split``; the process's when None) for a ``lanes``-lane
-        build; refused without CPU experts (``cpu_experts``) or for a layer the service does not stream."""
+        build; refused without CPU experts (``cpu_experts``) or for a layer the service does not stream. ``label``
+        prefixes the messages."""
         from sglang.srt.layers.moe.cpu_experts.service import configured_layer_splits
 
         splits = configured_layer_splits(lanes, config=split)
@@ -471,16 +477,16 @@ class ExpertEngineService:
             return splits
         if not cpu_experts:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_CPU_SPLIT's layer_tables needs SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS"
+                f"{label}: SGLANG_EXPERT_STREAM_CPU_SPLIT's layer_tables needs SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS"
             )
         unknown = sorted(set(splits) - {int(layer_id) for layer_id in tables.layer_ids})
         if unknown:
             raise ValueError(
-                f"exl3 RAM miss: SGLANG_EXPERT_STREAM_CPU_SPLIT's layer_tables names layers {unknown}, which are not "
+                f"{label}: SGLANG_EXPERT_STREAM_CPU_SPLIT's layer_tables names layers {unknown}, which are not "
                 "streamed"
             )
         for layer_id, split in sorted(splits.items()):
-            logger.info("exl3 RAM miss: layer %d uses its own CPU split %s on every node", layer_id, split)
+            logger.info("%s: layer %d uses its own CPU split %s on every node", label, layer_id, split)
         return splits
 
     def _fill_full_layer(self, streamer) -> None:
@@ -490,9 +496,10 @@ class ExpertEngineService:
         mapping = self.host.mapping(self.row_of(streamer.layer_id))
         missing = [expert for expert, slot in enumerate(mapping) if slot < 0]
         if missing:
-            raise RuntimeError(f"exl3 RAM miss: full layer {streamer.layer_id} could not map experts {missing}")
+            raise RuntimeError(f"{self._ram_miss}: full layer {streamer.layer_id} could not map experts {missing}")
         logger.info(
-            "exl3 RAM miss: full layer %d maps all %d experts (filled in %.2f s)",
+            "%s: full layer %d maps all %d experts (filled in %.2f s)",
+            self._ram_miss,
             streamer.layer_id,
             streamer.num_experts,
             time.perf_counter() - began,
@@ -515,7 +522,7 @@ class ExpertEngineService:
         # fail with an opaque "unknown handle".
         if self._shut_down:
             raise RuntimeError(
-                "exl3 RAM miss: the option C service was shut down; its pinned tiers are closed"
+                f"{self._ram_miss}: the option C service was shut down; its pinned tiers are closed"
             )
 
     def draft_host(self, areas, *, fatal_wait_s: float):
@@ -527,12 +534,12 @@ class ExpertEngineService:
         self.ensure_started()
         if self.cpu_experts is None:
             raise RuntimeError(
-                "exl3 RAM miss: the draft shares the CPU expert team, but SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS is off"
+                f"{self._ram_miss}: the draft shares the CPU expert team, but SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS is off"
             )
         if self.gpu_group is None:
             gpu_node, nodes = self._gpu_node_placement
             raise RuntimeError(
-                f"exl3 RAM miss: the draft runs on the GPU's node {gpu_node} CPU expert team, but the tier's placement "
+                f"{self._ram_miss}: the draft runs on the GPU's node {gpu_node} CPU expert team, but the tier's placement "
                 f"(SGLANG_EXPERT_STREAM_PINNED_HOST_NUMA_MB) covers only nodes {nodes}; place the tier on node {gpu_node} too"
             )
         return self.host.draft_source(areas, fatal_wait_s=fatal_wait_s, group=self.gpu_group)
@@ -553,12 +560,12 @@ class ExpertEngineService:
         stream = self.config.stream
         if stream.trace.router_capture_path and not get_exl3_stream_trace().enabled:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_TRACE's router_capture_path needs its expert_path: the "
+                f"{self._ram_miss}: SGLANG_EXPERT_STREAM_TRACE's router_capture_path needs its expert_path: the "
                 "router capture is written by the stage trace's graph route log"
             )
         if stream.trace.residency_capture and not stream.trace.router_capture_path:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_TRACE's residency_capture needs its router_capture_path: the "
+                f"{self._ram_miss}: SGLANG_EXPERT_STREAM_TRACE's residency_capture needs its router_capture_path: the "
                 "residency capture is written beside the router capture"
             )
         streamers = {
@@ -572,7 +579,7 @@ class ExpertEngineService:
         ]
         if missing:
             raise RuntimeError(
-                f"exl3 RAM miss: layers {missing} have no pinned tier yet"
+                f"{self._ram_miss}: layers {missing} have no pinned tier yet"
             )
         fmt = next(iter(streamers.values())).format
         check_requested_capabilities(
@@ -586,7 +593,7 @@ class ExpertEngineService:
         layout_names, _ = host_layout(layout=self.build_key, lanes=lanes)
         if layout_names != fmt.names:
             raise RuntimeError(
-                f"exl3 RAM miss: the host module's layout {layout_names} is not the format's names {fmt.names}"
+                f"{self._ram_miss}: the host module's layout {layout_names} is not the format's names {fmt.names}"
             )
         numa = ThreadingConfig.from_env(
             cpu_experts=stream.cpu_experts.enabled,
@@ -597,7 +604,7 @@ class ExpertEngineService:
         self.gpu_group = next((p.group for p in numa.plans if p.node == numa.gpu_node), None)
         self._gpu_node_placement = (numa.gpu_node, [p.node for p in numa.plans])
         for line in numa.log_lines():
-            logger.info("exl3 RAM miss %s", line)
+            logger.info("%s %s", self._ram_miss, line)
         node_ranges = None
         if numa.nodes > 1:
             # Rows in layer order, as exl3_ram_miss_tables numbers them; a slot across a seam is in no range.
@@ -611,7 +618,11 @@ class ExpertEngineService:
         self._node_ranges = node_ranges
         self._check_full_layers(tables, fmt.num_experts(next(iter(streamers.values())).layer))
         layer_splits = self._configured_layer_splits(
-            tables, wire_layout(lanes).lanes, cpu_experts=stream.cpu_experts.enabled, split=stream.cpu_experts.split
+            tables,
+            wire_layout(lanes).lanes,
+            cpu_experts=stream.cpu_experts.enabled,
+            label=self._ram_miss,
+            split=stream.cpu_experts.split,
         )
         pin = torch.cuda.is_available()
         self._wire = wire_layout(lanes, numa.nodes)
@@ -646,7 +657,8 @@ class ExpertEngineService:
             if caps is not None:
                 host.set_mirror_caps(caps)
             logger.info(
-                "exl3 RAM miss mirror roots: %s",
+                "%s mirror roots: %s",
+                self._ram_miss,
                 "static split" if caps is None
                 else "dynamic, in-flight caps " + ",".join(str(c) for c in caps),
             )
@@ -656,8 +668,9 @@ class ExpertEngineService:
             spec_share = ram_prefetch_spec_share(config=stream)
             if model_fully_pinned(config=stream):
                 logger.info(
-                    "exl3 RAM miss: every streamed layer is in SGLANG_EXPERT_STREAM_PINNED_HOST_FULL_LAYERS, so every "
+                    "%s: every streamed layer is in SGLANG_EXPERT_STREAM_PINNED_HOST_FULL_LAYERS, so every "
                     "expert is mapped in RAM and none can miss: staging is off (0 staging slots a row)%s",
+                    self._ram_miss,
                     "; the RAM prefetch is off although SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH=1, as no expert is "
                     "left on NVMe to prefetch (no pool, scorer or speculative cores)"
                     if stream.prefetch.ram.enabled
@@ -666,7 +679,7 @@ class ExpertEngineService:
             if spec_share:
                 if not stream.cpu_experts.enabled:
                     raise RuntimeError(
-                        "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH needs "
+                        f"{self._ram_miss}: SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH needs "
                         "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS"
                     )
                 self._check_pool_room(tables, spec_share)
@@ -687,7 +700,14 @@ class ExpertEngineService:
             cpu_experts = None
             if stream.cpu_experts.enabled:
                 cpu_experts = self._start_cpu_experts(
-                    host, fmt, streamers, pin, numa, self._gather_routes_planned, stream=stream
+                    host,
+                    fmt,
+                    streamers,
+                    pin,
+                    numa,
+                    self._gather_routes_planned,
+                    stream=stream,
+                    label=self._ram_miss,
                 )
             spec_gpu = (
                 self._enable_ram_prefetch(
@@ -698,6 +718,7 @@ class ExpertEngineService:
                     profile_floors=self.profile.ram_prefetch_margin_floors,
                     pin=pin,
                     config=self.config,
+                    label=self._ram_miss,
                 )
                 if spec_share
                 else None
@@ -720,7 +741,7 @@ class ExpertEngineService:
                     # The no-op recorder drops pre-forward observers, so the share would
                     # never be set.
                     raise RuntimeError(
-                        "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE needs the expert distribution recorder "
+                        f"{self._ram_miss}: SGLANG_EXPERT_STREAM_ENABLE_PREFILL_SHARE needs the expert distribution recorder "
                         "(--expert-distribution-recorder-mode), which calls the pre-forward observer that sets it"
                     )
                 self._prefill_share_rows = self._size_prefill_share(tables, spec_share)
@@ -741,7 +762,8 @@ class ExpertEngineService:
                 demands, seconds = fault
                 host.inject(delay_s=seconds, delay_after_demands=demands)
                 logger.warning(
-                    "exl3 RAM miss TEST FAULT: demand reads sleep %.1f s after %d demands",
+                    "%s TEST FAULT: demand reads sleep %.1f s after %d demands",
+                    self._ram_miss,
                     seconds,
                     demands,
                 )
@@ -774,8 +796,9 @@ class ExpertEngineService:
         if share_recorder is not None:
             share_recorder.register_pre_forward_observer(self._set_prefill_share)
         logger.info(
-            "exl3 RAM miss thread started: %d layers, %d files, slot bytes %d, wait timeout %d ms, "
+            "%s thread started: %d layers, %d files, slot bytes %d, wait timeout %d ms, "
             "copy engine %s, CPU experts %s, RAM prefetch %s, build %s",
+            self._ram_miss,
             len(tables.layer_ids),
             len(tables.paths),
             tables.slot_bytes,
@@ -796,9 +819,10 @@ class ExpertEngineService:
         planned_routes: int = 0,
         *,
         stream: Optional[ExpertStreamConfig] = None,
+        label: str = _RAM_MISS,
     ):
         """Build the CPU expert service for ``SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS``; ``stream`` is the service's
-        config (``resolved_config().stream`` when None).
+        config (``resolved_config().stream`` when None), ``label`` its message prefix.
 
         Runs after the copy engine is enabled and before the service thread starts. CPU
         lanes complete in the copy wait and leave the fused MoE through its fused route
@@ -814,17 +838,17 @@ class ExpertEngineService:
         stream = resolved_config().stream if stream is None else stream
         if stream.copy.mode is not CopyMode.COPY_ENGINE:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine"
+                f"{label}: SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine"
             )
         if stream.prefetch.shadow.pull_mode is not PullMode.OFF:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS cannot run with the prefetch pull join"
+                f"{label}: SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS cannot run with the prefetch pull join"
             )
         if not stream.copy.fused_plan:
             # Only the fused plan sorts the miss lanes, which makes the tail lanes the
             # lowest-scored.
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs SGLANG_EXPERT_STREAM_ENABLE_FUSED_PLAN"
+                f"{label}: SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS needs SGLANG_EXPERT_STREAM_ENABLE_FUSED_PLAN"
             )
         # Rows in layer order, as exl3_ram_miss_tables numbers them.
         caches = {
@@ -835,14 +859,14 @@ class ExpertEngineService:
         hidden = {trait.hidden_size(slabs) for slabs in caches.values()}
         if len(hidden) != 1:
             raise RuntimeError(
-                f"exl3 RAM miss: CPU experts need one hidden size, the layers have {hidden}"
+                f"{label}: CPU experts need one hidden size, the layers have {hidden}"
             )
         # A DSpark verify gathers tokens x top_k routes a layer; the CPU rows hold that many tokens.
         # The service starts before the streamers enable their graph gather, so the planned routes stand in for it.
         for layer_id, s in streamers.items():
             if (s.graph_gather_rows or planned_routes) and getattr(s.layer, "top_k", None) is None:
                 raise RuntimeError(
-                    f"exl3 RAM miss: layer {layer_id}'s experts module has no top_k, which "
+                    f"{label}: layer {layer_id}'s experts module has no top_k, which "
                     "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS sizes its rows from"
                 )
         tokens = max(
@@ -878,12 +902,13 @@ class ExpertEngineService:
         profile_floors: Optional[str],
         pin: bool = False,
         config: Optional[ResolvedConfig] = None,
+        label: str = _RAM_MISS,
     ):
         """Start the RAM prefetch over the pool reserved at start, each group's speculative thread on its plan's spare
         cores. CPU scorer: the router gates the model registered at load, copied to host memory once; returns None.
         GPU scorer: the targets and a candidate page (pinned when ``pin``) the host reads; returns the GpuScorer whose
         per-row table attach builds. ``profile_floors`` is the model profile's margin floors, used when none is set.
-        ``config`` is the service's (``resolved_config()`` when None)."""
+        ``config`` is the service's (``resolved_config()`` when None), ``label`` its message prefix."""
         from sglang.srt.layers.moe.ram_prefetch import (
             SCORERS,
             GpuScorer,
@@ -897,7 +922,7 @@ class ExpertEngineService:
         config = resolved_config() if config is None else config
         if cpu_experts is None:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH needs SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS"
+                f"{label}: SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH needs SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS"
             )
         ram = config.stream.prefetch.ram
         scorer = ram.scorer
@@ -948,7 +973,7 @@ class ExpertEngineService:
             if learned is not None:
                 from sglang.srt.layers.moe.ram_prefetch_learned_head import describe
 
-                logger.info("exl3 RAM miss prefetch: %s", describe(learned))
+                logger.info("%s prefetch: %s", label, describe(learned))
         else:
             # Off node 0, which the tier keeps near full (DSV41_REFERENCE.md section 33.12).
             node = numa.plans[-1].node if numa.nodes > 1 else None
@@ -968,8 +993,9 @@ class ExpertEngineService:
             )
             targets, result = tables.targets, None
         logger.info(
-            "exl3 RAM miss prefetch: %d of %d rows target %s, %s scorer, %d per token, %d per layer%s, "
+            "%s prefetch: %d of %d rows target %s, %s scorer, %d per token, %d per layer%s, "
             "cores %s, %s, promote landed rows %s",
+            label,
             int((targets[:, 0] >= 0).sum()),
             len(layer_ids),
             "the next layer" if horizon == 1 else f"layer +{horizon}",
@@ -995,12 +1021,12 @@ class ExpertEngineService:
         starts."""
         if not copy_engine:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS needs SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine, "
+                f"{self._ram_miss}: SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS needs SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine, "
                 "which copies the drips"
             )
         if spec_gpu is None:
             raise RuntimeError(
-                "exl3 RAM miss: SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS needs SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH with "
+                f"{self._ram_miss}: SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS needs SGLANG_EXPERT_STREAM_ENABLE_RAM_PREFETCH with "
                 "SGLANG_EXPERT_STREAM_RAM_PREFETCH_SCORER=gpu, whose scoring picks the drips"
             )
         host.enable_gpu_drip(
@@ -1012,7 +1038,8 @@ class ExpertEngineService:
         )
         self._drip = (drip.slots, drip.picks)
         logger.info(
-            "exl3 RAM miss GPU drip: %d scratch slots, %d picks per scored record, %d KiB chunks",
+            "%s GPU drip: %d scratch slots, %d picks per scored record, %d KiB chunks",
+            self._ram_miss,
             drip.slots,
             drip.picks,
             drip.chunk_kb,
@@ -1031,7 +1058,7 @@ class ExpertEngineService:
             self.host.set_drip_scratch(self._drip_scratch, self._drip_table)
         shapes = [(tuple(d.shape[1:]), d.dtype) for d in destinations]
         if shapes != [(tuple(s.shape[1:]), s.dtype) for s in self._drip_scratch]:
-            raise ValueError(f"exl3 RAM miss GPU drip: row {row}'s destinations {shapes} differ from the scratch's")
+            raise ValueError(f"{self._ram_miss} GPU drip: row {row}'s destinations {shapes} differ from the scratch's")
         return expert_row_segments(list(zip(self._drip_scratch, destinations)))
 
     def before_host_use(self) -> None:
@@ -1089,7 +1116,7 @@ class ExpertEngineService:
             updater = getattr(manager, "gpu_residency", None)
             if updater is None or not updater.insert_direct:
                 raise RuntimeError(
-                    "exl3 RAM miss: the service needs DIRECT residency (SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, "
+                    f"{self._ram_miss}: the service needs DIRECT residency (SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, "
                     "SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2): every record carries its hot set, and the CPU experts' "
                     "miss lanes are ordered by its ranking"
                 )
@@ -1107,7 +1134,7 @@ class ExpertEngineService:
             # The post kernel requests min(count, lanes) lanes and traps on a wider
             # plan. A verify's misses take lanes, not its routes.
             raise ValueError(
-                f"exl3 RAM miss: layer {streamer.layer_id} gathers up to {streamer.graph_gather_rows} rows "
+                f"{self._ram_miss}: layer {streamer.layer_id} gathers up to {streamer.graph_gather_rows} rows "
                 f"({width} miss lanes) per call but the service requests at most {self.lanes} lanes"
             )
         cache = streamer.hot_cache
@@ -1221,7 +1248,8 @@ class ExpertEngineService:
         # Fully pinned: no miss, so no staging (staging_width).
         if staged < want and not model_fully_pinned(config=self.config.stream):
             logger.warning(
-                "exl3 RAM miss: row %d stages %d slots, not %d: its tier has %d",
+                "%s: row %d stages %d slots, not %d: its tier has %d",
+                self._ram_miss,
                 row,
                 staged,
                 want,
@@ -1234,7 +1262,7 @@ class ExpertEngineService:
         if self.copy_engine:
             if list(previous.segments) != [streamer.row_tag]:
                 raise ValueError(
-                    f"exl3 RAM miss copy engine: layer {streamer.layer_id} has copy tables {list(previous.segments)}"
+                    f"{self._ram_miss} copy engine: layer {streamer.layer_id} has copy tables {list(previous.segments)}"
                 )
             segments = previous.segments[streamer.row_tag]
             if self.sm_small_copies:
@@ -1243,7 +1271,7 @@ class ExpertEngineService:
                 names = list(streamer._graph_sources)
                 if len(names) != segments.table.shape[0]:
                     raise ValueError(
-                        f"exl3 RAM miss: layer {streamer.layer_id}'s copy table does not match its sources {names}"
+                        f"{self._ram_miss}: layer {streamer.layer_id}'s copy table does not match its sources {names}"
                     )
                 sm_mask = sm_copy_mask(names, self.lanes, build=self.build_key)
                 copy_sm = sm_copy_table(segments, sm_mask) if sm_mask else None
@@ -1434,16 +1462,17 @@ class ExpertEngineService:
         forced = self.config.stream.copy.prefill.share_rows
         if forced is not None and forced < 1:
             raise ValueError(
-                f"exl3 RAM miss: SGLANG_EXPERT_STREAM_FORCE_PREFILL_SHARE_ROWS={forced} must be at least 1"
+                f"{self._ram_miss}: SGLANG_EXPERT_STREAM_FORCE_PREFILL_SHARE_ROWS={forced} must be at least 1"
             )
         if not usable:
-            logger.info("exl3 RAM miss prefill share: every layer is a full layer and admits nothing, so no share")
+            logger.info("%s prefill share: every layer is a full layer and admits nothing, so no share", self._ram_miss)
             return 0
         computed = prefill_share_rows(list(usable.values()))
         rows = computed if forced is None else forced
         logger.info(
-            "exl3 RAM miss prefill share: %d rows per layer (%s; computed %d = %.2f x the smallest layer's %d usable "
+            "%s prefill share: %d rows per layer (%s; computed %d = %.2f x the smallest layer's %d usable "
             "rows; usable rows per layer %d-%d over %d admitting layers, staging %d and pool %d slots per group)",
+            self._ram_miss,
             rows,
             "computed" if forced is None else "SGLANG_EXPERT_STREAM_FORCE_PREFILL_SHARE_ROWS",
             computed,
@@ -1535,8 +1564,8 @@ class ExpertEngineService:
         )
         log = logger.info if report.quiet else logger.warning
         log(
-            "exl3 RAM miss copy engine calibration starts %s, %d decode forwards since capture, device drained; %s",
-            since, self._copy_decodes, report.line(),
+            "%s copy engine calibration starts %s, %d decode forwards since capture, device drained; %s",
+            self._ram_miss, since, self._copy_decodes, report.line(),
         )
         self._arm_copy_engine()
         return report
@@ -1551,7 +1580,8 @@ class ExpertEngineService:
             self.host.arm_copy_engine()
             self._copy_armed = True
             logger.info(
-                "exl3 RAM miss copy engine armed after %d decode forwards since capture",
+                "%s copy engine armed after %d decode forwards since capture",
+                self._ram_miss,
                 self._copy_decodes,
             )
 
@@ -1584,8 +1614,8 @@ class ExpertEngineService:
         overrides = split.model_costs
         if split_model_overrides_complete(overrides, self.wire.nodes):
             costs = calib.costs_from_words(split_model_words(self.wire.nodes, overrides), self.wire.nodes)
-            logger.info("exl3 RAM miss split model: every cost from SGLANG_EXPERT_STREAM_CPU_SPLIT's model_costs, not "
-                        "calibrated: %s", costs.line())
+            logger.info("%s split model: every cost from SGLANG_EXPERT_STREAM_CPU_SPLIT's model_costs, not "
+                        "calibrated: %s", self._ram_miss, costs.line())
         else:
             services = self.cpu_experts.services
             before = [self.host.cpu_stats(s.group) for s in services]
@@ -1596,14 +1626,14 @@ class ExpertEngineService:
                     reps=split.calibration_reps, staging_width=self.staging_width(),
                 )
             except (calib.SplitModelCalibrationError, RuntimeError, torch.cuda.OutOfMemoryError) as error:
-                logger.warning("exl3 RAM miss split model calibration failed (%s): the model stays off and the split "
-                               "table types the CPU's lanes", error)
+                logger.warning("%s split model calibration failed (%s): the model stays off and the split "
+                               "table types the CPU's lanes", self._ram_miss, error)
                 return
             finally:
                 for service, stats in zip(services, before):
                     service.exclude_calibration_stats(stats)
             costs = calib.apply_overrides(costs, overrides)
-            logger.info("exl3 RAM miss split model calibrated in %.2f s%s%s: %s", seconds,
+            logger.info("%s split model calibrated in %.2f s%s%s: %s", self._ram_miss, seconds,
                         f", clamped {', '.join(clamped)}" if clamped else "",
                         ", with SGLANG_EXPERT_STREAM_CPU_SPLIT's model_costs" if overrides.strip() else "",
                         costs.line())
@@ -1628,9 +1658,11 @@ class ExpertEngineService:
             costs = refiner.refine(self._split_model_moments())
             if costs is not None:
                 self._publish_split_model(costs)
-                logger.info("exl3 RAM miss split model refined (%d): %s", refiner.refines, costs.line())
+                logger.info("%s split model refined (%d): %s", self._ram_miss, refiner.refines, costs.line())
         except Exception as error:  # noqa: BLE001 - a refit must not stop serving
-            logger.warning("exl3 RAM miss split model refinement failed (%r); keeping the published costs", error)
+            logger.warning(
+                "%s split model refinement failed (%r); keeping the published costs", self._ram_miss, error
+            )
             self._split_model_refiner = None
 
     def _copy_engine_module_load_guard(self, load):
@@ -1688,7 +1720,8 @@ class ExpertEngineService:
         dropped = self.host.trace_dropped()
         if dropped > self._stages_dropped:
             logger.warning(
-                "exl3 RAM miss: %d stage records dropped (ring full)",
+                "%s: %d stage records dropped (ring full)",
+                self._ram_miss,
                 dropped - self._stages_dropped,
             )
             self._stages_dropped = dropped
@@ -1837,7 +1870,7 @@ class ExpertEngineService:
                 outcome["error"] = error
 
         deadline = self._completion_deadline_s()
-        helper = threading.Thread(target=run, daemon=True, name="exl3-shutdown-sync")
+        helper = threading.Thread(target=run, daemon=True, name="expert-engine-shutdown-sync")
         helper.start()
         helper.join(deadline)
         if helper.is_alive():
@@ -1855,7 +1888,7 @@ class ExpertEngineService:
         try:
             logger.info("DSpark CPU experts: %s", draft[1].stats())
         except Exception as error:  # noqa: BLE001 - a diagnostic must not change the shutdown's outcome
-            logger.warning("exl3 RAM miss: reading the DSpark draft's counters failed: %r", error)
+            logger.warning("%s: reading the DSpark draft's counters failed: %r", self._ram_miss, error)
 
     def _split_model_words(self) -> Optional[list[int]]:
         """SGLANG_EXPERT_STREAM_CPU_SPLIT's model: its first cost words for the device, or None when it is off or there
@@ -1863,7 +1896,7 @@ class ExpertEngineService:
         publishes its costs, as the copy engine arms; before that the device types no CPU lane anyway."""
         if not self.config.stream.cpu_experts.split.model or self.cpu_experts is None:
             return None
-        logger.info("exl3 RAM miss split model on: its costs are calibrated when the copy engine arms")
+        logger.info("%s split model on: its costs are calibrated when the copy engine arms", self._ram_miss)
         return split_model_off_words(self.wire.nodes)
 
     def _log_split_model_stats(self) -> None:
@@ -1872,10 +1905,10 @@ class ExpertEngineService:
         try:
             stats = self.device_side.split_model_stats()
         except Exception as error:  # noqa: BLE001 - a diagnostic must not change the shutdown's outcome
-            logger.warning("exl3 RAM miss: reading the split model's counters failed: %r", error)
+            logger.warning("%s: reading the split model's counters failed: %r", self._ram_miss, error)
             return
         if stats is not None:
-            logger.info("exl3 RAM miss split model: %s", json.dumps(stats))
+            logger.info("%s split model: %s", self._ram_miss, json.dumps(stats))
 
     def _dump_device_stamps(self) -> None:
         """Write the chain's device stamps beside the job trace, as ``<prefix>.<pid>.device-stamps.jsonl``. A failure is
@@ -1887,9 +1920,9 @@ class ExpertEngineService:
         try:
             count = self.device_side.dump_device_stamps(path)
         except Exception:  # noqa: BLE001
-            logger.exception("exl3 RAM miss: writing the device stamps to %s failed", path)
+            logger.exception("%s: writing the device stamps to %s failed", self._ram_miss, path)
             return
-        logger.info("exl3 RAM miss: %d device-stamped records written to %s", count, path)
+        logger.info("%s: %d device-stamped records written to %s", self._ram_miss, count, path)
 
     def shutdown(self, *, at_exit: bool = False) -> None:
         """Shut the service down: free the tiers if safe, else quarantine them.
@@ -1919,7 +1952,8 @@ class ExpertEngineService:
         self._shut_down = True
         # Each counted load drained the device first; 0 means every module loaded before the copy engine armed.
         logger.info(
-            "exl3 RAM miss: copy_engine_module_loads=%d (module loads after the copy engine armed; armed: %s)",
+            "%s: copy_engine_module_loads=%d (module loads after the copy engine armed; armed: %s)",
+            self._ram_miss,
             self.copy_engine_module_loads,
             self._copy_armed,
         )
@@ -1957,8 +1991,9 @@ class ExpertEngineService:
                 if self.host is not None:
                     self._log_draft_stats()
                     logger.info(
-                        "exl3 RAM miss: stopping the service thread; a read that hangs ends in the watchdog's abort "
-                        "after max(30 s, 3 x the wait timeout)"
+                        "%s: stopping the service thread; a read that hangs ends in the watchdog's abort "
+                        "after max(30 s, 3 x the wait timeout)",
+                        self._ram_miss,
                     )
                     self.host.stop()
             except BaseException as error:  # noqa: BLE001
@@ -1984,7 +2019,7 @@ class ExpertEngineService:
             raise interrupt
         if stop_error is not None:
             logger.error(
-                "exl3 RAM miss: stopping the service thread failed: %r", stop_error
+                "%s: stopping the service thread failed: %r", self._ram_miss, stop_error
             )
 
     def _quarantine(self, reason: str) -> None:
@@ -1994,8 +2029,9 @@ class ExpertEngineService:
         and every device buffer of the chain are handed to ``quarantine_host_slabs``.
         """
         logger.error(
-            "exl3 RAM miss: shutdown could not establish that no GPU reader is running (%s); the pinned slabs, the "
+            "%s: shutdown could not establish that no GPU reader is running (%s); the pinned slabs, the "
             "request page, the slot map, the lease block and the device buffers are quarantined until process exit",
+            self._ram_miss,
             reason,
         )
         owned: list[torch.Tensor] = []

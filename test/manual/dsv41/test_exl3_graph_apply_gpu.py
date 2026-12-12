@@ -58,7 +58,7 @@ def _layer(tmp_path):
     pinned.ensure_rows(torch.arange(PINNED_EXPERTS, device="cuda"))
     streamer.enable_graph_gather(TOP_K)
     layer._nvfp4_expert_streamer = streamer
-    layer._exl3_allow_p3_only = True  # test configuration: P3's backend without option C (Task 14)
+    layer._allow_p3_only = True  # test configuration: P3's backend without option C (Task 14)
     specs = {spec.name: spec for spec in fmt.tensor_specs(None)}
     source = {name: torch.empty((EXPERTS,) + spec.row_shape, dtype=spec.dtype) for name, spec in specs.items()}
     Exl3ShardRowSource.for_layer(layout, 0, fmt.segment_map(), direct=False).read(

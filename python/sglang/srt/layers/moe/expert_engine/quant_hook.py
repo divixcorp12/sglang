@@ -82,22 +82,22 @@ def apply(
     which drops this layer's routed output. Only the engine's backend (Task 14)
     serves such a miss and fail-stops on one it cannot serve, so a plain
     ``PinnedTierRowBackend`` is refused unless the layer sets the test-only
-    ``_exl3_allow_p3_only``.
+    ``_allow_p3_only``.
     """
     from sglang.srt.layers.moe.expert_engine.service import ExpertEngineService
     from sglang.srt.layers.moe.expert_row_plan import PinnedTierRowBackend
 
     if type(streamer.row_backend) is PinnedTierRowBackend and not getattr(
-        layer, "_exl3_allow_p3_only", False
+        layer, "_allow_p3_only", False
     ):
         # Without the engine's backend nothing serves or checks a RAM miss inside a replay.
         raise RuntimeError(
-            f"exl3 in-graph MoE, layer {getattr(layer, 'layer_id', '?')}: the graph gather "
+            f"{streamer.format.key} in-graph MoE, layer {getattr(layer, 'layer_id', '?')}: the graph gather "
             "reads the pinned tier, but option C is not installed (the row backend is a "
             "plain PinnedTierRowBackend, not ExpertEngineRowBackend), so a RAM miss inside a "
             "replay would be neither served nor fail-stopped. Option C installs when "
             "SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER is on at load and the hot cache manager "
-            "attaches the EXL3 format."
+            "attaches the layer's engine-served format."
         )
     if swiglu_limit is None and getattr(streamer.format, "requires_swiglu_limit", True):
         raise NotImplementedError(

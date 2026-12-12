@@ -90,7 +90,7 @@ def test_apply_graph_refuses_a_plain_pinned_tier_backend():
     layer = torch.nn.Module()
     with pytest.raises(RuntimeError, match="option C"):
         _apply_graph(layer, _stub_streamer(_plain_pinned_tier_backend()))
-    layer._exl3_allow_p3_only = True  # the explicit test-only configuration
+    layer._allow_p3_only = True  # the explicit test-only configuration
     with pytest.raises(_GatherReached):
         _apply_graph(layer, _stub_streamer(_plain_pinned_tier_backend()))
 

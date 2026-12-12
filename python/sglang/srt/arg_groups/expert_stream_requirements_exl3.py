@@ -158,7 +158,7 @@ _CPU_EXPERTS_VERIFY_REMEDY = "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS serves the
 _GRAPHED_VERIFY_ALGORITHMS = frozenset({"DSPARK", "EAGLE"})
 
 
-def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
+def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY, *, label: str) -> None:
     """A speculative verify in the breakable decode graph (DSV41_REFERENCE.md §33.7-§33.8).
 
     Only a DSpark or EAGLE static verify, on DIRECT residency at W miss lanes: a verify routes more than a few lanes,
@@ -167,7 +167,7 @@ def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
     algorithm = cfg.speculative_algorithm
     if str(algorithm).upper() not in _GRAPHED_VERIFY_ALGORITHMS:
         raise ValueError(
-            f"EXL3 expert caching graphs the verify of DSpark or EAGLE only, not {algorithm}; {remedy}"
+            f"{label} expert caching graphs the verify of DSpark or EAGLE only, not {algorithm}; {remedy}"
         )
     stream = resolved_config().stream
     copy = stream.copy
@@ -178,7 +178,7 @@ def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
         and (1 <= lanes <= 64 or (lanes == 0 and copy.graph_gather_victim_lanes > 0))
     ):
         raise ValueError(
-            "EXL3 expert caching runs a DSpark or EAGLE verify in the decode graph only with "
+            f"{label} expert caching runs a DSpark or EAGLE verify in the decode graph only with "
             "SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER=1, SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, "
             "SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2 and SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES=1-64, "
             f"or unset with SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES (got {lanes}): a lane per route needs "
@@ -186,7 +186,7 @@ def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
         )
     if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static":
         raise ValueError(
-            "EXL3 expert caching runs a DSpark or EAGLE verify in the decode graph with SGLANG_RAGGED_VERIFY_MODE=static "
+            f"{label} expert caching runs a DSpark or EAGLE verify in the decode graph with SGLANG_RAGGED_VERIFY_MODE=static "
             f"only (compact mode reads the host); {remedy}"
         )
     if stream.cpu_experts.enabled and not copy.graph_gather_victim_lanes:
@@ -278,7 +278,7 @@ def check_async_promotions(*, label: str) -> None:
         )
 
 
-def check_speculative_decode(cfg, graph: CudaGraphConfig) -> None:
+def check_speculative_decode(cfg, graph: CudaGraphConfig, *, label: str) -> None:
     """CPU experts need the breakable decode graph; a speculative verify in a decode graph must be a graphed DSpark or
     EAGLE verify (``_check_graphed_verify``); victim lanes need that verify."""
     cpu_experts = resolved_config().stream.cpu_experts.enabled
@@ -291,7 +291,9 @@ def check_speculative_decode(cfg, graph: CudaGraphConfig) -> None:
             "pass --cuda-graph-backend-decode breakable"
         )
     if speculative and graph.decode.backend != Backend.DISABLED:
-        _check_graphed_verify(cfg, _CPU_EXPERTS_VERIFY_REMEDY if cpu_experts else _EAGER_VERIFY_REMEDY)
+        _check_graphed_verify(
+            cfg, _CPU_EXPERTS_VERIFY_REMEDY if cpu_experts else _EAGER_VERIFY_REMEDY, label=label
+        )
     _check_victim_lanes(cfg)
 
 
@@ -360,7 +362,7 @@ def _check(cfg, budgets) -> None:
         check_dspark_cpu_experts(cfg)
     _check_ram_prefetch(cfg)
     _check_mirror_caps()
-    check_speculative_decode(cfg, graph)
+    check_speculative_decode(cfg, graph, label="EXL3")
     if graph.decode.backend == Backend.DISABLED:
         _EAGER.check(cfg, budgets)
         return
@@ -373,7 +375,7 @@ def _check(cfg, budgets) -> None:
     _check_slot_map()
     _check_two_stage_span_weights()
     _check_cpu_experts(budgets)
-    _check_direct_residency(budgets)
+    _check_direct_residency(budgets, label="EXL3")
     # The shared eager check refuses graph gather; decode graphs may use it.
     _EAGER.check(_EagerGraphView(cfg), dataclasses.replace(budgets, graph_gather=False))
     check_multi_stream_overlap_off(label="EXL3")
@@ -588,7 +590,7 @@ def _check_mirror_caps() -> None:
     mirror_caps(mirror.dynamic, mirror.caps, mirror.dirs)
 
 
-def _check_direct_residency(budgets) -> None:
+def _check_direct_residency(budgets, *, label: str) -> None:
     """Require DIRECT residency for a graph gather.
 
     The graph gather runs the RAM-miss service, whose VRAM-hot set is the one the
@@ -596,7 +598,7 @@ def _check_direct_residency(budgets) -> None:
     """
     if budgets.graph_gather and not _direct_residency(resolved_config().stream):
         raise ValueError(
-            "EXL3 graph gather (the RAM-miss service) needs DIRECT residency "
+            f"{label} graph gather (the RAM-miss service) needs DIRECT residency "
             "(SGLANG_EXPERT_STREAM_ENABLE_GPU_RESIDENCY_UPDATE=1, SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2)"
         )
 

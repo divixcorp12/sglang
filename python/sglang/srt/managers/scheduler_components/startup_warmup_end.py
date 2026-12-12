@@ -1,5 +1,5 @@
-"""The scheduler's end of the server's startup warm-up: arm the Triton load watcher and the EXL3 RAM-miss copy engine
-once it is over.
+"""The scheduler's end of the server's startup warm-up: arm the Triton load watcher and the expert engine's RAM-miss
+copy engine once it is over.
 
 The HTTP process sends ``EndStartupWarmupReqInput`` after its last warm-up request and before it reports ready, and
 waits for the reply. The copy engine's arming calibrates the CPU split and split model, whose timings any other CPU,
@@ -112,7 +112,7 @@ class SchedulerStartupWarmupEnd:
             if decodes < arm_decodes():
                 if self._pending is not None:
                     logger.info(
-                        "exl3 RAM miss copy engine: startup warm-up ended after %d of %d decode forwards; arming at "
+                        "RAM miss copy engine: startup warm-up ended after %d of %d decode forwards; arming at "
                         "the first idle moment after enough decodes",
                         decodes,
                         arm_decodes(),

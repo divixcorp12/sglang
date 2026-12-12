@@ -237,7 +237,7 @@ def check_sm_small_copies(copy: CopyConfig) -> None:
     """
     if copy.sm_small_copies and copy.mode is not CopyMode.COPY_ENGINE:
         raise RuntimeError(
-            "exl3 RAM miss: SGLANG_EXPERT_STREAM_ENABLE_SM_SMALL_COPIES needs SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine"
+            "RAM miss: SGLANG_EXPERT_STREAM_ENABLE_SM_SMALL_COPIES needs SGLANG_EXPERT_STREAM_COPY_MODE=copy_engine"
         )
 
 
@@ -295,7 +295,7 @@ def prefill_share_rows(usable: list[int], fraction: Optional[float] = None) -> i
     the smallest, at least 1. The host keeps one share for every layer (set_prefill_share), so the smallest row
     decides."""
     if not usable:
-        raise ValueError("exl3 RAM miss: the prefill share needs at least one row that admits")
+        raise ValueError("RAM miss: the prefill share needs at least one row that admits")
     return max(1, round((PREFILL_SHARE_FRACTION if fraction is None else fraction) * min(usable)))
 
 
@@ -396,7 +396,7 @@ class ExpertEngineRowBackend(PinnedTierRowBackend):
     def delivered_count(self) -> torch.Tensor:
         if self._delivered is None:
             raise RuntimeError(
-                "EXL3 DIRECT reads the delivered count of a gather this backend posted"
+                "DIRECT residency reads the delivered count of a gather this backend posted"
             )
         return self._delivered
 

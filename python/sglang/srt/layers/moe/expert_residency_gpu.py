@@ -512,7 +512,7 @@ class GpuResidencyUpdater:
             engine_served = [s.format.engine_served for s in self.streamers]
             if any(engine_served) and not all(engine_served):
                 raise ValueError(
-                    "EXL3 DIRECT requires every GPU-updated layer to use EXL3"
+                    "DIRECT residency requires every GPU-updated layer to use an engine-served format, or none"
                 )
 
         if (
@@ -528,7 +528,7 @@ class GpuResidencyUpdater:
             if self.insert_direct and streamer.format.engine_served:
                 if not streamer.row_backend.leased:
                     raise ValueError(
-                        "EXL3 DIRECT requires the native EXL3 RAM-miss backend"
+                        f"DIRECT residency on {streamer.format.key} requires the native engine's RAM-miss backend"
                     )
             plan = streamer.row_plan
             if (
@@ -745,7 +745,7 @@ class GpuResidencyUpdater:
                 self._insert_misses(gate, routed)
             self.boundary_updates.add_(eligible.to(torch.long))
         else:
-            # EXL3 sources are pinned-slot rows, not dense expert-id rows, so its
+            # Engine-served sources are pinned-slot rows, not dense expert-id rows, so their
             # prefill boundary only updates scores and the DIRECT victim ranking.
             if not (
                 self.insert_direct
