@@ -24,6 +24,10 @@ from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (  # noqa: E402
     prepare_expert,
     prepare_projection,
 )
+from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy  # noqa: E402
+from sglang.srt.layers.moe.expert_engine.formats.exl3 import EXL3_STREAMED_NAMES  # noqa: E402
+from sglang.srt.layers.moe.expert_engine.formats.exl3_tables import row_image_ram_miss_tables  # noqa: E402
+from sglang.srt.layers.moe.row_image_row_source import RowImageRowSource  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 from sglang.test.gptq_int3_fake_export import projection, write_fake_int3_export  # noqa: E402
 
@@ -245,3 +249,118 @@ def test_a_payload_corrupted_after_the_build_fails_verify_as_a_mismatch(tmp_path
     assert case.run("--verify") == bir.EXIT_MISMATCH
     out = capsys.readouterr().out
     assert "layer 2 expert 3: export check failed: expert payload SHA/size mismatch" in out
+
+
+# ---- RowImageRowSource and the RAM-miss table builder over INT3 images ----
+
+_needs_uring = pytest.mark.skipif(
+    not os.path.exists("/usr/include/liburing.h"), reason="RowImageRowSource reads through io_uring (liburing headers)"
+)
+_SHAPES = gri.gptq_int3_plane_shapes(hidden_size=HIDDEN, intermediate_size=INTERMEDIATE)
+
+
+def _built(tmp_path):
+    case = _Case(tmp_path)
+    assert case.run() == bir.EXIT_OK
+    return case, case.export()
+
+
+def _page_aligned_rows(name, rows):
+    """``rows`` destination rows of ``name`` starting on a page, so the source may read them with O_DIRECT."""
+    shape, dtype = _SHAPES[name]
+    nbytes = rows * shape[0] * shape[1] * dtype.itemsize
+    storage = torch.empty(nbytes + ri.PAGE, dtype=torch.uint8)
+    start = (-storage.data_ptr()) % ri.PAGE
+    return storage[start : start + nbytes].view(dtype).view(rows, *shape)
+
+
+def _same_bytes(a, b):
+    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+@_needs_uring
+def test_the_row_image_source_reads_each_experts_planes_from_every_root(tmp_path):
+    """Each (expert, name) is one extent at ``expert * row_stride + name_offset``: the source must land exactly the
+    export's planes in the slots asked for, from either root alone and from both, into page-aligned rows (O_DIRECT for
+    the page-sized names, buffered for the 512 B-aligned rest)."""
+    case, export = _built(tmp_path)
+    experts, slots = [4, 0, 3, 1], [2, 0, 3, 1]
+    for roots in ([case.roots[0]], [case.roots[1]], case.roots):
+        images = gri.open_gptq_int3_row_images(roots, export=export, layer_ids=LAYERS)
+        for layer in LAYERS:
+            source = RowImageRowSource(images, layer, direct=True)
+            assert source.file_bytes_per_expert == case.layout.image_bytes
+            out = {name: _page_aligned_rows(name, len(experts)) for name in SLAB_NAMES}
+            stats = source.read(torch.tensor(experts), out, torch.tensor(slots))
+            assert (stats.rows, stats.file_bytes) == (len(experts), len(experts) * case.layout.image_bytes)
+            for expert, slot in zip(experts, slots):
+                planes = export.load(layer, expert)
+                assert all(_same_bytes(out[name][slot], planes[name]) for name in SLAB_NAMES), (roots, layer, expert)
+
+
+@_needs_uring
+def test_the_row_image_source_alternates_roots_across_reads(tmp_path):
+    """Reads spread over the mirrored drives: consecutive single-row reads come from root 0, root 1, root 0. Root 1's
+    copy is zeroed after the set is opened, so the bytes of each read show which root served it."""
+    case, export = _built(tmp_path)
+    images = gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS)
+    layer, expert, name = LAYERS[0], 2, "w13_low2"
+    with open(images.paths[layer][1], "r+b") as f:
+        f.write(bytes(os.fstat(f.fileno()).st_size))
+    source = RowImageRowSource(images, layer, direct=False)
+    want = export.load(layer, expert)[name]
+    served_by_root_0 = []
+    for _ in range(3):
+        out = torch.empty((1, *_SHAPES[name][0]), dtype=_SHAPES[name][1])
+        source.read(torch.tensor([expert]), {name: out})
+        served_by_root_0.append(_same_bytes(out[0], want))
+    assert served_by_root_0 == [True, False, True]
+
+
+@_needs_uring
+def test_the_row_image_source_refuses_an_unknown_layer_expert_or_name(tmp_path):
+    case, export = _built(tmp_path)
+    images = gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS)
+    with pytest.raises(ValueError, match="not opened for layer 0"):
+        RowImageRowSource(images, 0, direct=False)
+    source = RowImageRowSource(images, LAYERS[0], direct=False)
+    out = {"w2_scales": torch.empty((1, *_SHAPES["w2_scales"][0]), dtype=torch.float16)}
+    for bad in (EXPERTS, -1):
+        with pytest.raises(ValueError, match="outside"):
+            source.read(torch.tensor([bad]), out)
+    with pytest.raises(ValueError, match="does not cover"):
+        source.read(torch.tensor([0]), {"w13_weight": out["w2_scales"]})
+    assert source.covers("w2_scales") and not source.covers("w13_weight")
+
+
+def test_the_table_builder_lays_out_int3_slabs_from_int3_names_and_layouts(tmp_path):
+    """``row_image_ram_miss_tables`` is format-neutral: over INT3 images, each layer's slab columns, row sizes and
+    identity segments follow ``SLAB_NAMES`` and INT3's own layout, and names its layouts do not hold are refused."""
+    case, export = _built(tmp_path)
+    images = gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS)
+    slabs = {
+        layer: {name: torch.empty((2, *shape), dtype=dtype) for name, (shape, dtype) in _SHAPES.items()}
+        for layer in LAYERS
+    }
+    kwargs = dict(
+        image_layouts={layer: case.layout for layer in LAYERS},
+        num_experts=EXPERTS,
+        slabs_by_layer=slabs,
+        images=images,
+        roots=case.roots,
+        policy=StaticSplitPolicy((1.0, 1.0)),
+    )
+    tables = row_image_ram_miss_tables(names=SLAB_NAMES, **kwargs)
+    image = case.layout
+    assert tables.paths == [images.paths[layer][part] for layer in LAYERS for part in range(2)]
+    assert tables.file_sizes.tolist() == [EXPERTS * image.row_stride] * 2 * len(LAYERS)
+    assert int(tables.extents[:, :, :, 2].sum(-1).unique().item()) == image.image_bytes
+    for row, layer in enumerate(LAYERS):
+        assert tables.slabs[row].tolist() == [slabs[layer][name].data_ptr() for name in SLAB_NAMES]
+        assert tables.row_bytes[row].tolist() == list(image.row_bytes)
+        assert tables.segments[row].tolist() == [
+            [n, 0, image.name_offsets[n], image.row_bytes[n]] for n in range(len(SLAB_NAMES))
+        ]
+    with pytest.raises(ValueError, match="do not hold the names"):
+        row_image_ram_miss_tables(names=EXL3_STREAMED_NAMES, **kwargs)
+
