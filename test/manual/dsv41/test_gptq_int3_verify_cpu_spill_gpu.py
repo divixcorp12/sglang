@@ -32,6 +32,7 @@ pytestmark = pytest.mark.skipif(
 _SCRIPTS = os.path.join(os.path.dirname(__file__), "..", "..", "..", "scripts", "mimo")
 
 TOP_K, TOKENS, VICTIMS, EXPERTS = 8, 4, 1, 192
+LAYER = 1  # MiMo's MoE layers are 1-69 (ExportedExperts refuses others); the hot cache's row 0
 LANES = TOKENS * TOP_K  # 32: a lane per route
 HOT = 5  # VRAM slots per layer, below TOP_K; the DIRECT floor is 2 * VICTIMS
 TIER = 64  # pinned rows: >= staging (1) + 32 lanes + HOT (5) + the eager gather's 8 rows
@@ -49,7 +50,7 @@ def _export_and_images(tmp_path):
 
     export_root = str(tmp_path / "export")
     os.mkdir(export_root)
-    sha = write_fake_int3_export(export_root, layers=[0], experts=EXPERTS, hidden=HIDDEN, intermediate=INTER)
+    sha = write_fake_int3_export(export_root, layers=[LAYER], experts=EXPERTS, hidden=HIDDEN, intermediate=INTER)
     roots = [str(tmp_path / "nvme_a"), str(tmp_path / "nvme_b")]
     for root in roots:
         os.mkdir(root)
@@ -88,7 +89,7 @@ class _Experts:
         from sglang.test.kernels.gptq_int3_gpu_reference import CpuInt3Reference
 
         export = ExportedExperts(export_root, expected_manifest_sha256=sha)
-        self.planes = [export.load(0, expert) for expert in range(EXPERTS)]
+        self.planes = [export.load(LAYER, expert) for expert in range(EXPERTS)]
         slabs = {name: torch.stack([planes[name] for planes in self.planes]) for name in SLAB_NAMES}
         # MiMo has no SwiGLU limit; the engine registers 0.0, the kernels' "no clamp".
         self.cpu = CpuInt3Reference(slabs, 0.0)
@@ -125,11 +126,11 @@ def test_a_verify_below_top_k_hot_slots_spills_to_the_cpu_and_stays_exact(tmp_pa
         )
         try:
             model, layer = torch.nn.Module(), torch.nn.Module()
-            layer.layer_id, layer.top_k = 0, TOP_K
+            layer.layer_id, layer.top_k = LAYER, TOP_K
             layer.int3_num_experts, layer.int3_hidden, layer.int3_inter = EXPERTS, HIDDEN, INTER
             fmt = GptqInt3ExpertFormat.for_layer(layer)
             fmt.max_gather_rows = 8
-            streamer = ExpertStreamer(layer, fmt.names, layer_id=0, format=fmt)
+            streamer = ExpertStreamer(layer, fmt.names, layer_id=LAYER, format=fmt)
             setattr(layer, STREAMER_ATTRIBUTE, streamer)
             model.add_module("expert_layer", layer)
             ExpertPinnedHostCache(streamer, TIER, **fmt.pinned_tier_options(layer))
