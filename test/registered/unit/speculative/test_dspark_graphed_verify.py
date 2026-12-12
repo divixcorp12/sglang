@@ -12,10 +12,12 @@ from sglang.srt.speculative.dspark_components import dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_graphed_verify import (
     draft_graph_allowed,
     draft_runs_exl3,
+)
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
+from sglang.srt.speculative.expert_gather_reverify import (
     forward_verify_with_reverify,
     target_gather_is_narrow,
 )
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -116,9 +118,24 @@ def test_the_test_switch_re_runs_every_graphed_verify(monkeypatch):
     runner = _runner(manager)
     monkeypatch.setattr(DecodeCudaGraphRunner, "can_run_graph", lambda self, batch: not self._eager_only)
     log = []
-    with envs.SGLANG_TEST_DSPARK_FORCE_REVERIFY.override(True):
+    with envs.SGLANG_TEST_FORCE_REVERIFY.override(True):
         forward_verify_with_reverify(runner, _forward(runner, log))
     assert log == [(True, False), (False, True)] and manager.reads == 1
+
+
+def test_the_dspark_named_test_switch_still_re_runs(monkeypatch):
+    """analysis/dsv41-drive/dspark/graphed_verify.py's reverify arm sets the old DSpark name; it must keep forcing the
+    re-run through the alias."""
+    manager = _Manager(narrow=True, overflows=[False])
+    runner = _runner(manager)
+    monkeypatch.setattr(DecodeCudaGraphRunner, "can_run_graph", lambda self, batch: not self._eager_only)
+    # The alias copies the old value into the new name; delenv restores the new name's absence at teardown.
+    monkeypatch.delenv("SGLANG_TEST_FORCE_REVERIFY", raising=False)
+    monkeypatch.setenv("SGLANG_TEST_DSPARK_FORCE_REVERIFY", "1")
+    log = []
+    with pytest.warns(DeprecationWarning, match="SGLANG_TEST_DSPARK_FORCE_REVERIFY"):
+        forward_verify_with_reverify(runner, _forward(runner, log))
+    assert log == [(True, False), (False, True)]
 
 
 def test_eager_only_refuses_the_graph_and_restores_on_error():

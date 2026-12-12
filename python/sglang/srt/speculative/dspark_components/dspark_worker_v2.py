@@ -75,7 +75,6 @@ from sglang.srt.speculative.dspark_components.dspark_draft_top_prob_log import (
 from sglang.srt.speculative.dspark_components.dspark_graphed_verify import (
     draft_graph_allowed,
     draft_runs_exl3,
-    target_gather_is_narrow,
 )
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
@@ -99,6 +98,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
     verify_logits_adjustments_are_noop,
 )
+from sglang.srt.speculative.expert_gather_reverify import target_gather_is_narrow
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )

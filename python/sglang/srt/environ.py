@@ -856,9 +856,6 @@ class Envs:
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
-    # Test only: re-run every graphed DSpark verify eagerly, as an overflowed one is. Its output must equal an eager
-    # verify's (D2-3's end-to-end check of the re-run path).
-    SGLANG_TEST_DSPARK_FORCE_REVERIFY = EnvBool(False)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
@@ -1867,6 +1864,11 @@ class Envs:
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
+    # Test only: on a narrowed expert gather, re-run every graphed DSpark or EAGLE verify eagerly, as an overflowed
+    # one is. Its output must equal an eager verify's (the end-to-end check of the re-run path).
+    SGLANG_TEST_FORCE_REVERIFY = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_TEST_DSPARK_FORCE_REVERIFY"
+    )
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
