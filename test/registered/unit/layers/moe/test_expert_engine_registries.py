@@ -139,6 +139,23 @@ def test_capabilities_of_the_exl3_and_dense_formats():
     assert six.cpu_trait(source="target") is None
 
 
+
+def test_capabilities_of_the_gptq_int3_format():
+    """The engine serves INT3 as it serves EXL3 (pinned-tier graph gathers, an inclusive tier, the transfer executor)
+    but without a SwiGLU limit, a draft or dead rows; its eager gathers stage the decode kernel's 4 tokens x top-8."""
+    from sglang.srt.layers.moe.cpu_experts.gptq_int3 import SLAB_NAMES, GptqInt3CpuTrait
+    from sglang.srt.layers.moe.gptq_int3_fused_moe import GPU_MAX_TOKENS
+
+    fmt = get_format("gptq_int3")
+    assert fmt.engine_served and fmt.supports_cpu_experts and fmt.supports_transfer_executor
+    assert fmt.graph_source_kind == "pinned_tier" and fmt.inclusive_pinned_tier
+    assert fmt.names == SLAB_NAMES and fmt.transport_build == "gptq_int3"
+    assert fmt.max_gather_rows == GPU_MAX_TOKENS * 8 == 32
+    assert not fmt.requires_swiglu_limit and not fmt.supports_draft and not fmt.supports_dead_rows
+    assert not fmt.supports_graph_gather and not fmt.supports_host_arena
+    assert isinstance(fmt.cpu_trait(source="target"), GptqInt3CpuTrait)
+
+
 # ---- profile registry ----
 
 

@@ -406,6 +406,9 @@ class Envs:
     # The format's read-only source shard directory (for EXL3 the checkpoint's shards, which may sit on another drive
     # than the model). Required when streaming such a format.
     SGLANG_EXPERT_STREAM_EXPERT_DIR = EnvStr("")
+    # The trusted SHA-256 of EXPERT_DIR's export manifest, for formats that verify one (GPTQ INT3); empty refuses
+    # such a format's export.
+    SGLANG_EXPERT_STREAM_EXPERT_MANIFEST_SHA256 = EnvStr("")
     # The engine's writable file-cache directory (repacked runtime tensors, identity-keyed and reused across
     # restarts); empty copies the experts into plain CPU tensors.
     SGLANG_EXPERT_STREAM_FILE_CACHE_DIR = EnvStr("")

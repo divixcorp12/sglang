@@ -33,13 +33,15 @@ def dummy_verify_forward(model_runner) -> Callable[[], None]:
 
 
 def forget_graph_path_state(model) -> int:
-    """Delete the per-layer Exl3FusedMoE an eager graph-path forward caches (its slot pointer tables span the hot
-    cache's capacity at the time); the first real graph-path forward rebuilds it. Returns how many it dropped."""
+    """Delete the per-layer Exl3FusedMoE or GptqInt3FusedMoE an eager graph-path forward caches (its slot pointer
+    tables span the hot cache's capacity at the time); the first real graph-path forward rebuilds it. Returns how
+    many it dropped."""
     dropped = 0
     for module in model.modules():
-        if hasattr(module, "_exl3_fused_moe"):
-            del module._exl3_fused_moe
-            dropped += 1
+        for name in ("_exl3_fused_moe", "_gptq_int3_fused_moe"):
+            if hasattr(module, name):
+                delattr(module, name)
+                dropped += 1
     return dropped
 
 
