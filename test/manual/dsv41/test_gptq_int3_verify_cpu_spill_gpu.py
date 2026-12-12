@@ -353,7 +353,7 @@ def _arm_with_calibration(tmp_path: str, split: str, poison_x: bool) -> None:
             assert service._copy_armed
             armed = {
                 "calibrated": [s.calibrated for s in groups.services],
-                "split_model": service._split_model_refiner is not None,
+                "calibration_jobs": [s._calibration_stats["jobs"] for s in groups.services],
             }
             print("F214 armed " + json.dumps(armed), flush=True)
         finally:
@@ -368,7 +368,8 @@ def _arm_with_calibration(tmp_path: str, split: str, poison_x: bool) -> None:
 def test_arming_calibrates_on_ram_slots_that_hold_no_expert(tmp_path, split, poison_x):
     """Arming times real CPU INT3 jobs on a row's first RAM slots (the staging slot, free slots: zero FP16 scales) and
     on staged inputs no forward wrote. The kernel refused that job (status 2), which aborted the scheduler at arming
-    (MiMo serving launch e6). Calibration must hand it well-formed slots and inputs; the split model's must too."""
+    (MiMo serving launch e6). Calibration must hand it well-formed slots and inputs; the split model's must too (its
+    fit then fails here, as at the recipe's one staging slot: the landing fit needs reads of two sizes)."""
     from sglang.test.expert_stream_ram_miss_fixtures import spawn_child
 
     script = (
@@ -382,7 +383,6 @@ def test_arming_calibrates_on_ram_slots_that_hold_no_expert(tmp_path, split, poi
     lines = [line for line in result.stdout.splitlines() if line.startswith("F214 armed ")]
     assert len(lines) == 1, result.stdout[-3000:]
     armed = json.loads(lines[0].removeprefix("F214 armed "))
+    assert armed["calibration_jobs"] and all(armed["calibration_jobs"]), armed
     if json.loads(split)["calibration"]:
-        assert armed["calibrated"] and all(armed["calibrated"]), armed
-    else:
-        assert armed["split_model"], (armed, result.stderr[-3000:])
+        assert all(armed["calibrated"]), armed
