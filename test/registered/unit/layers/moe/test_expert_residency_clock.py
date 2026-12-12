@@ -271,6 +271,35 @@ class TestResidencyBoundaryClock(unittest.TestCase):
 
         self.assertEqual(commits, [8, 11])
 
+    def test_multi_layer_eagle_commits_accept_lengths_and_needs_no_engine(self):
+        """MiMo's --enable-multi-layer-eagle worker must commit like EAGLEWorkerV2, or the clock keeps drafted counts
+        and drops a provisional every step past 16; without a hot cache the hook calls nothing."""
+        from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
+            MultiLayerEagleWorkerV2,
+        )
+
+        commits = []
+        engine = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                expert_hot_cache_manager=SimpleNamespace(
+                    on_speculative_commit=commits.append
+                )
+            )
+        )
+        MultiLayerEagleWorkerV2.on_verify_complete_cpu(
+            SimpleNamespace(_target_worker=engine), [3, 1], batch_size=2
+        )
+        self.assertEqual(commits, [6])
+
+        # A model runner whose only attribute is a None manager: any other access raises.
+        bare = SimpleNamespace(
+            model_runner=SimpleNamespace(expert_hot_cache_manager=None)
+        )
+        MultiLayerEagleWorkerV2.on_verify_complete_cpu(
+            SimpleNamespace(_target_worker=bare), [3, 1], batch_size=2
+        )
+        self.assertEqual(commits, [6])
+
     def test_verify_counts_drafted_tokens_per_request(self):
         batch = _batch(
             ForwardMode.TARGET_VERIFY, batch_size=3, spec_info=_verify_input(4)
