@@ -217,7 +217,8 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--watchdog-timeout",
             "3600",
             "--disable-cuda-graph",
-            "--skip-server-warmup",
+            # The engine arm runs the warm-up request, as DSV4.1's arms do: its end arms the copy engine.
+            *([] if self.engine else ["--skip-server-warmup"]),
             "--disable-overlap-schedule",
             "--disable-radix-cache",
             "--sleep-on-idle",
