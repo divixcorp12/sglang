@@ -341,6 +341,15 @@ void GptqInt3CpuKernel::check(const Layer& l, const ce::ForwardCall& c) {
 int32_t GptqInt3CpuKernel::warm(const uint32_t* w, uint32_t s, int64_t d) {
   return Common::warm(w, s, d);
 }
+void GptqInt3CpuKernel::calibration_slot(const Layer& l, int32_t slot) {
+  if (slot < 0 || slot >= l.capacity) throw std::out_of_range("gptq_int3 calibration slot out of range");
+  constexpr uint16_t kOne = 0x3c00;  // FP16 1.0
+  for (const int plane : {2, 5}) {  // the gate/up and down scales (entry.h)
+    auto* scales = const_cast<uint8_t*>(l[slot].slab[plane]);
+    for (uint64_t at = 0; at + 2 <= l.slot_bytes[plane]; at += 2)
+      std::memcpy(scales + at, &kOne, 2);
+  }
+}
 
 struct GptqInt3CpuKernel::Job::Impl {
   Layer layer;

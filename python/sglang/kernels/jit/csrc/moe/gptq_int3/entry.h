@@ -26,6 +26,9 @@ struct __attribute__((visibility("hidden"))) GptqInt3CpuKernel {
   static int32_t max_rows() noexcept;
   static void check(const Layer&, const ::sglang::cpu_experts::ForwardCall&);
   static int32_t warm(const uint32_t*, uint32_t, int64_t);
+  // Calibration only: sets every FP16 scale of slot `slot` to 1.0, so a slot that holds no expert decodes to finite
+  // weights. A job refuses a zero or non-finite scale (status 2).
+  static void calibration_slot(const Layer&, int32_t slot);
   struct Job {
     struct Impl;
     std::unique_ptr<Impl> impl;
