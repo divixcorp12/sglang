@@ -71,35 +71,30 @@ GCC15_CXX = "/opt/rh/gcc-toolset-15/root/usr/bin/g++"
 INT3_ROW_BYTES = 14_745_600
 MOE_LAYERS = 69
 EXPERTS_PER_MOE_LAYER = 288
-# The graph gather's staging: one row per route of a 4-token verify (GptqInt3ExpertFormat.max_gather_rows), 450 MiB.
-GATHER_ROWS = (SPEC_STEPS + 1) * 8
 # DIRECT holds 2 x victim lanes of slots a layer: DSV4.1's 8 passes the gate (below the 32 routes) but needs 15,525 MiB,
 # so the gate's minimum; the CPU takes the other lanes.
 GRAPH_GATHER_VICTIM_LANES = 1
 
-# VRAM, provisional until the first engine launch measures it: the card's 32,607 MiB less a 512 MiB margin, the separate
-# arm's graph-build peak (25,566 MiB, run g3graph), the gather staging and CUDA_MODULE_LOADING=EAGER's ~1 GiB (measured
-# on DSV4.1, arm_env.MEM_FRACTION_STATIC) leaves 5,055 MiB: 5 slots a layer, 4,852 MiB.
-CARD_MIB = 32607
+# VRAM, provisional until an engine launch completes graph capture. The KV pool is pinned (--max-total-tokens), so a
+# hot slot a layer (970 MiB) comes out of the memory left for the capture. Run e2 (2026-12-11; 5 slots, o_proj of 3
+# layers in 5 in host RAM) began capturing the verify graph with 0.75 GiB (768 MiB) free. Run e3 (2026-12-12; 8 slots,
+# 4 in 5) began with 809 MiB and ran out mid-capture asking 192 MiB with 181 free: a capture takes at least 820 MiB.
+TOP_K = 8
 VRAM_MARGIN_MIB = 512
-SEPARATE_GRAPH_PEAK_MIB = 25566
-EAGER_MODULES_MIB = 1024
-GATHER_STAGING_MIB = -(-GATHER_ROWS * INT3_ROW_BYTES // 2**20)
-HOT_SLOTS_PER_LAYER = (
-    (CARD_MIB - VRAM_MARGIN_MIB - SEPARATE_GRAPH_PEAK_MIB - GATHER_STAGING_MIB - EAGER_MODULES_MIB)
-    * 2**20
-    // (MOE_LAYERS * INT3_ROW_BYTES)
-)
+E2_HOT_SLOTS_PER_LAYER = 5
+E2_CAPTURE_FREE_MIB = 768
+CAPTURE_MIN_MIB = 820
+# 5 slots leave e2's 768 MiB, short of the capture and the margin; 4 leave 1,738 MiB, ~400 MiB above both.
+HOT_SLOTS_PER_LAYER = 4
 HOT_GPU_MB = -(-HOT_SLOTS_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
 # The hot cache is allocated before the KV pool is sized from what the fraction leaves. The separate launch had 8.62 GiB
-# free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; less the hot cache, staging and EAGER,
-# 2,501 MiB remain, so the reserve (1 - fraction) x card must stay under ~1.2 GiB for the pool to keep its size.
+# free after weights and its pool (8,192 full, 4,742 SWA tokens) took 1.25 GiB; the reserve (1 - fraction) x card must
+# stay under ~1.2 GiB for the pool to keep its size. Run e2 kept it at this fraction.
 ENGINE_MEM_FRACTION_STATIC = 0.97
 
-# Pinned host RAM: 90 rows a layer on each node, 180 of a layer's 288 experts, 174,658 MiB (170.6 GiB of the experts'
-# 272.9). The box had 314 GiB, 243 GiB available on 2026-12-11; this leaves ~72 GiB before the server's own host memory
-# (host embedding, offloaded o_proj, Python), so ~50 GiB if that is ~20 GiB (an estimate, not measured).
-PINNED_ROWS_PER_NODE_PER_LAYER = 90
+# Pinned host RAM: 74 rows a layer on each node, 148 of a layer's 288 experts, 143,608 MiB (150.6 GB). The owner capped
+# it near 150 GB (2026-12-12): pinning 183 GB slowed to ~1.5 GB/min once both nodes ran low, a ~15 min startup.
+PINNED_ROWS_PER_NODE_PER_LAYER = 74
 PINNED_NODE_MB = -(-PINNED_ROWS_PER_NODE_PER_LAYER * MOE_LAYERS * INT3_ROW_BYTES // 2**20)
 PINNED_HOST_MB = 2 * PINNED_NODE_MB
 PINNED_HOST_NUMA_MB = f"0:{PINNED_NODE_MB},1:{PINNED_NODE_MB}"
@@ -137,7 +132,7 @@ def engine_env() -> dict[str, str]:
         "CUDA_HOME": CUDA_HOME,
         "CXX": GCC15_CXX,
         "SGLANG_EXL3_CPU_CXX": GCC15_CXX,
-        # The copy engine refuses to start without it (arm_env); its ~1 GiB is in HOT_GPU_MB's derivation.
+        # The copy engine refuses to start without it (arm_env); its ~1 GiB is in run e2's measured free memory.
         "CUDA_MODULE_LOADING": "EAGER",
         "SGLANG_EXPERT_STREAM_ENABLE": "1",
         "SGLANG_EXPERT_STREAM_EXPERT_DIR": MODEL_PATH,

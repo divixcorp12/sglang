@@ -17,7 +17,9 @@ using Layer = GptqInt3CpuKernel::Layer;
 struct Quant {
   using Params = ::sglang::gptq_int3::Params;
   static constexpr const char* kName = "gptq_int3";
-  static constexpr int kSlabs = 6, kOptionalSlabs = 0, kMaxRoutes = 8, kMaxRows = 4096;
+  // kMaxRoutes: a job's lanes, up to the engine wire's 64 (the host refuses a kernel below its lanes); prepare sizes
+  // everything from k.
+  static constexpr int kSlabs = 6, kOptionalSlabs = 0, kMaxRoutes = 64, kMaxRows = 4096;
   static constexpr auto kTopIsa = ce::Isa::Bw;
   static const char* validate(const Layer& l, Params& p) {
     if (p.group_size != 128 || l.hidden < 128 || l.intermediate < 128 || l.hidden % 128 || l.intermediate % 128 ||

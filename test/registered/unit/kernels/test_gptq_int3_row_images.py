@@ -492,3 +492,35 @@ def test_a_graph_gather_wider_than_the_decode_kernel_is_refused_before_staging()
     with pytest.raises(ValueError, match="over the decode kernel's 4 tokens"):
         gptq_int3_fused_moe_for(layer, SimpleNamespace(hot_cache=None, graph_gather_rows=40))
 
+
+def _direct_spill_build(monkeypatch, *, capacity, scratch_rows):
+    """``gptq_int3_fused_moe_for`` over MiMo's verify (4 tokens of top-8, a lane per route) on a DIRECT hot cache of
+    ``capacity`` slots; returns the slot count the in-graph MoE was built with (its slabs would need CUDA)."""
+    from sglang.srt.layers.moe import gptq_int3_fused_moe as gfm
+
+    built = []
+    monkeypatch.setattr(gfm, "GptqInt3FusedMoE", lambda tensors, slots, **kw: built.append((slots, kw["tokens"])))
+    cache = SimpleNamespace(
+        capacity=capacity, scratch_rows=scratch_rows, reserves_prefetch_pull_row=False, tensors={}, device="cpu",
+        device_residency=SimpleNamespace(insert_direct=True),
+    )
+    layer = torch.nn.Module()
+    layer.top_k, layer.int3_hidden, layer.int3_inter = 8, HIDDEN, INTERMEDIATE
+    streamer = SimpleNamespace(hot_cache=cache, graph_gather_rows=32, row_backend=SimpleNamespace(leased=True))
+    gfm.gptq_int3_fused_moe_for(layer, streamer)
+    return built
+
+
+def test_direct_builds_the_in_graph_moe_with_fewer_slots_than_top_k(monkeypatch):
+    """MiMo fits about 5 hot slots a layer under top-8. Under DIRECT with spill a miss with no victim is a CPU lane
+    routed past the last slot, which the kernel skips, so no token needs top_k slots and the build must not refuse."""
+    assert _direct_spill_build(monkeypatch, capacity=5, scratch_rows=0) == [(5, 4)]
+
+
+def test_direct_refuses_scratch_rows_that_would_make_slot_dump_a_real_slot(monkeypatch):
+    """Forced CPU routes remap to slot_dump = capacity. A scratch row there would be a slot column the kernel reads,
+    computing the CPU's routes a second time from whatever bytes the row holds."""
+    with pytest.raises(ValueError, match="without scratch rows, not 32"):
+        _direct_spill_build(monkeypatch, capacity=5, scratch_rows=32)
+
+
