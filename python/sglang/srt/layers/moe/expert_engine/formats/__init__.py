@@ -70,6 +70,8 @@ class ExpertFormat(Protocol):
         supports_draft: Whether the speculative draft's CPU experts run this format.
         supports_dead_rows: Whether a speculative verify's dead rows can be masked out of this format's apply.
         max_gather_rows: Cap on rows one eager gather stages, or None.
+        preallocate_eager_staging: Whether the streamer allocates its eager staging (``max_gather_rows`` rows) when
+            it is attached, before the KV pool is sized, instead of at the first eager gather.
         inclusive_pinned_tier: True when the format's ``is_pinned`` protects its
             hot-cache experts, so the pinned tier holds every hot row (see
             :func:`inclusive_hot_slot_limit`).
@@ -85,6 +87,7 @@ class ExpertFormat(Protocol):
     supports_draft: bool
     supports_dead_rows: bool
     max_gather_rows: Optional[int]
+    preallocate_eager_staging: bool
     inclusive_pinned_tier: bool
 
     def tensor_specs(self, layer: torch.nn.Module) -> tuple[ExpertTensorSpec, ...]: ...

@@ -144,9 +144,12 @@ def test_stream_mode_registers_no_expert_parameters():
 
 
 def test_process_attaches_an_exl3_streamer(ckpt):
+    """Attaching allocates no eager staging: EXL3 stages lazily, and its startup and KV pool stay as they were."""
+    from sglang.srt.layers.moe import expert_stream
     from sglang.srt.layers.moe.exl3_shard_row_source import Exl3ShardRowSource
     from sglang.srt.layers.moe.expert_format import expert_streamer_of
 
+    staging = dict(expert_stream._STAGING)
     a, b, c, d = _streaming_env(ckpt)
     with a, b, c, d:
         method = Exl3MoEMethod(Exl3Config.from_config(CFG), streamed=True)
@@ -157,6 +160,7 @@ def test_process_attaches_an_exl3_streamer(ckpt):
     assert streamer.layer_id == 1 and streamer.num_experts == NUM_EXPERTS
     assert isinstance(streamer.row_source, Exl3ShardRowSource)
     assert streamer.row_source.layer_id == 1
+    assert not streamer.format.preallocate_eager_staging and expert_stream._STAGING == staging
 
 
 @pytest.mark.parametrize(

@@ -1980,6 +1980,24 @@ class ExpertStreamer:
         """Rows an eager gather of ``row_count`` experts stages, deduplicated padding included."""
         return max(row_count, padded_gather_rows(self.format.max_gather_rows))
 
+
+    def preallocate_eager_staging(self, device: torch.device) -> None:
+        """Allocate the shared eager staging at the most rows any eager gather of this layer requests.
+
+        Run before the KV pool is sized, so memory profiling counts it and no eager gather allocates staging later.
+        """
+        cap = self.format.max_gather_rows
+        if cap is None:
+            raise ValueError(
+                f"expert format {self.format.key!r} has no max_gather_rows, so its eager staging has no "
+                "largest size to preallocate"
+            )
+        rows = max(padded_gather_rows(cap), self._staging_floor_rows())
+        for name in self.tensor_names:
+            spec = self.spec(name)
+            _staging_buffer(name, 0, rows, spec.row_shape, spec.dtype, device)
+
+
     def _gather_cached(
         self,
         source_ids: torch.Tensor,
