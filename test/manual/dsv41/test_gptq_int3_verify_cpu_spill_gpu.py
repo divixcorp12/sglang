@@ -77,6 +77,8 @@ def _engine_env(export_root, sha, roots) -> contextlib.ExitStack:
         (envs.SGLANG_EXPERT_STREAM_COPY_MODE, "copy_engine"),
         (envs.SGLANG_EXPERT_STREAM_CPU_SPLIT, '{"calibration": false}'),
         (envs.SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES, VICTIMS),
+        # The test's eager loads into RAM leave the miss order alone (case a's lane 0).
+        (envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_INSERT_EAGER_COUNTS, False),
     ):
         stack.enter_context(env.override(value))
     return stack
@@ -256,19 +258,21 @@ def test_a_verify_below_top_k_hot_slots_spills_to_the_cpu_and_stays_exact(tmp_pa
             overflows = updater.gather_overflow[0].item()
 
             # (a) Three hot hits a token, the victim lane, forced CPU RAM hits and forced CPU NVMe misses. A served
-            # priming verify routes the hits and RAM experts only: the next shortlist ranks the residents it routed
-            # last, so (a)'s victim is a resident neither verify routes and lane 0 is live.
+            # priming verify routes the hits and other RAM experts: the next shortlist ranks the residents it routed
+            # last, so (a)'s victim is a resident neither verify routes. With no insert score from the eager loads,
+            # (a)'s misses rank by expert id, so lane 0 is the lowest NVMe miss, a GPU lane into the victim slot.
             hits = sorted(vram())[:3]
-            in_ram_a, in_ram_p = fresh(12), fresh(8)
-            in_ram(in_ram_a + in_ram_p)
-            served([hits + in_ram_a[3 * t : 3 * t + 3] + in_ram_p[2 * t : 2 * t + 2] for t in range(TOKENS)], "a0")
             nvme = fresh(2 * TOKENS)
+            in_ram_a, in_ram_p = fresh(3 * TOKENS), fresh(TOP_K - 3)
+            in_ram(in_ram_a + in_ram_p)
+            served([hits + in_ram_p] * TOKENS, "a0")
             routes = [hits + in_ram_a[3 * t : 3 * t + 3] + nvme[2 * t : 2 * t + 2] for t in range(TOKENS)]
             lanes = served(routes, "a")
-            experts_of, kinds, live = (list(column) for column in zip(*lanes))
-            assert live[0] and not any(live[1:]), lanes
-            assert set(kinds[1:]) == set(cpu_kinds), lanes
-            assert not set(experts_of[1:]) & set(vram()), "a forced lane's expert is mapped"
+            (victim_expert, victim_kind, victim_live), forced = lanes[0], lanes[1:]
+            assert victim_live and victim_kind == int(LaneKind.MISS_GPU), lanes
+            assert vram().get(victim_expert) == updater.victims[0, 0].item(), "the victim lane's expert is in its slot"
+            assert not any(live for _, _, live in forced) and {kind for _, kind, _ in forced} == set(cpu_kinds), lanes
+            assert not {expert for expert, _, _ in forced} & set(vram()), "a forced lane's expert is mapped"
 
             # (b) Token 0 routes every hot expert, so the victim slot is routed too: no lane is live.
             residents = sorted(vram())
