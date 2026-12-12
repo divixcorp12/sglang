@@ -288,7 +288,7 @@ class Exl3ExpertFormat:
         is set, the mirrored copies of them. Raises for any other kind.
         """
         if kind in ("auto", "shards"):
-            mirror = exl3_mirror_config()
+            mirror = mirror_config()
             if mirror is not None:
                 return self._mirror_row_source(*mirror)
             # Imported here: the source pulls in sglang.srt.model_loader, whose
@@ -352,7 +352,7 @@ class Exl3ExpertFormat:
         validated roots and split policy ``default_row_source`` builds its mirror
         source from.
         """
-        mirror = exl3_mirror_config()
+        mirror = mirror_config()
         if mirror is None:
             return {}
         roots, weights = mirror
@@ -529,7 +529,7 @@ def two_stage_span_weights(
     (that root reads none of a row, so the tables give it nothing to read from).
     """
     config = stream_config() if config is None else config
-    mirror = exl3_mirror_config(config)
+    mirror = mirror_config(config)
     roots, mirror_weights = (len(mirror[0]), mirror[1]) if mirror is not None else (1, (1.0,))
     two_stage = config.cpu_experts.two_stage
     out = []
@@ -548,7 +548,7 @@ def two_stage_span_weights(
     return out[0], out[1]
 
 
-def exl3_mirror_config(
+def mirror_config(
     config: Optional[ExpertStreamConfig] = None,
 ) -> Optional[tuple[tuple[str, ...], tuple[float, ...]]]:
     """``(roots, weights)`` from ``config.tiers.mirror`` (``stream_config()`` when None), or None when mirroring is off.

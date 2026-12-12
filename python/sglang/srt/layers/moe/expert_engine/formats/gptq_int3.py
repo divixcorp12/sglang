@@ -10,7 +10,7 @@ import torch
 
 from sglang.srt.layers.moe.cpu_experts.gptq_int3 import SLAB_NAMES, ExportedExperts, GptqInt3CpuTrait
 from sglang.srt.layers.moe.expert_engine.config import TiersConfig, stream_config
-from sglang.srt.layers.moe.expert_engine.formats.exl3 import Exl3ExpertFormat, exl3_mirror_config
+from sglang.srt.layers.moe.expert_engine.formats.exl3 import Exl3ExpertFormat, mirror_config
 from sglang.srt.layers.moe.expert_format import ExpertTensorSpec
 from sglang.srt.layers.moe.gptq_int3_fused_moe import (
     GPU_MAX_TOKENS,
@@ -121,7 +121,7 @@ class GptqInt3ExpertFormat:
         from sglang.srt.layers.moe.row_image_row_source import RowImageRowSource
 
         config = stream_config()
-        mirror = exl3_mirror_config(config)
+        mirror = mirror_config(config)
         if mirror is None:
             raise ValueError(
                 "GPTQ INT3 expert rows are read from row images: set SGLANG_EXPERT_STREAM_MIRROR's dirs to the "
@@ -146,7 +146,7 @@ class GptqInt3ExpertFormat:
         )
 
         config = stream_config()
-        mirror = exl3_mirror_config(config)
+        mirror = mirror_config(config)
         roots, weights = mirror if mirror is not None else ((), ())
         images = open_service_row_image_set(
             roots=roots,

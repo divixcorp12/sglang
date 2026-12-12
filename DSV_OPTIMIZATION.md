@@ -144,7 +144,7 @@ Runs: `cores-ab-20261014/` (pin01, splitmodel*, *-mem), `breakdown-20261015/{bas
 - Next: an A/B with calibration + refinement against the fixed-cost split model; and the mirror-weight startup
   probe (`SGLANG_DSV41_ENABLE_MIRROR_WEIGHT_CALIBRATION`, approved), from read-amp's nvme3 finding.
 - **Mirror-weight probe built** (`mirror-weight-calib` `f828356056`, not yet run).
-  - Runs once per process in `exl3_mirror_config`, before the row tables are built.
+  - Runs once per process in `mirror_config` (`exl3_mirror_config` at that commit), before the row tables are built.
   - Reads 4 O_DIRECT reads in flight per root, all roots at once, one reader-piece-sized sub-read each, 3 rounds
     of 0.15 s.
   - Weight = root throughput / mean, clamped to [0.5, 2]. Rounds disagreeing by >25%, a dead root or a missing

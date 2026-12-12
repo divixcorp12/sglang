@@ -1092,7 +1092,7 @@ def test_default_mirror_roots_are_three_absolute_paths_on_distinct_drives():
 
 def test_an_arm_turns_mirroring_off_with_an_empty_override():
     # Not by dropping the key: base_env always supplies one, so the empty string is the
-    # only way off, and expert_engine.formats.exl3.exl3_mirror_config reads it as off.
+    # only way off, and expert_engine.formats.exl3.mirror_config reads it as off.
     env = arm_env.arm_env({"SGLANG_EXPERT_STREAM_MIRROR": json.dumps({"dirs": ""})})
     assert json.loads(env["SGLANG_EXPERT_STREAM_MIRROR"])["dirs"] == ""
 
