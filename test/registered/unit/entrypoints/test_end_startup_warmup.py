@@ -76,4 +76,42 @@ def test_a_failed_end_of_warm_up_warns_and_the_server_still_starts(server, monke
     monkeypatch.setattr(http_server.requests, "post", post)
     assert http_server._execute_server_warmup(server.args)
     assert server.tokenizer_manager.server_status == ServerStatus.Up
-    assert any("end_startup_warmup failed" in r.getMessage() for r in caplog.records)
+    # An expert-engine launch then serves with its copy engine unarmed; a warning let that pass unnoticed (F214 e5).
+    [record] = [r for r in caplog.records if "end_startup_warmup failed" in r.getMessage()]
+    assert record.levelname == "ERROR" and "copy engine never arms" in record.getMessage()
+
+
+
+def test_a_skipped_warm_up_ends_the_startup_warm_up_only_once_the_server_answers(monkeypatch):
+    """With --skip-server-warmup, /end_startup_warmup is posted only after the server answers: the warm-up thread
+    starts before uvicorn listens, and a refused post left the expert engine's copy engine unarmed."""
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(skip_server_warmup=True):
+        server = next(_server(monkeypatch))
+        refusals = [2]
+        answered = []
+
+        def get(url, **kwargs):
+            if refusals[0]:
+                refusals[0] -= 1
+                raise requests.exceptions.ConnectionError("refused")
+            answered.append(url.rsplit("/", 1)[-1])
+            return FakeResponse({"is_generation": True})
+
+        def post(url, **kwargs):
+            if not answered:
+                raise requests.exceptions.ConnectionError("refused")
+            server.posts.append((url.rsplit("/", 1)[-1], kwargs, server.tokenizer_manager.server_status))
+            return FakeResponse({"success": True, "messages": ["copy engine arming deferred (0 decodes)"]})
+
+        monkeypatch.setattr(http_server.requests, "get", get)
+        monkeypatch.setattr(http_server.requests, "post", post)
+        http_server._wait_and_warmup(server.args)
+
+    assert answered == ["model_info"]
+    assert [name for name, _, _ in server.posts] == ["end_startup_warmup", "freeze_gc"]
+    _, kwargs, status_at_call = server.posts[0]
+    assert status_at_call == ServerStatus.Starting
+    assert kwargs["json"] == {"warmup_ended_at": None}
+    assert server.tokenizer_manager.server_status == ServerStatus.Up

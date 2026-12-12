@@ -95,8 +95,12 @@ def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fracti
     assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
     assert ns.expert_distribution_recorder_mode == "per_pass"
     assert float(ns.mem_fraction_static) == recipe.ENGINE_MEM_FRACTION_STATIC
-    # Only the fraction and the prefill chunk differ from the separate breakable launch, whose chunk stays the context;
-    # o_proj stays 3 layers in 5 in host RAM.
+    # The warm-up request's end (/end_startup_warmup) arms the copy engine; skipped, its post raced uvicorn (F214 e5).
+    assert ns.skip_server_warmup is False
+    assert "--skip-server-warmup" in separate
+    separate = [arg for arg in separate if arg != "--skip-server-warmup"]
+    # Otherwise only the fraction and the prefill chunk differ from the separate breakable launch, whose chunk stays
+    # the context; o_proj stays 3 layers in 5 in host RAM.
     differ = [i for i, (a, b) in enumerate(zip(engine, separate)) if a != b]
     assert [separate[i - 1] for i in differ] == ["--mem-fraction-static", "--chunked-prefill-size", "--max-prefill-tokens"]
     assert int(ns.chunked_prefill_size) == int(ns.max_prefill_tokens) == recipe.ENGINE_PREFILL_CHUNK == 2048

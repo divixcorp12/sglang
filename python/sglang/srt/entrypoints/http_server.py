@@ -2301,6 +2301,30 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _wait_until_server_answers(server_args: ServerArgs) -> Optional[requests.Response]:
+    """Poll /model_info until the server answers, for about 120 s: the warm-up thread starts before uvicorn listens.
+    Returns the answer, or None with the last error logged."""
+    headers = {}
+    if get_serving().api_key:
+        headers["Authorization"] = f"Bearer {get_serving().api_key}"
+    last_traceback = None
+    for _ in range(120):
+        time.sleep(1)
+        try:
+            res = requests.get(
+                server_args.url() + "/model_info",
+                timeout=5,
+                headers=headers,
+                verify=ssl_verify_of(server_args),
+            )
+            assert res.status_code == 200, f"{res=}, {res.text=}"
+            return res
+        except (AssertionError, requests.exceptions.RequestException):
+            last_traceback = get_exception_traceback()
+    logger.error(f"Initialization failed. warmup error: {last_traceback}")
+    return None
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2309,25 +2333,11 @@ def _execute_server_warmup(server_args: ServerArgs):
 
     ssl_verify = ssl_verify_of(server_args)
 
-    # Wait until the server is launched
-    success = False
-    for _ in range(120):
-        time.sleep(1)
-        try:
-            res = requests.get(
-                url + "/model_info", timeout=5, headers=headers, verify=ssl_verify
-            )
-            assert res.status_code == 200, f"{res=}, {res.text=}"
-            success = True
-            break
-        except (AssertionError, requests.exceptions.RequestException):
-            last_traceback = get_exception_traceback()
-            pass
-
-    if not success:
-        logger.error(f"Initialization failed. warmup error: {last_traceback}")
+    res = _wait_until_server_answers(server_args)
+    if res is None:
         kill_process_tree(os.getpid())
-        return success
+        return False
+    success = True
 
     model_info = res.json()
 
@@ -2495,7 +2505,7 @@ def _multi_tokenizer_warmup_kwargs(server_args: ServerArgs, worker_id: int):
 
 def _end_startup_warmup(server_args: ServerArgs, *, warmup_ended_at: Optional[float]):
     """Tell the scheduler the startup warm-ups are over and wait for its post-warm-up work before the server reports
-    ready, so no serving request runs under the EXL3 copy engine's calibration. A failure warns and the server
+    ready, so no serving request runs under the EXL3 copy engine's calibration. A failure logs an error and the server
     starts anyway."""
     key = get_serving().admin_api_key or get_serving().api_key
     headers = {"Authorization": f"Bearer {key}"} if key else {}
@@ -2512,7 +2522,13 @@ def _end_startup_warmup(server_args: ServerArgs, *, warmup_ended_at: Optional[fl
         for message in res.json()["messages"]:
             logger.info(f"Startup warm-up end: {message}")
     except requests.exceptions.RequestException:
-        logger.warning("end_startup_warmup failed; the server reports ready anyway", exc_info=True)
+        # The only report: the scheduler never hears the warm-up ended and does not know it should have.
+        logger.error(
+            "end_startup_warmup failed; the server reports ready anyway, but an expert-engine copy engine never "
+            "arms: its CPU lanes are never typed, so every verify whose misses overflow the victim lanes re-runs "
+            "eagerly",
+            exc_info=True,
+        )
 
 
 def _freeze_gc_after_server_warmup(server_args: ServerArgs):
@@ -2556,6 +2572,7 @@ def _wait_and_warmup(
             return
     else:
         if not envs.SGLANG_RUST_SERVER.get():
+            _wait_until_server_answers(server_args)
             _end_startup_warmup(server_args, warmup_ended_at=None)
         _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
