@@ -1,9 +1,12 @@
 """CPU tests of the pinned tier's NUMA placement: parsing, row split, capacity check, binding, manager wiring."""
 
 import errno
+import json
 import os
+import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -22,6 +25,7 @@ from sglang.srt.layers.moe.host_numa import (
     page_nodes,
     parse_placement,
     plan_bindings,
+    prefault_bound,
     slot_nodes,
     split_rows,
 )
@@ -373,6 +377,99 @@ class TestBinding(unittest.TestCase):
         self.assertFalse(hasattr(slab, "_numa_bound_bytes"))
 
 
+@unittest.skipUnless(MBIND_PERMITTED, "mbind is not permitted here (seccomp without CAP_SYS_NICE)")
+class TestPrefault(unittest.TestCase):
+    """Prefaulting moves the tier's first touch off the single-threaded registration (run e7: 8 min of it under
+    memory pressure); it must leave every byte and every page's node as a first touch would."""
+
+    def _bound_with_a_written_row(self):
+        rows, row_bytes = 12, MIB + 5 * PAGE_BYTES
+        runs = split_rows(rows, ((0, 1), (1, 1))) if HAS_NODE1 else [(0, 0, rows)]
+        slab = allocate_bound(rows * row_bytes, runs, row_bytes)
+        slab[:row_bytes] = 7  # bytes already written must survive the prefault
+        expected = torch.zeros_like(slab)
+        expected[:row_bytes] = 7
+        return slab, expected, runs, row_bytes
+
+    def _check_faulted_in_place(self, slab, expected, runs, row_bytes):
+        self.assertFalse([node for node in page_nodes(slab, samples=64) if node < 0])  # every sampled page resident
+        if HAS_NODE1:
+            (_, _, n0), (_, first1, _) = runs
+            self.assertEqual(page_nodes(slab[: n0 * row_bytes - 2 * HUGE_BYTES], samples=16), {0: 16})
+            self.assertEqual(page_nodes(slab[first1 * row_bytes + 2 * HUGE_BYTES :], samples=16), {1: 16})
+        self.assertTrue(torch.equal(slab, expected))
+        later = torch.randint(0, 256, slab.shape, dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
+        slab.copy_(later)
+        self.assertTrue(torch.equal(slab, later))
+
+    def test_every_page_is_faulted_onto_its_bound_node_and_no_byte_changes(self):
+        slab, expected, runs, row_bytes = self._bound_with_a_written_row()
+        self.assertTrue(all(node < 0 for node in page_nodes(slab[2 * HUGE_BYTES :], samples=16)))
+        prefault_bound(slab, threads_per_node=3)
+        self._check_faulted_in_place(slab, expected, runs, row_bytes)
+
+    def test_a_kernel_without_populate_write_gets_the_same_result_by_touching(self):
+        slab, expected, runs, row_bytes = self._bound_with_a_written_row()
+        with patch.object(host_numa, "_MADV_POPULATE_WRITE", 0x7FFF):  # an advice no kernel knows: EINVAL
+            prefault_bound(slab, threads_per_node=2)
+        self._check_faulted_in_place(slab, expected, runs, row_bytes)
+
+    def test_a_slab_is_faulted_in_before_registration_and_an_unregistered_one_not_at_all(self):
+        """Only a slab that registration would fault in anyway is prefaulted: an unregistered bound slab (a RAM
+        prefetch pool, an unpinned state store) keeps first touch."""
+        resident_at_register = []
+
+        def register(slab, registration_granularity_bytes=None):
+            resident_at_register.append(all(node >= 0 for node in page_nodes(slab, samples=32)))
+
+        common = SimpleNamespace(_cuda_host_register=register)
+        with patch.dict(sys.modules, {"sglang.srt.mem_cache.pool_host.common": common}):
+            pinned = allocate_host_slab(4, (MIB + 3,), torch.uint8, register=True, placement=((0, 5 * MIB),))
+            plain = allocate_host_slab(4, (MIB + 3,), torch.uint8, register=False, placement=((0, 5 * MIB),))
+        self.assertEqual(resident_at_register, [True])
+        self.assertGreater(pinned._startup_s["prefault"], 0)
+        self.assertNotIn("prefault", plain._startup_s)
+        self.assertTrue(all(node < 0 for node in page_nodes(plain, samples=32)))
+
+
+class TestPrefaultPlan(unittest.TestCase):
+    def test_pieces_are_whole_2mib_pages_that_tile_each_range(self):
+        ranges = [(0, 10 * MIB + 5), (14 * MIB, 20 * MIB)]
+        for parts in (1, 2, 3, 7, 64):
+            with self.subTest(parts=parts):
+                pieces = host_numa._prefault_pieces(ranges, parts=parts)
+                for lo, hi in ranges:
+                    inside = sorted((a, b) for a, b in pieces if lo <= a < hi)
+                    self.assertEqual(inside[0][0], lo)
+                    self.assertEqual(inside[-1][1], hi)
+                    self.assertEqual([b for _, b in inside[:-1]], [a for a, _ in inside[1:]])  # no gap, no overlap
+                    self.assertTrue(all(a % HUGE_BYTES == 0 for a, _ in inside))
+                self.assertLessEqual(len(pieces), parts + len(ranges))
+
+    def test_each_piece_runs_on_its_nodes_cpus_and_never_on_a_reserved_core(self):
+        root = tempfile.mkdtemp()
+        for node, cpus in ((0, "0-27,56-83"), (1, "28-55,84-111")):
+            os.makedirs(os.path.join(root, f"node{node}"))
+            with open(os.path.join(root, f"node{node}", "cpulist"), "w") as f:
+                f.write(cpus + "\n")
+        self.assertEqual(host_numa.node_cpus(0, root), frozenset(range(0, 28)) | frozenset(range(56, 84)))
+        self.assertEqual(host_numa.node_cpus(1, root), frozenset(range(28, 52)) | frozenset(range(84, 108)))
+        with patch.object(host_numa, "_mbind"):
+            slab = allocate_bound(16 * MIB, [(0, 0, 9), (1, 9, 7)], MIB)
+        seen = []
+        with patch.object(host_numa, "node_cpus", side_effect=lambda node: frozenset({node})), patch.object(
+            host_numa, "_populate", side_effect=lambda piece, cpus: seen.append((piece.data_ptr(), piece.numel(), cpus))
+        ):
+            prefault_bound(slab, threads_per_node=4)
+        base = slab.data_ptr()
+        self.assertEqual(sum(numel for _, numel, _ in seen), 16 * MIB)
+        for address, numel, cpus in seen:
+            (node,) = cpus
+            bound = [(lo, hi) for n, lo, hi in slab._numa_bindings if n == node]
+            self.assertTrue(any(lo <= address - base and address - base + numel <= hi for lo, hi in bound))
+
+
+
 def _cpu_model():
     """Two spec-only EXL3-shaped layers whose pinned tiers stay on the CPU."""
     model = torch.nn.Module()
@@ -440,6 +537,12 @@ class TestManagerPlacement(unittest.TestCase):
         bound = sum(owner._numa_bound_bytes[0] for owner in owners.values())
         self.assertIn(f'"numa": {{"bound_bytes": {{"0": {bound}}}', output)
         self.assertEqual(output.count('"bound_bytes"'), 1)
+        # One more line times the build and says how much each node had free around it.
+        (phases,) = [line for line in logs.output if "startup phases" in line]
+        phases = json.loads(phases.split("startup phases ", 1)[1])
+        self.assertEqual(set(phases["node_free_mib"]["before"]), {"0"})
+        self.assertEqual(set(phases["node_free_mib"]["after"]), {"0"})
+        self.assertIn("allocate", phases["seconds"])
 
 
 def _bound(rows, row_bytes, seam, nodes=(0, 1)):

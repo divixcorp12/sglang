@@ -62,7 +62,7 @@ def test_arena_registers_and_releases_one_shared_span(monkeypatch: pytest.Monkey
     owner = slabs["weights"]._expert_stream_slab_arena
     register.assert_called_once()
     assert register.call_args.args[0] is owner
-    assert register.call_args.kwargs == {}
+    assert register.call_args.kwargs.get("registration_granularity_bytes") is None  # one span, not row chunks
     tier.release_host_slabs(list(slabs.values()))
     unregister.assert_called_once()
     assert unregister.call_args.args[0] is owner

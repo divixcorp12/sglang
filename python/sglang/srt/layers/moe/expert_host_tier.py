@@ -11,6 +11,7 @@ import ctypes
 import heapq
 import itertools
 import math
+import time
 import weakref
 from collections import OrderedDict
 from typing import (
@@ -305,8 +306,11 @@ def allocate_host_slab(
     aligned, and binds its rows to NUMA nodes in proportion before any page is
     touched, with every node change on a 2 MiB boundary
     (``host_numa.plan_bindings``). The slab then carries the bytes bound per
-    node as ``_numa_bound_bytes``.
+    node as ``_numa_bound_bytes``. A bound slab to be registered is faulted in
+    first, in parallel on its nodes (``_prefault_and_register``). The seconds
+    each step took are the slab's ``_startup_s``.
     """
+    began = time.perf_counter()
     shape = (int(rows),) + tuple(int(dimension) for dimension in row_shape)
     nbytes = math.prod(shape) * dtype.itemsize
     if placement:
@@ -325,14 +329,44 @@ def allocate_host_slab(
     if placement:
         slab._numa_bound_bytes = storage._numa_bound_bytes
         slab._numa_bindings = storage._numa_bindings
-    if register and nbytes:
-        # Imported here: expert_stream imports this module while the model
-        # loader package is still importing, and mem_cache.pool_host's package
-        # import is heavy.
-        from sglang.srt.mem_cache.pool_host.common import _cuda_host_register
-
-        _cuda_host_register(slab, registration_granularity_bytes=nbytes // shape[0])
+    allocated = time.perf_counter() - began
+    slab._startup_s = {
+        "allocate": allocated,
+        **_prefault_and_register(
+            storage if placement else None,
+            slab,
+            register=register,
+            granularity=nbytes // shape[0] if shape[0] else None,
+        ),
+    }
     return slab
+
+
+def _prefault_and_register(
+    bound: Optional[torch.Tensor], target: torch.Tensor, *, register: bool, granularity: Optional[int] = None
+) -> dict[str, float]:
+    """With ``register``, fault in the ``allocate_bound`` storage ``bound`` (if any), then register ``target``; returns
+    the seconds of each step taken."""
+    seconds: dict[str, float] = {}
+    if not register or target.numel() == 0:
+        return seconds
+    if bound is not None:
+        from sglang.srt.layers.moe.host_numa import prefault_bound
+
+        # Registration faults in and pins every page anyway, one thread at a time: faulting them first, in parallel on
+        # their own nodes, ends with the same pages on the same nodes holding the same (zero) bytes.
+        began = time.perf_counter()
+        prefault_bound(bound)
+        seconds["prefault"] = time.perf_counter() - began
+    # Imported here: expert_stream imports this module while the model
+    # loader package is still importing, and mem_cache.pool_host's package
+    # import is heavy.
+    from sglang.srt.mem_cache.pool_host.common import _cuda_host_register
+
+    began = time.perf_counter()
+    _cuda_host_register(target, registration_granularity_bytes=granularity)
+    seconds["cuda_register"] = time.perf_counter() - began
+    return seconds
 
 
 def allocate_host_slab_arena(
@@ -351,8 +385,9 @@ def allocate_host_slab_arena(
     the node changes at slab joins also sit on 2 MiB boundaries and each node's
     total is kept within 2 MiB across all of them (the owner's
     ``_numa_bound_bytes``). Registration is deliberately one span, even for
-    large arenas.
+    large arenas. The owner's ``_startup_s`` is as ``allocate_host_slab``'s.
     """
+    began = time.perf_counter()
     rows = int(rows)
     if rows < 0:
         raise ValueError("host slab arena rows must be nonnegative")
@@ -383,11 +418,26 @@ def allocate_host_slab_arena(
         slab = arena[offset : offset + size].view(dtype).view(shape)
         slab._expert_stream_slab_arena = arena
         slabs[name] = slab
-    if register and nbytes:
-        from sglang.srt.mem_cache.pool_host.common import _cuda_host_register
-
-        _cuda_host_register(arena)
+    allocated = time.perf_counter() - began
+    arena._startup_s = {
+        "allocate": allocated,
+        **_prefault_and_register(arena if placement else None, arena, register=register),
+    }
     return slabs
+
+
+def slab_startup_s(slabs: Iterable[torch.Tensor]) -> dict[str, float]:
+    """The seconds per startup step of the allocations behind ``slabs``, each shared arena counted once."""
+    owners = {}
+    for slab in slabs:
+        owner = getattr(slab, "_expert_stream_slab_arena", slab)
+        owners[id(owner)] = owner
+    total: dict[str, float] = {}
+    for owner in owners.values():
+        for step, seconds in owner._startup_s.items():
+            total[step] = total.get(step, 0.0) + seconds
+    return total
+
 
 
 def release_host_slabs(slabs: Sequence[torch.Tensor]) -> None:

@@ -56,6 +56,7 @@ from sglang.srt.layers.moe.expert_host_tier import (
     allocate_host_slab_arena,
     quarantine_host_slabs,
     release_host_slabs,
+    slab_startup_s,
 )
 from sglang.srt.layers.moe.expert_route_plan import NO_DEDUP_LIMIT as _NO_DEDUP_LIMIT
 from sglang.srt.layers.moe.expert_route_plan import (
@@ -307,9 +308,13 @@ class ExpertPinnedHostCache:
             raise
         # Unregisters the slabs when the cache is collected, at exit, or on close().
         self._release_slabs = weakref.finalize(self, release_host_slabs, registered)
+        # Seconds per startup step, summed over this tier's allocations (expert_host_tier's _startup_s).
+        self.startup_s = slab_startup_s(self.tensors.values())
         row_source = streamer.row_source
         if row_source is not None:
+            began = time.perf_counter()
             row_source.register_destinations(self.tensors.values())
+            self.startup_s["uring_register"] = time.perf_counter() - began
         self.expert_to_slot = torch.full(
             (streamer.num_experts,), -1, dtype=torch.long, device=self.device
         )
@@ -950,6 +955,31 @@ def _held_back(options: Mapping) -> int:
     return table.held_back_per_group() if isinstance(table, HeldBackSlots) else 0
 
 
+def _tier_memory(nodes: Sequence[int]) -> dict:
+    """Each node's free MiB and the reclaim counters, to compare before and after the tier is built."""
+    from sglang.srt.layers.moe.host_numa import node_free_mib, vm_counters
+
+    return {"free_mib": node_free_mib(nodes), "vmstat": vm_counters()}
+
+
+def _startup_phases(caches: Iterable[ExpertPinnedHostCache], *, nodes: Sequence[int], before: dict, wall_s: float) -> dict:
+    """The tier's startup seconds per step, summed over its layers, with the memory state around it: a slow start
+    says which step took the time and how short of free memory each node was."""
+    seconds: dict[str, float] = {}
+    for cache in caches:
+        for step, value in cache.startup_s.items():
+            seconds[step] = seconds.get(step, 0.0) + value
+    after = _tier_memory(nodes)
+    return {
+        "seconds": {step: round(value, 2) for step, value in seconds.items()},
+        "wall_s": round(wall_s, 2),
+        "node_free_mib": {"before": before["free_mib"], "after": after["free_mib"]},
+        "vmstat_delta": {
+            name: value - before["vmstat"][name] for name, value in after["vmstat"].items() if name in before["vmstat"]
+        },
+    }
+
+
 class ExpertPinnedHostCacheManager:
     """Splits one global pinned-host byte budget across a model's streamed layers.
 
@@ -1018,6 +1048,9 @@ class ExpertPinnedHostCacheManager:
         capacities.update({layer_id: sum(rows) for layer_id, rows in full_rows.items()})
         if not any(capacities.values()):
             return None
+        nodes = [node for node, _ in placement]
+        memory_before = _tier_memory(nodes)
+        began = time.perf_counter()
         manager = cls()
         manager.caches = {}
         for layer_id in sorted(capacities):
@@ -1044,6 +1077,10 @@ class ExpertPinnedHostCacheManager:
             report["full_layers"] = list(full)
             report["rows_per_layer"] = {str(layer_id): cache.capacity for layer_id, cache in manager.caches.items()}
         logger.info("Pinned host expert cache startup %s", json.dumps(report, sort_keys=True))
+        phases = _startup_phases(
+            manager.caches.values(), nodes=nodes, before=memory_before, wall_s=time.perf_counter() - began
+        )
+        logger.info("Pinned host expert cache startup phases %s", json.dumps(phases, sort_keys=True))
         return manager
 
     @property

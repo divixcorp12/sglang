@@ -25,14 +25,18 @@ onto a nearly full node, where the allocation stalled in reclaim instead of fail
 from __future__ import annotations
 
 import ctypes
+import errno
 import math
 import mmap
 import os
 import platform
 from collections import Counter
-from typing import Mapping, Optional, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Iterable, Mapping, Optional, Sequence
 
 import torch
+
+from sglang.srt.layers.moe.cpu_experts.threading_config import RESERVED_CORES, parse_cpu_list
 
 PAGE_BYTES = mmap.PAGESIZE
 MIB = 1 << 20
@@ -48,6 +52,10 @@ _SYSCALLS = {
     "aarch64": {"mbind": 235, "move_pages": 239, "get_mempolicy": 236},
 }
 _NODE_ROOT = "/sys/devices/system/node"
+# Linux 5.14+ (include/uapi/asm-generic/mman-common.h); older kernels refuse it with EINVAL.
+_MADV_POPULATE_WRITE = 23
+# Provisional; replaced by the divix01 measurement before merge.
+PREFAULT_THREADS_PER_NODE = 8
 
 Placement = tuple[tuple[int, int], ...]  # ((node, bytes), ...), in binding order
 
@@ -257,6 +265,78 @@ def allocate_bound(nbytes: int, runs: Sequence[tuple[int, int, int]], row_bytes:
     tensor._numa_bound_bytes = dict(bound)
     tensor._numa_bindings = applied
     return tensor
+
+
+def node_cpus(node: int, root: str = _NODE_ROOT) -> frozenset[int]:
+    """``node``'s CPUs from sysfs, less the cores kept free for NVMe interrupts (``RESERVED_CORES``)."""
+    with open(os.path.join(root, f"node{node}", "cpulist")) as f:
+        return frozenset(parse_cpu_list(f.read())) - RESERVED_CORES
+
+
+def prefault_bound(tensor: torch.Tensor, *, threads_per_node: int = PREFAULT_THREADS_PER_NODE) -> None:
+    """Fault in every page of an ``allocate_bound`` tensor without changing a byte, ``threads_per_node`` per node.
+
+    Each node's bound bytes are cut into 2 MiB-aligned pieces, each faulted by a thread pinned to that node's CPUs
+    (``node_cpus``), so the node's own cores zero its pages and do the reclaim and compaction its faults need. The
+    pages follow the bindings, as a first touch would put them; ``MADV_POPULATE_WRITE`` faults them writable without
+    writing (the call releases the GIL), and a kernel without it gets each page's first byte rewritten in place. The
+    tail bound past the tensor is not faulted beyond the tensor's last page.
+    """
+    nbytes = tensor.numel() * tensor.element_size()
+    by_node: dict[int, list[tuple[int, int]]] = {}
+    for node, lo, hi in tensor._numa_bindings:
+        if lo < nbytes:
+            by_node.setdefault(node, []).append((lo, min(hi, nbytes)))
+    flat = tensor.view(-1).view(torch.uint8)
+    tasks = [
+        (flat[lo:hi], node_cpus(node))
+        for node, ranges in by_node.items()
+        for lo, hi in _prefault_pieces(ranges, parts=threads_per_node)
+    ]
+    if not tasks:
+        return
+    workers = min(len(tasks), threads_per_node * len(by_node))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tier-prefault") as pool:
+        for future in [pool.submit(_populate, piece, cpus) for piece, cpus in tasks]:
+            future.result()
+
+
+def _prefault_pieces(ranges: Sequence[tuple[int, int]], *, parts: int) -> list[tuple[int, int]]:
+    """``ranges`` (2 MiB-aligned starts) cut into about ``parts`` pieces of whole 2 MiB pages."""
+    total = sum(hi - lo for lo, hi in ranges)
+    step = -(-total // (max(parts, 1) * HUGE_BYTES)) * HUGE_BYTES
+    return [(start, min(start + step, hi)) for lo, hi in ranges for start in range(lo, hi, step)]
+
+
+def _populate(piece: torch.Tensor, cpus: frozenset[int]) -> None:
+    try:
+        os.sched_setaffinity(0, cpus)  # this pool thread only
+    except OSError:
+        # A cpuset without this node's CPUs: fault from where the thread runs; the pages still follow the binding.
+        pass
+    rc = _libc.madvise(
+        ctypes.c_void_p(piece.data_ptr()), ctypes.c_size_t(piece.numel()), ctypes.c_int(_MADV_POPULATE_WRITE)
+    )
+    if rc == 0:
+        return
+    err = ctypes.get_errno()
+    if err != errno.EINVAL:
+        raise OSError(err, f"MADV_POPULATE_WRITE of {piece.numel()} bytes failed: {os.strerror(err)}")
+    piece[::PAGE_BYTES].add_(0)
+
+
+def node_free_mib(nodes: Iterable[int], root: str = _NODE_ROOT) -> dict[str, int]:
+    """MiB free on each of ``nodes`` (sysfs), keyed by the node as a string for a JSON log."""
+    return {str(node): node_memory(node, root)["free"] // MIB for node in nodes}
+
+
+def vm_counters(names: Sequence[str] = ("compact_stall", "thp_fault_fallback", "pgsteal_direct")) -> dict[str, int]:
+    """The named /proc/vmstat counters; empty where there is none."""
+    if not os.path.exists("/proc/vmstat"):
+        return {}
+    with open("/proc/vmstat") as f:
+        values = dict(line.split() for line in f)
+    return {name: int(values[name]) for name in names if name in values}
 
 
 # A slot belongs to a node holding this share of its bytes. Arbitrary: a layer's sign-vector slabs fit one 2 MiB page
