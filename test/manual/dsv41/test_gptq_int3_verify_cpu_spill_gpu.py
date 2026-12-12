@@ -10,10 +10,11 @@ bar (relative L2 1e-3 per token).
       overflow; afterwards every slot holds its mapped expert's bytes and no forced lane's expert is mapped.
   (b) Armed, a token routing all 5 hot experts routes the victim too: no lane is live, lane 0 is the CPU's, exact.
   (d) Armed, 32 distinct cold experts are served with no overflow, exact.
-Run on divix01 from the pushed worktree (a GPU test: no lock), with the host module's GCC 15 build:
+Run on divix01 from the pushed worktree (a GPU test: no lock), with the host module's GCC 15 build, on the recipe's
+server cores (the CPU expert team and the copy thread derive their cores outside them):
   CUDA_MODULE_LOADING=EAGER SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS=1 CUDA_HOME=/usr/local/cuda-13.2
   CXX=/opt/rh/gcc-toolset-15/root/usr/bin/g++ SGLANG_EXL3_CPU_CXX=/opt/rh/gcc-toolset-15/root/usr/bin/g++
-  taskset -c 0-27,56-83 python -m pytest -q -s test/manual/dsv41/test_gptq_int3_verify_cpu_spill_gpu.py
+  taskset -c 0-5,56-61 python -m pytest -q -s test/manual/dsv41/test_gptq_int3_verify_cpu_spill_gpu.py
 """
 
 import contextlib
