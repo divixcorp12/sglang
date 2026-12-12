@@ -5,13 +5,18 @@ image file of streamed row ``row``, and expert ``e``'s image is split across the
 page-rounded ``row_stride``, each part clipped at ``image_bytes``.
 """
 
+import hashlib
 import os
 
 import pytest
+import torch
 
 from sglang.srt.layers.moe import exl3_row_image as ri
 from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy
-from sglang.srt.layers.moe.expert_engine.formats.exl3_tables import exl3_ram_miss_tables
+from sglang.srt.layers.moe.expert_engine.formats.exl3_tables import (
+    exl3_ram_miss_tables,
+    open_service_row_images,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.expert_stream_ram_miss_fixtures import ram_miss_setup
 
@@ -162,6 +167,64 @@ def test_inconsistent_mirror_arguments_are_refused(tmp_path):
         ck.build(roots=ck.s.roots, row_images=ck.images)
     with pytest.raises(ValueError, match="plans 1 parts for 2 row-image roots"):
         ck.build(roots=ck.s.roots, policy=StaticSplitPolicy((1.0,)), row_images=ck.images)
+
+
+# SHA-256 of every field of the EXL3 tables of _DIGEST_CASES, recorded on divix01 at cb42fe0b7b, before the table
+# builder was made format-neutral.
+_EXL3_TABLES_SHA256 = "2713d1421c3e726d59b1b619d076a88efc928b3f6797f885acfe2c665ba43e5d"
+
+_DIGEST_CASES = (
+    dict(mirror_weights=None),
+    dict(mirror_weights=(1.0, 1.0)),
+    dict(mirror_weights=(3.0, 1.0, 2.0)),
+    dict(mirror_weights=(1.0, 1.0), layer_bits={1: (2, 2)}),
+)
+
+
+def _hash_tables(h, tables, *, source: str, slabs_by_layer) -> None:
+    """Every field of ``tables``: slab addresses and keepalive as the (layer, name) slab they point at, paths relative
+    to the checkpoint, tensors by dtype, shape and bytes."""
+    owner = {
+        slab.data_ptr(): (layer, name) for layer, slabs in slabs_by_layer.items() for name, slab in slabs.items()
+    }
+    for name, value in vars(tables).items():
+        if name == "slabs":
+            shown = [[owner[address] for address in row] for row in value.tolist()]
+        elif name == "keepalive":
+            shown = [owner[slab.data_ptr()] for slab in value]
+        elif name in ("paths", "source_paths"):
+            shown = [path.replace(source, "<source>") for path in value]
+        elif isinstance(value, torch.Tensor):
+            h.update(f"{name}:{value.dtype}:{tuple(value.shape)}:".encode())
+            h.update(value.contiguous().numpy().tobytes())
+            continue
+        else:
+            shown = value
+        h.update(f"{name}={shown!r};".encode())
+
+
+
+def _exl3_tables_digest(tmp_path) -> str:
+    h = hashlib.sha256()
+    for index, case in enumerate(_DIGEST_CASES):
+        source = tmp_path / f"case{index}"
+        source.mkdir()
+        s = ram_miss_setup(source, capacity=2, layers=LAYERS, experts=EXPERTS, **case)
+        weights = case["mirror_weights"] or (1.0,)
+        mirrors = dict(roots=s.roots, policy=StaticSplitPolicy(weights), source_root=str(source))
+        for layers in (range(LAYERS), [1]):
+            slabs = {layer: s.slabs[layer] for layer in layers}
+            images = open_service_row_images(s.layout, mirrors, True, dict.fromkeys(slabs))
+            tables = exl3_ram_miss_tables(s.layout, slabs, **mirrors, row_images=images)
+            _hash_tables(h, tables, source=str(source), slabs_by_layer=slabs)
+    return h.hexdigest()
+
+
+def test_exl3_tables_are_byte_identical_to_the_recorded_build(tmp_path):
+    """DSV4.1's RAM-miss tables must not change when the builder serves other formats: every array and field EXL3
+    produces (one to three roots, a mixed-K checkpoint, a subset of streamed layers) hashes to the recorded digest."""
+    assert _exl3_tables_digest(tmp_path) == _EXL3_TABLES_SHA256
+
 
 
 if __name__ == "__main__":
