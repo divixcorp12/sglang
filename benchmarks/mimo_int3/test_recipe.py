@@ -95,9 +95,12 @@ def test_the_engine_arm_is_the_breakable_launch_with_the_recorder_and_its_fracti
     assert (int(ns.cuda_graph_bs_decode[0]), int(ns.cuda_graph_max_bs_decode)) == (1, 1)
     assert ns.expert_distribution_recorder_mode == "per_pass"
     assert float(ns.mem_fraction_static) == recipe.ENGINE_MEM_FRACTION_STATIC
-    # Only the fraction differs from the separate breakable launch; o_proj stays 3 layers in 5 in host RAM.
+    # Only the fraction and the prefill chunk differ from the separate breakable launch, whose chunk stays the context;
+    # o_proj stays 3 layers in 5 in host RAM.
     differ = [i for i, (a, b) in enumerate(zip(engine, separate)) if a != b]
-    assert [separate[i - 1] for i in differ] == ["--mem-fraction-static"]
+    assert [separate[i - 1] for i in differ] == ["--mem-fraction-static", "--chunked-prefill-size", "--max-prefill-tokens"]
+    assert int(ns.chunked_prefill_size) == int(ns.max_prefill_tokens) == recipe.ENGINE_PREFILL_CHUNK == 2048
+    assert separate[separate.index("--chunked-prefill-size") + 1] == str(recipe.CONTEXT_LENGTH)
     assert int(ns.offload_num_in_group) == 3
     assert engine[len(separate) :] == ["--expert-distribution-recorder-mode", "per_pass"]
 
@@ -135,23 +138,19 @@ def test_the_eager_staging_the_budget_counts_is_the_one_attach_allocates():
     assert row_bytes == recipe.INT3_ROW_BYTES and recipe.EAGER_STAGING_MIB == 450
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="F214 staging: with the 450 MiB eager staging counted, 4 hot slots and o_proj 3 in 5 leave ~390 MiB after "
-    "capture, short of the 512 MiB margin; the owner picks the knob that makes room",
-)
 def test_the_engine_arm_keeps_the_margin_after_capture_with_the_staging_counted():
+    """The staging (450 MiB) now comes out of what capture leaves; the 2,048-token chunk's smaller SWA pool (630 MiB)
+    pays for it. From e4's 840 MiB after capture: 840 + 630 - 450 = 1,020 MiB, about 1 GiB, above the margin."""
     slot_layer_mib = recipe.MOE_LAYERS * recipe.INT3_ROW_BYTES / 2**20
+    # MiMo: 60 of 70 layers are SWA; each EAGLE step is one MTP layer, also SWA.
+    assert recipe.SWA_TOKEN_BYTES == 322_560 and recipe.ENGINE_SWA_FREED_MIB == 630
+    extra = recipe.ENGINE_SWA_FREED_MIB - recipe.EAGER_STAGING_MIB
     # Run e2's model: the memory a capture starts with must hold the capture run e3 ran out in and the margin.
     e2_freed = (recipe.E2_HOT_SLOTS_PER_LAYER - recipe.HOT_SLOTS_PER_LAYER) * slot_layer_mib
-    e2_start = recipe.E2_CAPTURE_FREE_MIB + e2_freed - recipe.EAGER_STAGING_MIB
+    assert recipe.E2_CAPTURE_FREE_MIB + e2_freed + extra >= recipe.CAPTURE_MIN_MIB + recipe.VRAM_MARGIN_MIB
     # Run e4's measurement: what its capture left must hold the margin.
     e4_freed = (recipe.E4_HOT_SLOTS_PER_LAYER - recipe.HOT_SLOTS_PER_LAYER) * slot_layer_mib
-    e4_after = recipe.E4_AFTER_CAPTURE_FREE_MIB + e4_freed - recipe.EAGER_STAGING_MIB
-    assert e2_start >= recipe.CAPTURE_MIN_MIB + recipe.VRAM_MARGIN_MIB
-    assert e4_after >= recipe.VRAM_MARGIN_MIB
-
-
+    assert recipe.E4_AFTER_CAPTURE_FREE_MIB + e4_freed + extra == 1020 >= recipe.VRAM_MARGIN_MIB
 
 
 def test_the_engine_server_stays_on_node_0_off_the_free_cores_and_the_ram_thread():
