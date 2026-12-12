@@ -1872,6 +1872,9 @@ class Envs:
     SGLANG_TEST_FORCE_REVERIFY = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_TEST_DSPARK_FORCE_REVERIFY"
     )
+    # Test only: a directory; every graphed verify on a narrowed GPTQ INT3 expert gather writes its logits and each
+    # layer's in-graph MoE input, output, route tables and lanes there (expert_engine/verify_dump.py).
+    SGLANG_TEST_EXPERT_VERIFY_DUMP_DIR = EnvStr(None)
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).

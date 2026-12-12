@@ -685,6 +685,7 @@ def run_eagle_verify(
             is_verify=True,
             pp_proxy_tensors=pp_proxy_tensors,
         ),
+        forward_batch=verify_forward_batch,
     )
     logits_output = forward_batch_output.logits_output
 

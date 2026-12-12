@@ -7,22 +7,30 @@ forward in ``forward_verify_with_reverify``; the launch gate admits a graphed ve
 """
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.expert_engine.verify_dump import VerifyDump
+from sglang.srt.layers.moe.expert_engine.verify_dump import dump_dir as verify_dump_dir
 
 
-def forward_verify_with_reverify(model_runner, forward):
+def forward_verify_with_reverify(model_runner, forward, forward_batch=None):
     """Run a target verify; re-run it eagerly when its narrowed expert gather overflowed.
 
     ``forward`` runs the verify and returns an object with ``can_run_cuda_graph``. The flag is read after every verify
     on a narrowed gather, graphed or not: the gather is chosen by route count, not by whether a graph runs, so a verify
     the runner declined to graph (replace_embeds, a refused attention key) overflows the same way. One host read,
-    before anything reads the logits.
+    before anything reads the logits. ``forward_batch`` only labels SGLANG_TEST_EXPERT_VERIFY_DUMP_DIR's dumps.
     """
-    out = forward()
     manager = getattr(model_runner, "expert_hot_cache_manager", None)
     if manager is None or not manager.narrow_graph_gather:
-        return out
+        return forward()
+    directory = verify_dump_dir()
+    dump = VerifyDump(directory, manager) if directory else None
+    if dump is not None:
+        dump.before()
+    out = forward()
     graphed = bool(out.can_run_cuda_graph)
     overflowed = manager.take_verify_overflow(graphed=graphed)
+    if dump is not None and graphed:
+        dump.after(out=out, forward_batch=forward_batch, overflowed=overflowed)
     if not overflowed and not (graphed and envs.SGLANG_TEST_FORCE_REVERIFY.get()):
         return out
     # The residency clock saw the discarded forward as a verify; the worker commits once per step, for the re-run.

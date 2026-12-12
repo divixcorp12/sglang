@@ -25,6 +25,8 @@ from sglang.kernels.ops.moe.expert_stream_transport import (
     host_layout,
 )
 from sglang.srt.layers.moe.expert_engine.config import CopyConfig, CopyMode
+from sglang.srt.layers.moe.expert_engine.verify_dump import RowLaneDump
+from sglang.srt.layers.moe.expert_engine.verify_dump import dump_dir as verify_dump_dir
 from sglang.srt.layers.moe.expert_row_plan import PinnedTierRowBackend
 from sglang.srt.layers.moe.expert_stream import model_fully_pinned, ram_prefetch_spec_share
 
@@ -391,6 +393,8 @@ class ExpertEngineRowBackend(PinnedTierRowBackend):
         # SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS: C1s's segments, from the drip's scratch slots to this row's destinations (set by
         # ExpertEngineService.attach); None: no C1s.
         self.drip_segments = None
+        # SGLANG_TEST_EXPERT_VERIFY_DUMP_DIR: the post's lanes, copied after every captured copy wait; None when off.
+        self.lane_dump = RowLaneDump() if verify_dump_dir() else None
 
     @property
     def delivered_count(self) -> torch.Tensor:
@@ -493,6 +497,8 @@ class ExpertEngineRowBackend(PinnedTierRowBackend):
             self.stream_maps[tag],
         )
         side.copy_wait(plan.count, plan.slots, self.copy_sm_table)
+        if self.lane_dump is not None:
+            self.lane_dump.record(side=side, plan=plan, planned=self.planned, routes=self.routes)
         if self.spec_expected:
             # After the copy wait the scoring overlapped; before the next post rewrites the seq it published under.
             side.spec_join()
