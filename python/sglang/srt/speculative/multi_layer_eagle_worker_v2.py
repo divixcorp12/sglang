@@ -1194,3 +1194,14 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             finalize_tree_path=False,
             grammar_barrier=grammar_barrier,
         )
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        hot_cache_manager = self._target_worker.model_runner.expert_hot_cache_manager
+        if hot_cache_manager is not None:
+            hot_cache_manager.on_speculative_commit(
+                sum(num_correct_drafts_per_req)
+                + len(num_correct_drafts_per_req)
+                * GenerationBatchResult.num_non_draft_tokens_per_req
+            )

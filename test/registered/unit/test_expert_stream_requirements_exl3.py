@@ -181,10 +181,15 @@ def test_dspark_verify_in_the_breakable_decode_graph_passes(model_dir):
     _gate(_launch(model_dir, speculative_algorithm="DSPARK", cuda_graph_config=BREAKABLE_BS1), **GRAPHED_VERIFY)
 
 
+def test_an_eagle_verify_in_the_breakable_decode_graph_passes(model_dir):
+    """EAGLE re-runs a verify the narrowed gather flagged (expert_gather_reverify), so it is admitted by DSpark's rule."""
+    _gate(_exl3_launch(model_dir, speculative_algorithm="EAGLE", cuda_graph_config=BREAKABLE_BS1), **GRAPHED_VERIFY)
+
+
 @pytest.mark.parametrize(
     "launch_changes, env_changes, match",
     [
-        ({"speculative_algorithm": "EAGLE"}, GRAPHED_VERIFY, "graphs the verify of DSpark only"),
+        ({"speculative_algorithm": "EAGLE3"}, GRAPHED_VERIFY, "graphs the verify of DSpark or EAGLE only, not EAGLE3"),
         ({}, {**GRAPHED_VERIFY, "SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES": 0}, "MISS_LANES=1-64"),
         ({}, {**GRAPHED_VERIFY, "SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES": 65}, "MISS_LANES=1-64"),
         ({}, {**GRAPHED_VERIFY, "SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE": 1}, "INSERT_ON_MISS_STAGE=2"),
@@ -693,18 +698,23 @@ def test_cpu_experts_with_a_graphed_dspark_verify_pass(model_dir):
     _gate(_exl3_launch(model_dir, **DSPARK_BREAKABLE), **{**CPU_EXPERTS_ENV, **SPILL})
 
 
+def test_cpu_experts_with_a_graphed_eagle_verify_pass(model_dir):
+    launch = _exl3_launch(model_dir, speculative_algorithm="EAGLE", cuda_graph_config=BREAKABLE_BS1)
+    _gate(launch, **{**CPU_EXPERTS_ENV, **SPILL})
+
+
 def test_a_graphed_dspark_verify_with_cpu_experts_needs_victim_lanes(model_dir):
     """A narrowed MISS_LANES verify with CPU experts and no spill was never run on a GPU; the tested shape is a lane per
     route plus VICTIM_LANES."""
     with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES") as refused:
         _gate(_exl3_launch(model_dir, **DSPARK_BREAKABLE), **{**CPU_EXPERTS_ENV, **GRAPHED_VERIFY})
-    assert "graphed DSpark verify" in str(refused.value)
+    assert "graphed speculative verify" in str(refused.value)
 
 
 @pytest.mark.parametrize(
     "launch, env, match",
     [
-        ({"speculative_algorithm": "EAGLE"}, GRAPHED_VERIFY, "graphs the verify of DSpark only"),
+        ({"speculative_algorithm": "EAGLE3"}, GRAPHED_VERIFY, "graphs the verify of DSpark or EAGLE only"),
         ({}, {**GRAPHED_VERIFY, "SGLANG_EXPERT_STREAM_GRAPH_GATHER_MISS_LANES": 0}, "MISS_LANES=1-64"),
         ({}, {**GRAPHED_VERIFY, "SGLANG_RAGGED_VERIFY_MODE": "compact"}, "SGLANG_RAGGED_VERIFY_MODE=static"),
     ],

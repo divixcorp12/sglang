@@ -131,7 +131,7 @@ DISABLED = CudaGraphConfig(decode=PhaseConfig(backend="disabled"), prefill=Phase
     "launch, env, match",
     [
         ({"cuda_graph_config": DISABLED}, {"SGLANG_EXPERT_STREAM_ENABLE_GRAPH_GATHER": False}, "pass --cuda-graph-backend-decode breakable"),
-        ({"speculative_algorithm": "EAGLE"}, {}, "graphs the verify of DSpark only, not EAGLE"),
+        ({"speculative_algorithm": "EAGLE3"}, {}, "graphs the verify of DSpark or EAGLE only, not EAGLE3"),
         ({"cuda_graph_config": CudaGraphConfig(decode=PhaseConfig(backend="breakable", bs=[1, 2], max_bs=2), prefill=PhaseConfig(backend="disabled"))}, {}, "GPTQ_INT3 expert caching captures decode graphs at max batch size 1 only"),
         ({"cuda_graph_config": CudaGraphConfig(decode=PhaseConfig(backend="breakable", bs=[1], max_bs=1), prefill=PhaseConfig(backend="breakable"))}, {}, "GPTQ_INT3 expert caching runs prefill eagerly"),
         ({}, {"SGLANG_EXPERT_STREAM_PINNED_HOST_MB": 0}, "PINNED_HOST_MB"),
@@ -141,11 +141,33 @@ DISABLED = CudaGraphConfig(decode=PhaseConfig(backend="disabled"), prefill=Phase
         ({}, {"SGLANG_EXPERT_STREAM_ENABLE_HOT_ASYNC_PROMOTIONS": True}, "no effect on GPTQ_INT3 experts"),
         ({}, {"SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS": False, "SGLANG_EXPERT_STREAM_COPY_MODE": "dma"}, "SGLANG_EXPERT_STREAM_COPY_MODE=dma"),
     ],
-    ids=["cpu-experts-eager", "eagle-graphed-verify", "max-bs-2", "prefill-graph", "no-pinned", "no-hot", "not-direct", "cpu-prereq", "async-promotions", "dma"],
+    ids=["cpu-experts-eager", "eagle3-graphed-verify", "max-bs-2", "prefill-graph", "no-pinned", "no-hot", "not-direct", "cpu-prereq", "async-promotions", "dma"],
 )
 def test_an_unsupported_launch_is_refused(export_dir, launch, env, match):
     with pytest.raises(ValueError, match=match):
         _gate(_launch(export_dir, **launch), **env)
+
+
+# benchmarks/mimo_int3/recipe.py's speculation: EAGLE verifying 4 tokens, MiMo's top-8, so 32 routes a layer.
+EAGLE_MIMO = dict(speculative_algorithm="EAGLE", speculative_num_draft_tokens=4)
+
+
+@pytest.mark.parametrize("victims, passes", [(1, True), (31, True), (32, False)])
+def test_an_eagle_verify_with_cpu_experts_and_victim_lanes_is_admitted_below_its_routes(export_dir, victims, passes):
+    """EAGLE re-runs a verify the narrowed gather flagged (expert_gather_reverify), so it takes the graphed verify and
+    spill like DSpark; its routes are --speculative-num-draft-tokens x top-k, and V >= routes is refused at launch."""
+    path = f"{export_dir}/config.json"
+    with open(path) as stream:
+        config = json.load(stream)
+    config["num_experts_per_tok"] = 8
+    with open(path, "w") as stream:
+        json.dump(config, stream)
+    env = {"SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES": victims}
+    if passes:
+        _gate(_launch(export_dir, **EAGLE_MIMO), **env)
+    else:
+        with pytest.raises(ValueError, match="below the 32 routes"):
+            _gate(_launch(export_dir, **EAGLE_MIMO), **env)
 
 
 def test_a_full_decode_graph_is_refused(export_dir):

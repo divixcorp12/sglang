@@ -30,6 +30,7 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.expert_gather_reverify import forward_verify_with_reverify
 from sglang.srt.speculative.spec_utils import (
     GrammarTree,
     build_grammar_vocab_mask,
@@ -674,12 +675,16 @@ def run_eagle_verify(
     # Metadata init is skipped iff cuda-graph already ran load_batch —
     # eagle_prepare_for_verify marked the batch in exactly that case; the
     # non-cuda-graph path stays unmarked and gets forward_extend's init
-    # (post-pad).
-    forward_batch_output = target_worker.forward_batch_generation(
-        batch=None,
-        forward_batch=verify_forward_batch,
-        is_verify=True,
-        pp_proxy_tensors=pp_proxy_tensors,
+    # (post-pad). A re-run after an overflowed expert gather is eager, and eager
+    # target verify always re-plans (EagerRunner._execute_extend).
+    forward_batch_output = forward_verify_with_reverify(
+        target_worker.model_runner,
+        lambda: target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            pp_proxy_tensors=pp_proxy_tensors,
+        ),
     )
     logits_output = forward_batch_output.logits_output
 

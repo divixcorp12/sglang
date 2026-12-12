@@ -7,7 +7,7 @@ cache, CPU experts for the misses, graph gathers from the pinned host tier), so 
 checks by calling them from ``expert_stream_requirements_exl3``. It leaves out the DSV4-only ones: DSpark CPU
 experts, the RAM-prefetch margin floors, the mirror caps and the EXL3 two-stage span weights.
 
-Speculative decoding in a decode graph goes through EXL3's graphed-verify rule, which admits DSpark only.
+Speculative decoding in a decode graph goes through EXL3's graphed-verify rule, which admits DSpark and EAGLE.
 """
 
 import dataclasses
