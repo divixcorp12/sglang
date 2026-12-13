@@ -442,7 +442,7 @@ class Envs:
     # Expert streaming engine: copy path
     # ===================================================================
     # What moves a RAM-resident row into its VRAM slot: sm_copy (the in-graph SM copy kernel), dma (the legacy
-    # streamer's CUDA copy engine) or copy_engine (the native engine's copy thread, armed after 16 decode forwards;
+    # streamer's CUDA copy engine) or copy_engine (the native engine's copy thread, armed after the format's copy_engine_arm_decodes;
     # needs CUDA_MODULE_LOADING=EAGER). The default reproduces COPY_BACKEND=gpu with the copy engine off.
     SGLANG_EXPERT_STREAM_COPY_MODE = EnvStr("sm_copy")
     # What moves a captured decode post's RAM hits once the copy engine is armed: "ce" (its DMA) or "sm" (the in-graph

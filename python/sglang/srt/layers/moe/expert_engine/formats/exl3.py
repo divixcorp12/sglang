@@ -35,6 +35,7 @@ from sglang.srt.layers.moe.exl3_expert_layout import (
 )
 from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy
 from sglang.srt.layers.moe.expert_engine.config import ExpertStreamConfig, stream_config
+from sglang.srt.layers.moe.expert_engine.formats import COPY_ENGINE_ARM_DECODES
 from sglang.srt.layers.moe.expert_format import ExpertTensorSpec, expert_streamer_of
 
 if TYPE_CHECKING:
@@ -161,6 +162,7 @@ class Exl3ExpertFormat:
     graph_source_kind = "pinned_tier"
     max_gather_rows: Optional[int] = EXL3_MAX_GATHER_ROWS
     preallocate_eager_staging = False
+    copy_engine_arm_decodes = COPY_ENGINE_ARM_DECODES
     names = EXL3_STREAMED_NAMES
 
     def __init__(

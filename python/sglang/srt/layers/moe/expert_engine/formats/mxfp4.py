@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 import torch
 
+from sglang.srt.layers.moe.expert_engine.formats import COPY_ENGINE_ARM_DECODES
 from sglang.srt.layers.moe.expert_format import ExpertTensorSpec
 from sglang.srt.layers.moe.expert_transfer import NVFP4_TRANSFER_TENSOR_COUNT
 
@@ -189,6 +190,7 @@ class Mxfp4ExpertFormat:
     max_gather_rows: Optional[int] = None
     preallocate_eager_staging = False
     inclusive_pinned_tier = False
+    copy_engine_arm_decodes = COPY_ENGINE_ARM_DECODES
     names = MXFP4_STREAMED_NAMES
 
     def __init__(

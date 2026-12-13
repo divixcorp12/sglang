@@ -2,7 +2,6 @@
 only after the warm-up signal, with the scheduler idle, and the reply that holds the server's ready waits for it
 (CPU)."""
 
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -18,9 +17,10 @@ ARM_DECODES = 16
 
 
 class FakeService:
-    def __init__(self, *, decodes=ARM_DECODES, copy_engine=True):
+    def __init__(self, *, decodes=ARM_DECODES, copy_engine=True, arm_decodes=ARM_DECODES):
         self.copy_decodes = decodes
         self.copy_engine = copy_engine
+        self.copy_engine_arm_decodes = arm_decodes
         self.armed = False
         self.calls = []
 
@@ -51,13 +51,6 @@ class Harness:
             mark_serving_started=mark or (lambda: self.marks.append(len(getattr(self.service, "calls", [])))),
             rust_server=lambda: rust_server,
         )
-
-
-@pytest.fixture(autouse=True)
-def ram_miss_module(monkeypatch):
-    monkeypatch.setitem(
-        sys.modules, swe._RAM_MISS_MODULE, SimpleNamespace(COPY_ENGINE_ARM_DECODES=ARM_DECODES)
-    )
 
 
 def test_nothing_arms_before_the_warm_up_signal_however_many_decodes():
@@ -121,6 +114,19 @@ def test_too_few_decodes_replies_at_once_and_arms_at_the_first_idle_moment_after
     h.idle = True
     h.end.check_pending()
     assert service.calls == [(1030.0, {"scheduler_requests": 4.0}, 1.0)] and h.sent == []
+
+
+def test_the_services_own_threshold_decides_whether_the_warm_up_arms():
+    """The threshold is the service's format's: MiMo INT3 (3) arms inside the 8-token warm-up's 3 decode forwards,
+    so the ready waits for it, while DSV4.1 EXL3 (16) still defers to the first idle moment after enough decodes."""
+    int3 = Harness(FakeService(decodes=3, arm_decodes=3))
+    assert int3.end.handle(EndStartupWarmupReqInput(warmup_ended_at=4999.0)).message.startswith("copy engine armed")
+    exl3 = Harness(FakeService(decodes=3, arm_decodes=16))
+    assert exl3.end.handle(EndStartupWarmupReqInput(warmup_ended_at=4999.0)).message == (
+        "copy engine arming deferred (3 decodes)"
+    )
+    assert exl3.service.calls == []
+
 
 
 def test_no_copy_engine_replies_at_once():

@@ -23,6 +23,15 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_format import ExpertTensorSpec
     from sglang.srt.layers.moe.expert_row_source import ExpertRowSource
 
+# Decode forwards, counted after the first copy-engine capture, that run unarmed. The
+# kernels a decode step launches for the first time (lazily loaded under
+# CUDA_MODULE_LOADING=LAZY, outside any hook) then load while no copy wait can spin
+# (analysis/dsv41-drive/LEASE_PROTOCOL.md, "Copy engine"). Counting batches instead
+# armed inside the server's 8-token warm-up request, whose first decode steps then
+# deadlocked (at thresholds of 4 batches and of 1). 16 covers the warm-up; the value
+# beyond that is arbitrary. The EXL3, NVFP4 and MXFP4 formats keep it.
+COPY_ENGINE_ARM_DECODES = 16
+
 
 class SlotApplyArgs(msgspec.Struct, frozen=True):
     """What ``ExpertFormat.moe_apply`` takes beside the activations: the layer's slot buffers and the gather's side
@@ -75,6 +84,8 @@ class ExpertFormat(Protocol):
         inclusive_pinned_tier: True when the format's ``is_pinned`` protects its
             hot-cache experts, so the pinned tier holds every hot row (see
             :func:`inclusive_hot_slot_limit`).
+        copy_engine_arm_decodes: Decode forwards, counted after the first copy-engine capture, that run before the
+            copy engine arms (``COPY_ENGINE_ARM_DECODES`` unless the format proves fewer safe).
     """
 
     key: str
@@ -89,6 +100,7 @@ class ExpertFormat(Protocol):
     max_gather_rows: Optional[int]
     preallocate_eager_staging: bool
     inclusive_pinned_tier: bool
+    copy_engine_arm_decodes: int
 
     def tensor_specs(self, layer: torch.nn.Module) -> tuple[ExpertTensorSpec, ...]: ...
 

@@ -60,6 +60,10 @@ class GptqInt3ExpertFormat:
     # The engine arm leaves well under 1 GiB free after graph capture: a prefill's lazy staging ran it out of memory.
     preallocate_eager_staging = True
     inclusive_pinned_tier = True
+    # The 3 decode forwards of the server's 8-token warm-up, so the copy engine arms before ready. The 16 others wait
+    # out covered lazily loaded kernels; this arm runs under CUDA_MODULE_LOADING=EAGER (enforced) and the module-load
+    # guard drains before any later load.
+    copy_engine_arm_decodes = 3
     names = SLAB_NAMES
 
     def __init__(self, *, layer_id: int, num_experts: int, hidden: int, intermediate: int) -> None:

@@ -63,7 +63,10 @@ from sglang.srt.layers.moe.expert_engine.config import (
     ResolvedConfig,
     resolved_config,
 )
-from sglang.srt.layers.moe.expert_engine.formats import ExpertFormat
+from sglang.srt.layers.moe.expert_engine.formats import (
+    COPY_ENGINE_ARM_DECODES,  # noqa: F401 (re-exported: tests and GPU harnesses read it here)
+    ExpertFormat,
+)
 from sglang.srt.layers.moe.expert_engine.profiles import ModelProfile
 from sglang.srt.layers.moe.expert_engine.row_backend import (
     PREFILL_SHARE_FRACTION,
@@ -111,14 +114,6 @@ def _quarantine_service_at_exit(service: weakref.ref[ExpertEngineService]) -> No
         live.shutdown(at_exit=True)
 
 
-# Decode forwards, counted after the first copy-engine capture, that run unarmed. The
-# kernels a decode step launches for the first time (lazily loaded under
-# CUDA_MODULE_LOADING=LAZY, outside any hook) then load while no copy wait can spin
-# (analysis/dsv41-drive/LEASE_PROTOCOL.md, "Copy engine"). Counting batches instead
-# armed inside the server's 8-token warm-up request, whose first decode steps then
-# deadlocked (at thresholds of 4 batches and of 1). 16 covers the warm-up; the value
-# beyond that is arbitrary.
-COPY_ENGINE_ARM_DECODES = 16
 # CPU experts log their cumulative counters every this many batches, about twice per
 # 128-token turn at batch 1.
 CPU_STATS_LOG_BATCHES = 64
@@ -190,7 +185,7 @@ class ExpertEngineService:
 
     The copy engine is enabled at start but armed only by the scheduler
     (``arm_copy_engine_when_quiet``): after the server's startup warm-up, with the
-    scheduler idle and the box quiet, once ``COPY_ENGINE_ARM_DECODES`` decode forwards
+    scheduler idle and the box quiet, once the format's ``copy_engine_arm_decodes`` decode forwards
     have run after a copy-engine graph was captured, so the first decode steps load
     their kernels unarmed. Once armed, an eager forward and a module load first drain
     the device.
@@ -253,6 +248,7 @@ class ExpertEngineService:
         self._sync_wait_nvtx = self.config.stream.trace.sync_wait_nvtx
         self.expert_format = expert_format
         self.profile = profile
+        self.copy_engine_arm_decodes = expert_format.copy_engine_arm_decodes
         # (format, router): which transport build this service loads; refused here when the pair is not built.
         self.build_key = resolve_transport_build(expert_format=expert_format, profile=profile)
         self.tables: dict[int, NativePinnedSlotTable] = {}
@@ -1527,7 +1523,7 @@ class ExpertEngineService:
     ) -> QuietReport:
         """Arm the copy engine (its CPU split and split model calibrated first) once the box is quiet, or at
         ``deadline`` (time.monotonic()) anyway. The scheduler calls it idle, after its startup warm-up, with at least
-        COPY_ENGINE_ARM_DECODES decode forwards counted."""
+        ``copy_engine_arm_decodes`` decode forwards counted."""
         torch.cuda.synchronize()
         report = wait_for_quiet(self.quiet_probes(), deadline=deadline, busy_s=busy_s)
         since = (
@@ -1542,17 +1538,19 @@ class ExpertEngineService:
         return report
 
     def _arm_copy_engine(self) -> None:
-        """Arm the copy engine once enough decode forwards have run since capture."""
+        """Arm the copy engine once the format's ``copy_engine_arm_decodes`` decode forwards have run since capture."""
         if not self.copy_engine or self._copy_armed or self.device_side is None:
             return
-        if self._copy_decodes >= COPY_ENGINE_ARM_DECODES:
+        if self._copy_decodes >= self.copy_engine_arm_decodes:
             if self.cpu_experts is not None:
                 self._calibrate_cpu_split()
             self.host.arm_copy_engine()
             self._copy_armed = True
             logger.info(
-                "exl3 RAM miss copy engine armed after %d decode forwards since capture",
+                "exl3 RAM miss copy engine armed after %d decode forwards since capture (format %s arms after %d)",
                 self._copy_decodes,
+                self.expert_format.key,
+                self.copy_engine_arm_decodes,
             )
 
     def _calibrate_cpu_split(self) -> None:

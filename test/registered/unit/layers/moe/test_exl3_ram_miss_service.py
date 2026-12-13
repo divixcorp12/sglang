@@ -19,7 +19,9 @@ from sglang.srt.layers.moe.exl3_read_split import StaticSplitPolicy
 from sglang.srt.layers.moe.expert_engine import row_backend
 from sglang.srt.layers.moe.expert_engine.config import resolved_config
 from sglang.srt.layers.moe.expert_engine import service as module
+from sglang.srt.layers.moe.expert_engine.formats import get_format
 from sglang.srt.layers.moe.expert_engine.formats.exl3 import Exl3ExpertFormat
+from sglang.srt.layers.moe.expert_engine.profiles import get_profile_by_name
 from sglang.srt.layers.moe.expert_stream import ExpertPinnedHostCache, ExpertStreamer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.expert_stream_fake_exl3 import write_fake_exl3
@@ -1194,9 +1196,10 @@ def test_stage_records_are_drained_into_the_trace_only_when_traced(monkeypatch):
     assert sent == [([{"row": 1}], [7, 3])]
 
 
-def _copy_engine_service(monkeypatch):
-    """A service with only what the copy engine's arming and guards read (LEASE_PROTOCOL.md, "Copy engine")."""
-    service = module.ExpertEngineService(**dsv41_exl3_pairing())
+def _copy_engine_service(monkeypatch, pairing=None):
+    """A service with only what the copy engine's arming and guards read (LEASE_PROTOCOL.md, "Copy engine"); the
+    DSV4.1 EXL3 pairing unless ``pairing`` names another."""
+    service = module.ExpertEngineService(**(pairing or dsv41_exl3_pairing()))
     service.copy_engine = True
     # No split model (an empty word tensor): the pause calibrates the table alone.
     service.device_side = SimpleNamespace(copy_engine_captured=True, split_model=torch.empty(0))
@@ -1236,6 +1239,26 @@ def test_the_copy_engine_arms_only_after_enough_decode_forwards_not_batches(monk
     assert not syncs, "a decode forward drained the device"
     service._copy_engine_barrier(0, _batch(decode=False))
     assert syncs == [True], "an eager forward did not drain the device once armed"
+
+
+def test_the_arming_threshold_is_the_formats_and_dsv41_keeps_16(monkeypatch):
+    """MiMo INT3 arms after the 3 decode forwards of the server's 8-token warm-up: its arm runs under
+    CUDA_MODULE_LOADING=EAGER with the module-load guard, which cover the late kernel loads the 16 waits out. DSV4.1's
+    EXL3 must keep 16."""
+    service, armed, _ = _copy_engine_service(monkeypatch)
+    assert service.copy_engine_arm_decodes == 16
+    int3, armed, _ = _copy_engine_service(
+        monkeypatch, pairing=dict(expert_format=get_format("gptq_int3"), profile=get_profile_by_name("mimo_v26"))
+    )
+    assert int3.copy_engine_arm_decodes == 3
+    for _ in range(2):
+        int3._copy_engine_barrier(0, _batch(decode=True))
+        int3._arm_copy_engine()
+    assert not armed
+    int3._copy_engine_barrier(0, _batch(decode=True))
+    int3._arm_copy_engine()
+    assert armed == [True]
+
 
 
 def _verify_batch():

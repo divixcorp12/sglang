@@ -4,8 +4,8 @@ once it is over.
 The HTTP process sends ``EndStartupWarmupReqInput`` after its last warm-up request and before it reports ready, and
 waits for the reply. The copy engine's arming calibrates the CPU split and split model, whose timings any other CPU,
 PCIe or NVMe traffic skews, so it runs here with the scheduler idle and the box quiet (``copy_engine_quiet``), bounded
-by ``QUIET_TIMEOUT_S``. With fewer than ``COPY_ENGINE_ARM_DECODES`` decode forwards by then, the reply goes out at once
-and the arming waits for the first idle moment after enough decodes.
+by ``QUIET_TIMEOUT_S``. With fewer than the service format's ``copy_engine_arm_decodes`` decode forwards by then, the
+reply goes out at once and the arming waits for the first idle moment after enough decodes.
 """
 
 from __future__ import annotations
@@ -34,8 +34,7 @@ def ram_miss_service():
     return None if module is None else module.ExpertEngineService._instance
 
 
-def arm_decodes() -> int:
-    return sys.modules[_RAM_MISS_MODULE].COPY_ENGINE_ARM_DECODES
+
 
 
 class SchedulerStartupWarmupEnd:
@@ -109,13 +108,13 @@ class SchedulerStartupWarmupEnd:
         now = self._clock()
         if self._due_at is None:
             decodes = service.copy_decodes
-            if decodes < arm_decodes():
+            if decodes < service.copy_engine_arm_decodes:
                 if self._pending is not None:
                     logger.info(
                         "exl3 RAM miss copy engine: startup warm-up ended after %d of %d decode forwards; arming at "
                         "the first idle moment after enough decodes",
                         decodes,
-                        arm_decodes(),
+                        service.copy_engine_arm_decodes,
                     )
                 return self._reply(
                     EndStartupWarmupReqOutput(success=True, message=f"copy engine arming deferred ({decodes} decodes)"),
