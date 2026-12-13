@@ -64,7 +64,9 @@ from sglang.srt.layers.moe.expert_engine.config import (
     resolved_config,
 )
 from sglang.srt.layers.moe.expert_engine.formats import (
-    COPY_ENGINE_ARM_DECODES,  # noqa: F401 (re-exported: tests and GPU harnesses read it here)
+    COPY_ENGINE_ARM_DECODES as COPY_ENGINE_ARM_DECODES,  # Re-exported: tests and GPU harnesses read it here.
+)
+from sglang.srt.layers.moe.expert_engine.formats import (
     ExpertFormat,
 )
 from sglang.srt.layers.moe.expert_engine.profiles import ModelProfile

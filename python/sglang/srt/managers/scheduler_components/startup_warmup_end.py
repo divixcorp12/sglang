@@ -34,9 +34,6 @@ def ram_miss_service():
     return None if module is None else module.ExpertEngineService._instance
 
 
-
-
-
 class SchedulerStartupWarmupEnd:
     def __init__(
         self,
@@ -103,8 +100,9 @@ class SchedulerStartupWarmupEnd:
         service = self._service()
         if service is None or not service.copy_engine_arm_pending:
             self._due_at = None
-            return self._reply(EndStartupWarmupReqOutput(success=True, message="no copy engine to arm"),
-                               reply_inline=reply_inline)
+            return self._reply(
+                EndStartupWarmupReqOutput(success=True, message="no copy engine to arm"), reply_inline=reply_inline
+            )
         now = self._clock()
         if self._due_at is None:
             decodes = service.copy_decodes

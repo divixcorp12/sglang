@@ -128,7 +128,6 @@ def test_the_services_own_threshold_decides_whether_the_warm_up_arms():
     assert exl3.service.calls == []
 
 
-
 def test_no_copy_engine_replies_at_once():
     assert Harness(None).end.handle(EndStartupWarmupReqInput()).message == "no copy engine to arm"
     h = Harness(FakeService(copy_engine=False))
