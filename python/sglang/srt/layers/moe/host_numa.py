@@ -54,6 +54,7 @@ _SYSCALLS = {
 _NODE_ROOT = "/sys/devices/system/node"
 # Linux 5.14+ (include/uapi/asm-generic/mman-common.h); older kernels refuse it with EINVAL.
 _MADV_POPULATE_WRITE = 23
+_MADV_COLLAPSE = 25  # Linux 6.1+
 # Measured on divix01 (2x Xeon 8280, 6.12, 16 GiB bound per node, two rounds): 1/2/4/8/12/16 threads per node
 # fault 5.9/7.7/9.2-11.3/12.5-14.5/16.7-16.9/15.7-15.8 GB/s in all; 12 is where it stops scaling.
 PREFAULT_THREADS_PER_NODE = 12
@@ -280,8 +281,8 @@ def prefault_bound(tensor: torch.Tensor, *, threads_per_node: int = PREFAULT_THR
     Each node's bound bytes are cut into 2 MiB-aligned pieces, each faulted by a thread pinned to that node's CPUs
     (``node_cpus``), so the node's own cores zero its pages and do the reclaim and compaction its faults need. The
     pages follow the bindings, as a first touch would put them; ``MADV_POPULATE_WRITE`` faults them writable without
-    writing (the call releases the GIL), and a kernel without it gets each page's first byte rewritten in place. The
-    tail bound past the tensor is not faulted beyond the tensor's last page.
+    writing (the call releases the GIL), and a kernel without it gets each page's first byte rewritten in place. Each
+    piece's regions a fault left on 4 KiB pages are then collapsed into huge pages (``_collapse``).
     """
     nbytes = tensor.numel() * tensor.element_size()
     by_node: dict[int, list[tuple[int, int]]] = {}
@@ -318,12 +319,25 @@ def _populate(piece: torch.Tensor, cpus: frozenset[int]) -> None:
     rc = _libc.madvise(
         ctypes.c_void_p(piece.data_ptr()), ctypes.c_size_t(piece.numel()), ctypes.c_int(_MADV_POPULATE_WRITE)
     )
-    if rc == 0:
-        return
-    err = ctypes.get_errno()
-    if err != errno.EINVAL:
-        raise OSError(err, f"MADV_POPULATE_WRITE of {piece.numel()} bytes failed: {os.strerror(err)}")
-    piece[::PAGE_BYTES].add_(0)
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err != errno.EINVAL:
+            raise OSError(err, f"MADV_POPULATE_WRITE of {piece.numel()} bytes failed: {os.strerror(err)}")
+        piece[::PAGE_BYTES].add_(0)
+    _collapse(piece)
+
+
+def _collapse(piece: torch.Tensor) -> None:
+    """Rebuild the 2 MiB regions of a faulted ``piece`` that a short node left on 4 KiB pages as huge pages.
+
+    A registered buffer holding such a region does not coalesce, and registering the tier then goes quadratic (module
+    docstring; run st2, F214). MADV_COLLAPSE (Linux 6.1+) copies a region's bytes into a huge page it allocates where
+    the region's pages are, reclaiming and compacting for it; a region already huge is left alone. The range runs out
+    to the 2 MiB boundary past the piece, inside the bound tail, so the last region collapses too. Best effort: a region
+    it cannot collapse (EAGAIN, ENOMEM; EINVAL before 6.1) keeps its pages, as without this call.
+    """
+    length = -(-piece.numel() // HUGE_BYTES) * HUGE_BYTES
+    _libc.madvise(ctypes.c_void_p(piece.data_ptr()), ctypes.c_size_t(length), ctypes.c_int(_MADV_COLLAPSE))
 
 
 def node_free_mib(nodes: Iterable[int], root: str = _NODE_ROOT) -> dict[str, int]:
@@ -331,7 +345,15 @@ def node_free_mib(nodes: Iterable[int], root: str = _NODE_ROOT) -> dict[str, int
     return {str(node): node_memory(node, root)["free"] // MIB for node in nodes}
 
 
-def vm_counters(names: Sequence[str] = ("compact_stall", "thp_fault_fallback", "pgsteal_direct")) -> dict[str, int]:
+def vm_counters(
+    names: Sequence[str] = (
+        "compact_stall",
+        "thp_fault_fallback",
+        "pgsteal_direct",
+        "thp_collapse_alloc",
+        "thp_collapse_alloc_failed",
+    ),
+) -> dict[str, int]:
     """The named /proc/vmstat counters; empty where there is none."""
     if not os.path.exists("/proc/vmstat"):
         return {}
