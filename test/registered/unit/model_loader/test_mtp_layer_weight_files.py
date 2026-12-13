@@ -75,6 +75,7 @@ def checkpoint(tmp_path):
 def opened(monkeypatch):
     """The files each load hands the safetensors iterator."""
     monkeypatch.setattr(loader_module, "get_model", _model_args)
+    monkeypatch.setattr(loader_module, "get_server_args", lambda: None)
     files = []
     real = loader_module.buffered_multi_thread_safetensors_weights_iterator
 
