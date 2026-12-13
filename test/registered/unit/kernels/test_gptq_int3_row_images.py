@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "..
 
 import build_int3_row_images as bir  # noqa: E402
 
+from sglang.kernels.ops.io.uring_file_reader import UringFileReader  # noqa: E402
 from sglang.srt.layers.moe import exl3_row_image as ri  # noqa: E402
 from sglang.srt.layers.moe import gptq_int3_row_image as gri  # noqa: E402
 from sglang.srt.layers.moe.cpu_experts.gptq_int3 import (  # noqa: E402
@@ -318,6 +319,21 @@ def test_the_row_image_source_alternates_roots_across_reads(tmp_path):
         source.read(torch.tensor([expert]), {name: out})
         served_by_root_0.append(_same_bytes(out[0], want))
     assert served_by_root_0 == [True, False, True]
+
+
+@_needs_uring
+def test_the_row_image_source_leaves_the_pinned_tier_unregistered(tmp_path):
+    """Registering MiMo's 143 GB pinned tier as io_uring fixed buffers took 36 s on an idle box and over 40 min under
+    memory pressure, for eager reads no faster than plain O_DIRECT ones: the source must register none of it."""
+    case, export = _built(tmp_path)
+    images = gri.open_gptq_int3_row_images(case.roots, export=export, layer_ids=LAYERS)
+    reader = UringFileReader()
+    source = RowImageRowSource(images, LAYERS[0], direct=True, reader=reader)
+    tier = [_page_aligned_rows(name, 2) for name in SLAB_NAMES]
+    assert source.register_destinations(tier) == 0
+    # unregister_buffer counts the reader's registered chunks inside a tensor: none may exist.
+    assert [reader.unregister_buffer(tensor) for tensor in tier] == [0] * len(tier)
+
 
 
 @_needs_uring

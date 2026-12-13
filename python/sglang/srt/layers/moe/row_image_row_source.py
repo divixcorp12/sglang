@@ -61,7 +61,6 @@ class RowImageRowSource(SynchronousSubmit):
         self.names = self._layout.names
         self.num_experts = images.num_experts
         self.file_bytes_per_expert = self._layout.image_bytes
-        self.registered_bytes = 0
         paths = images.paths[layer_id]
         self._buffered_files = torch.tensor(
             [self._reader.open(path, direct=False) for path in paths], dtype=torch.int64
@@ -77,13 +76,10 @@ class RowImageRowSource(SynchronousSubmit):
         return name in self.names
 
     def register_destinations(self, tensors: Iterable[torch.Tensor]) -> int:
-        """Register long-lived pinned row tensors with the reader; returns the bytes registered."""
-        registered = 0
-        for tensor in tensors:
-            if tensor.numel() and self._reader.register_buffer(tensor):
-                registered += tensor.numel() * tensor.element_size()
-        self.registered_bytes += registered
-        return registered
+        """Registers nothing: each read pins its destination pages. Measured on divix01 (14 MiB INT3 rows), fixed
+        buffers read no faster, and registering MiMo's 143 GB tier took 36 s idle and over 40 min under memory pressure.
+        """
+        return 0
 
     def read(
         self,
