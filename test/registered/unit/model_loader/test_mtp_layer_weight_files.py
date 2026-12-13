@@ -99,10 +99,11 @@ def _load(path, *, draft_model_idx, draft=None, loader=None):
     return {name: tensor.clone() for name, tensor in loader._get_weights_iterator(source)}
 
 
-def _loaded(weights, draft):
-    """What the draft's load_weights takes: its layer (remapped to 0) and the names it loads outside the layers."""
-    outside = draft.weights_outside_mtp_layers()
-    return {n: t for n, t in weights.items() if n.startswith("model.mtp.layers.0.") or outside(n)}
+def _loaded(weights, *, shared):
+    """What the draft's load_weights takes here, written out rather than asked of the hook under test: its layer
+    (remapped to 0), and embed and head unless they are the target's."""
+    own = set() if shared else {"lm_head.weight", "model.embed_tokens.weight"}
+    return {n: t for n, t in weights.items() if n.startswith("model.mtp.layers.0.") or n in own}
 
 
 def _rel(files, root):
@@ -126,8 +127,8 @@ def test_a_draft_reads_only_its_shards_and_loads_what_reading_all_of_them_gave(
     everything = _load(checkpoint, draft_model_idx=draft_model_idx)
     narrowed = _load(checkpoint, draft_model_idx=draft_model_idx, draft=draft)
     assert [_rel(files, checkpoint) for files in opened] == [FILES, expected]
-    assert _loaded(everything, draft), "the draft loads nothing: the case proves nothing"
-    assert _loaded(narrowed, draft).keys() == _loaded(everything, draft).keys()
+    assert _loaded(everything, shared=shared), "the draft loads nothing: the case proves nothing"
+    assert _loaded(narrowed, shared=shared).keys() == _loaded(everything, shared=shared).keys()
     assert all(torch.equal(narrowed[n], everything[n]) for n in narrowed), "a tensor arrived under another name"
 
 
