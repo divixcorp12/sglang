@@ -13,7 +13,7 @@
 # ==============================================================================
 
 import logging
-from typing import Iterable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -61,6 +61,17 @@ from sglang.srt.utils import add_prefix
 MiMoV2Config = None
 
 logger = logging.getLogger(__name__)
+
+# MiMoV2MTP.load_weights skips a mapped name that contains none of these.
+_MTP_LOADED_NAME_PARTS = (
+    "mtp_block",
+    "embed_tokens",
+    "lm_head",
+    "enorm",
+    "hnorm",
+    "eh_proj",
+    "final_layernorm",
+)
 
 
 class MiMoV2MTPLayer(nn.Module):
@@ -311,11 +322,7 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
         # Block scales of a fused checkpoint served at a smaller TP size, resolved once the weights are in.
         deferred_qkv_scale_inv: dict[str, torch.Tensor] = {}
         # A weight bound to the target's at construction is the target's tensor: the checkpoint's copy is already in it.
-        bound_to_target = {
-            f"{module_name}.weight"
-            for module_name, module in self.named_modules()
-            if getattr(module, "shares_target_weight", False)
-        }
+        bound_to_target = self._target_bound_weight_names()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name or "projector" in name or name in bound_to_target:
                 continue
@@ -361,14 +368,7 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
 
-                if "mtp_block" not in name and (
-                    "embed_tokens" not in name
-                    and "lm_head" not in name
-                    and "enorm" not in name
-                    and "hnorm" not in name
-                    and "eh_proj" not in name
-                    and "final_layernorm" not in name
-                ):
+                if not any(part in name for part in _MTP_LOADED_NAME_PARTS):
                     continue
                 if name in params_dict.keys():
                     param = params_dict[name]
@@ -396,6 +396,26 @@ class MiMoV2MTP(MiMoV2ForCausalLM):
                 config=self.config,
                 model=self,
             )
+
+    def _target_bound_weight_names(self) -> set[str]:
+        """Weights bound to the target's at construction: the checkpoint's copy is
+        already in them."""
+        return {
+            f"{module_name}.weight"
+            for module_name, module in self.named_modules()
+            if getattr(module, "shares_target_weight", False)
+        }
+
+    def weights_outside_mtp_layers(self) -> Callable[[str], bool]:
+        """Which checkpoint names outside ``model.mtp.layers.<N>.`` ``load_weights``
+        may load. The loader reads only the index's shards holding these and this
+        draft's MTP layer, so a superset is safe and a miss is not."""
+        skipped = self._target_bound_weight_names()
+        if self.config.tie_word_embeddings:
+            skipped.add("lm_head.weight")
+        return lambda name: (
+            name not in skipped and any(part in name for part in _MTP_LOADED_NAME_PARTS)
+        )
 
     def map_model_name_to_mtp_param_name(self, name: str) -> str:
         import re

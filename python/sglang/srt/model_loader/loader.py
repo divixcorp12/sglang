@@ -424,6 +424,10 @@ class DefaultModelLoader(BaseModelLoader):
         """Checkpoint tensor names the model will not load; the iterator skips
         them before reading their bytes (e.g. streamed routed experts)."""
 
+        mtp_weights_outside_layers: Optional[Callable[[], Callable[[str], bool]]] = None
+        """For a multi-layer EAGLE draft (``draft_model_idx`` set): which names outside ``model.mtp.layers.<N>.``
+        its model may load. With it, only the index's shards holding those and the draft's MTP layer are read."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -436,6 +440,9 @@ class DefaultModelLoader(BaseModelLoader):
                 ),
                 model_config=model_config,
                 skip_weight=getattr(model, "skip_checkpoint_weight", None),
+                mtp_weights_outside_layers=getattr(
+                    model, "weights_outside_mtp_layers", None
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -637,6 +644,20 @@ class DefaultModelLoader(BaseModelLoader):
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
 
+        draft_model_idx = self.load_config.draft_model_idx
+        if (
+            draft_model_idx is not None
+            and use_safetensors
+            and source.mtp_weights_outside_layers is not None
+        ):
+            hf_weights_files = self._mtp_layer_weight_files(
+                hf_weights_files,
+                hf_folder=hf_folder,
+                prefix=source.prefix,
+                draft_model_idx=draft_model_idx,
+                loads_outside_layers=source.mtp_weights_outside_layers(),
+            )
+
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -776,6 +797,47 @@ class DefaultModelLoader(BaseModelLoader):
             else:
                 new_name = name
             yield (prefix + new_name, tensor)
+
+    @classmethod
+    def _mtp_layer_weight_files(
+        cls,
+        weight_files: List[str],
+        *,
+        hf_folder: str,
+        prefix: str,
+        draft_model_idx: int,
+        loads_outside_layers: Callable[[str], bool],
+    ) -> List[str]:
+        """The files of ``weight_files`` that the index says hold MTP layer
+        ``draft_model_idx`` or a name ``loads_outside_layers`` keeps; all of them with
+        no index, or when the index misses a file or the layer."""
+        index_path = os.path.join(hf_folder, SAFE_WEIGHTS_INDEX_NAME)
+        if not os.path.isfile(index_path):
+            return weight_files
+        with open(index_path) as f:
+            weight_map = json.load(f)["weight_map"]
+        indexed = {os.path.join(hf_folder, file) for file in weight_map.values()}
+        if not indexed.issuperset(weight_files):
+            return weight_files
+        needed = set()
+        for name, file in weight_map.items():
+            match = cls._MTP_PATTERN.match(name)
+            if (
+                int(match.group(1)) == draft_model_idx
+                if match is not None
+                else loads_outside_layers(prefix + name)
+            ):
+                needed.add(os.path.join(hf_folder, file))
+        narrowed = [path for path in weight_files if path in needed]
+        if not narrowed:
+            return weight_files
+        logger.info(
+            "MTP layer %d reads %d of %d weight files",
+            draft_model_idx,
+            len(narrowed),
+            len(weight_files),
+        )
+        return narrowed
 
     def _get_all_weights(
         self,
