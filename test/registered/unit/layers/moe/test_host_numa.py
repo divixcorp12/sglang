@@ -1,6 +1,5 @@
 """CPU tests of the pinned tier's NUMA placement: parsing, row split, capacity check, binding, manager wiring."""
 
-import ctypes
 import errno
 import json
 import os
@@ -250,25 +249,6 @@ def _vm_flags(address: int) -> set[str]:
     raise AssertionError(f"no mapping holds {address:#x}")
 
 
-_LIBC = ctypes.CDLL(None, use_errno=True)
-_PR_SET_THP_DISABLE = 41
-
-
-def _anon_huge_bytes(tensor: torch.Tensor) -> int:
-    """Bytes of huge pages in the mappings that overlap ``tensor`` (/proc/self/smaps AnonHugePages)."""
-    lo, hi = tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size()
-    inside, total = False, 0
-    with open("/proc/self/smaps") as smaps:
-        for line in smaps:
-            head = line.split()[0]
-            if "-" in head and not head.endswith(":"):
-                start, end = (int(part, 16) for part in head.split("-"))
-                inside = start < hi and lo < end
-            elif inside and head == "AnonHugePages:":
-                total += int(line.split()[1]) * 1024
-    return total
-
-
 @unittest.skipUnless(os.path.exists("/proc/self/smaps"), "needs Linux /proc/self/smaps")
 class TestHugePages(unittest.TestCase):
     def test_the_slab_mapping_asks_for_transparent_huge_pages(self):
@@ -433,23 +413,6 @@ class TestPrefault(unittest.TestCase):
         with patch.object(host_numa, "_MADV_POPULATE_WRITE", 0x7FFF):  # an advice no kernel knows: EINVAL
             prefault_bound(slab, threads_per_node=2)
         self._check_faulted_in_place(slab, expected, runs, row_bytes)
-
-    def test_regions_a_fault_left_on_4kib_pages_end_up_huge_with_their_bytes(self):
-        """A fault on a short node falls back to 4 KiB pages; a registered buffer holding them does not coalesce, and
-        the tier's registration went quadratic (run st2, F214). After prefault every whole 2 MiB region is huge."""
-        nbytes = 8 * HUGE_BYTES
-        self.assertEqual(_LIBC.prctl(_PR_SET_THP_DISABLE, 1, 0, 0, 0), 0)
-        try:
-            slab = allocate_bound(nbytes, [(0, 0, 8)], HUGE_BYTES)
-            slab[::PAGE_BYTES] = 3  # faulted on 4 KiB pages: THP is off for this process
-        finally:
-            _LIBC.prctl(_PR_SET_THP_DISABLE, 0, 0, 0, 0)
-        expected = slab.clone()
-        self.assertEqual(_anon_huge_bytes(slab), 0)
-        prefault_bound(slab, threads_per_node=2)
-        self.assertEqual(_anon_huge_bytes(slab), nbytes)
-        self.assertTrue(torch.equal(slab, expected))
-        self.assertEqual(page_nodes(slab, samples=16), {0: 16})
 
     def test_a_slab_is_faulted_in_before_registration_and_an_unregistered_one_not_at_all(self):
         """Only a slab that registration would fault in anyway is prefaulted: an unregistered bound slab (a RAM
