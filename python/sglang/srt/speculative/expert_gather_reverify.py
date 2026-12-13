@@ -25,6 +25,9 @@ def forward_verify_with_reverify(model_runner, forward, forward_batch=None):
     directory = verify_dump_dir()
     dump = VerifyDump(directory, manager) if directory else None
     if dump is not None:
+        if envs.SGLANG_TEST_EXPERT_VERIFY_DUMP_EAGER.get():
+            dump.record_eager(_eager_forward(model_runner=model_runner, manager=manager, forward=forward))
+            manager.discard_overflowed_verify()
         dump.before()
     out = forward()
     graphed = bool(out.can_run_cuda_graph)
@@ -35,7 +38,11 @@ def forward_verify_with_reverify(model_runner, forward, forward_batch=None):
         return out
     # The residency clock saw the discarded forward as a verify; the worker commits once per step, for the re-run.
     manager.discard_overflowed_verify()
-    with manager.suspend_graph_gather(),model_runner.decode_cuda_graph_runner.eager_only():
+    return _eager_forward(model_runner=model_runner, manager=manager, forward=forward)
+
+
+def _eager_forward(*, model_runner, manager, forward):
+    with manager.suspend_graph_gather(), model_runner.decode_cuda_graph_runner.eager_only():
         return forward()
 
 

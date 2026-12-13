@@ -54,9 +54,14 @@ class VerifyDump:
         self.directory = directory
         self.manager = manager
         self._before: dict[int, dict[str, torch.Tensor]] = {}
+        self._eager: Optional[dict[str, torch.Tensor]] = None
 
     def before(self) -> None:
         self._before = {layer_id: self._slot_maps(streamer) for layer_id, streamer in self.manager.streamers.items()}
+
+    def record_eager(self, out) -> None:
+        """Keeps the logits of the same verify run eagerly ahead of the graphed one."""
+        self._eager = self._logits(out.logits_output.next_token_logits)
 
     def after(self, *, out, forward_batch, overflowed: bool) -> None:
         seq = self.manager.graphed_verify_ct
@@ -70,25 +75,30 @@ class VerifyDump:
             "seq": seq,
             "overflowed": overflowed,
             "logits": self._logits(out.logits_output.next_token_logits),
+            "eager_logits": self._eager,
             "batch": self._batch(forward_batch),
             "layers": {lid: {k: v.cpu() for k, v in layer.items()} for lid, layer in layers.items()},
         }
         os.makedirs(self.directory, exist_ok=True)
         torch.save(record, os.path.join(self.directory, f"verify-{seq:06d}.pt"))
+        summary = {
+            "seq": seq,
+            "overflowed": overflowed,
+            "layers": len(layers),
+            **{k: v.tolist() for k, v in record["batch"].items()},
+            **self._top("", record["logits"]),
+        }
+        if self._eager is not None:
+            summary.update(self._top("eager_", self._eager))
         with open(os.path.join(self.directory, "index.jsonl"), "a") as f:
-            f.write(
-                json.dumps(
-                    {
-                        "seq": seq,
-                        "overflowed": overflowed,
-                        "layers": len(layers),
-                        **{k: v.tolist() for k, v in record["batch"].items()},
-                        "top_ids": record["logits"]["ids"][:, :3].tolist(),
-                        "top_logprobs": [[round(p, 4) for p in r] for r in record["logits"]["logprobs"][:, :3].tolist()],
-                    }
-                )
-                + "\n"
-            )
+            f.write(json.dumps(summary) + "\n")
+
+    @staticmethod
+    def _top(prefix: str, logits: dict[str, torch.Tensor]) -> dict[str, list]:
+        return {
+            f"{prefix}top_ids": logits["ids"][:, :3].tolist(),
+            f"{prefix}top_logprobs": [[round(p, 4) for p in r] for r in logits["logprobs"][:, :3].tolist()],
+        }
 
     @staticmethod
     def _slot_maps(streamer) -> dict[str, torch.Tensor]:

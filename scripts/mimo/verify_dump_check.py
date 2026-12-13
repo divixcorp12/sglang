@@ -57,13 +57,14 @@ class LayerExperts:
         return self.cpu.forward(x16, slots, weights)
 
 
-def check(dumps: dict[int, dict], export: ExportedExperts, threads: int, bound: float) -> None:
-    layer_ids = sorted({lid for d in dumps.values() for lid in d["layers"]})
+def check(dumps: dict[int, dict], export: ExportedExperts, threads: int, bound: float, layers: range | None) -> None:
+    layer_ids = sorted({lid for d in dumps.values() for lid in d["layers"] if layers is None or lid in layers})
     worst: dict[int, list[tuple[float, int, list[float]]]] = {seq: [] for seq in dumps}
     for layer_id in layer_ids:
         items = [(seq, d["layers"][layer_id]) for seq, d in dumps.items() if layer_id in d["layers"]]
         experts = sorted({int(e) for _, layer in items for e in _routes(layer)[0].flatten().tolist() if e >= 0})
         experts_ref = LayerExperts(export, layer_id, experts, threads)
+        per_seq = {}
         for seq, layer in items:
             if float(layer["keep"][0]) <= 0.0:
                 continue
@@ -71,7 +72,10 @@ def check(dumps: dict[int, dict], export: ExportedExperts, threads: int, bound: 
             want = experts_ref.forward(layer["x16"], ids, weights)
             rel = relative_l2(layer["out"], want).tolist()
             worst[seq].append((max(rel), layer_id, rel))
-        print(f"layer {layer_id}: {len(experts)} experts, {len(items)} verifies", flush=True)
+            per_seq[seq] = max(rel)
+        flagged = {seq: round(v, 5) for seq, v in per_seq.items() if v > bound}
+        print(f"layer {layer_id}: {len(experts)} experts, {len(items)} verifies, max rel "
+              f"{max(per_seq.values(), default=0.0):.2e}, over bound {flagged}", flush=True)
     for seq in sorted(worst):
         rows = sorted(worst[seq], reverse=True)
         bad = [r for r in rows if r[0] > bound]
@@ -119,6 +123,7 @@ def main() -> None:
     parser.add_argument("--export", required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--seqs", type=_seq_range)
+    parser.add_argument("--layers", type=_seq_range)
     parser.add_argument("--explain")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--bound", type=float, default=1e-3)
@@ -128,7 +133,7 @@ def main() -> None:
         seq, layer_id = (int(v) for v in args.explain.split(":"))
         explain(_load_dumps(args.directory, _seq_range(str(seq))), export, args.threads, seq, layer_id)
     else:
-        check(_load_dumps(args.directory, args.seqs), export, args.threads, args.bound)
+        check(_load_dumps(args.directory, args.seqs), export, args.threads, args.bound, args.layers)
 
 
 if __name__ == "__main__":
