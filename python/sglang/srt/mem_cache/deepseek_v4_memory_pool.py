@@ -528,6 +528,8 @@ def dsv41_index_page_size() -> int:
 
 DSV41_INDEX_PAGE_SIZE = dsv41_index_page_size()
 
+_INDEX_K_DEQUANT_ROWS = 16384
+
 
 class DeepSeekV4IndexerPool(KVCache):
     quant_block_size = 128
@@ -764,21 +766,30 @@ class DeepSeekV4IndexerPool(KVCache):
         if slots is None:
             slots = torch.arange(self.size, device=buf.device)
         slots = slots.to(torch.int64)
+        table = DSV4_DEQUANT_FP4_TABLE.to(buf.device)
         # Page layout: see get_index_k_fp4.
         p = self.page_size
-        page, off = (slots // p).unsqueeze(-1), slots % p
-        payload_cols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
-        scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
-            4, device=buf.device
+        payload_range = torch.arange(64, device=buf.device)
+        scale_range = torch.arange(4, device=buf.device)
+        out = torch.empty(
+            (slots.shape[0], self.index_head_dim),
+            dtype=torch.bfloat16,
+            device=buf.device,
         )
-        u = buf[page, payload_cols].view(torch.uint8)  # [n, 64]
-        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [n, 64, 2]
-        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(
-            1
-        )  # [n, 128]
-        exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
-        scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
-        return (vals * scales).to(torch.bfloat16)
+        # The int64 and fp32 temporaries take ~2 KiB a row against the result's 256 B.
+        for rows, out_rows in zip(
+            slots.split(_INDEX_K_DEQUANT_ROWS), out.split(_INDEX_K_DEQUANT_ROWS)
+        ):
+            page, off = (rows // p).unsqueeze(-1), rows % p
+            payload_cols = (off * 64).unsqueeze(-1) + payload_range
+            scale_cols = (p * 64 + off * 4).unsqueeze(-1) + scale_range
+            u = buf[page, payload_cols].view(torch.uint8)  # [rows, 64]
+            codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [rows, 64, 2]
+            vals = table[codes.long()].flatten(1)  # [rows, 128]
+            exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [rows, 4]
+            scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
+            out_rows.copy_(vals * scales)
+        return out
 
 
 class _CompressedPoolConfig(NamedTuple):

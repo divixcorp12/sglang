@@ -165,7 +165,8 @@ class DeepseekV4LayerMajorAdapter:
                 store.park(span.index, meta)
                 hash_ids = None
                 if self.model.engram_hasher is not None:
-                    hash_ids = self.model.engram_hasher(fb.input_ids, fb)
+                    # Every chunk's ids live for the whole pass, at 384 B a token: keep them off the GPU.
+                    hash_ids = self.model.engram_hasher(fb.input_ids, fb).to("cpu")
                 handle.hash_ids.append(hash_ids)
                 embedded = self.model.embed_tokens(fb.input_ids).unsqueeze(1).repeat(1, self.model.hc_mult, 1)
                 store.write("hidden", span.start - prefix_len, embedded.to("cpu"))
@@ -237,7 +238,7 @@ class DeepseekV4LayerMajorAdapter:
         # drives the CUDA residual boundary. The range never reaches late_layer_start, so no tail is entered.
         hidden, prev_pre, _ = self.model._forward_layers_hc_pre_from_prev(
             fb.positions, hidden, fb, fb.input_ids, fb.input_ids, False, [],
-            layer_ids=range(layer_id, layer_id + 1), prev_pre_in=prev_pre, hash_ids_in=handle.hash_ids[chunk],
+            layer_ids=range(layer_id, layer_id + 1), prev_pre_in=prev_pre, hash_ids_in=self._hash_ids(handle, chunk),
         )
         store.write_from("hidden", offset, hidden, stream=None)
         store.write_from("prev_pre", offset, prev_pre, stream=None)
@@ -271,7 +272,11 @@ class DeepseekV4LayerMajorAdapter:
         self.backend.install_forward_metadata(store.unpark(span.index, torch.device(device)),
                                               tail_metadata=handle.tail_by_span[span.index])
         return self.causal_lm.forward_late_tail(forward_batch=fb, hidden_states=hidden, prev_pre=prev_pre,
-                                                hash_ids=handle.hash_ids[span.index])
+                                                hash_ids=self._hash_ids(handle, span.index))
+
+    def _hash_ids(self, handle: _Pass, chunk: int) -> torch.Tensor | None:
+        hash_ids = handle.hash_ids[chunk]
+        return None if hash_ids is None else hash_ids.to(self.runner.device)
 
     def _finalize_ring(self, handle: _Pass) -> None:
         if handle.finalized:
