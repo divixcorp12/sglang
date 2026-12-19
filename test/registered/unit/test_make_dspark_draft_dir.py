@@ -27,3 +27,18 @@ def test_copies_only_mtp_tensors_and_restores_nextn(tmp_path):
     assert cfg["num_nextn_predict_layers"] == 3 and cfg["dspark_block_size"] == 5
     idx = json.load(open(out / "model.safetensors.index.json"))["weight_map"]
     assert idx == {"mtp.0.a": "model.safetensors", "mtp.1.b": "model.safetensors"}
+
+
+def test_dense_src_supplies_only_exl3_tensors_outside_the_routed_experts(tmp_path):
+    names = ["mtp.0.attn.wkv.trellis", "mtp.0.ffn.shared_experts.w1.suh", "mtp.0.main_proj.mul1",
+             "mtp.0.ffn.experts.3.w1.trellis", "mtp.2.markov_head.embed.weight"]
+    _, tgt, out = _write(tmp_path)
+    for d, fill in (("low", 4.0), ("high", 6.0)):
+        (tmp_path / d).mkdir()
+        save_file({n: torch.full((2,), fill) for n in names}, tmp_path / d / "m.safetensors")
+        json.dump({"weight_map": {n: "m.safetensors" for n in names}},
+                  open(tmp_path / d / "model.safetensors.index.json", "w"))
+        json.dump({"text_config": {"num_nextn_predict_layers": 3}}, open(tmp_path / d / "config.json", "w"))
+    assert make_draft_dir(str(tmp_path / "low"), str(tgt), str(out), str(tmp_path / "high")) == 5
+    got = {n: float(t[0]) for n, t in load_file(out / "model.safetensors").items()}
+    assert got == dict(zip(names, (6.0, 6.0, 6.0, 4.0, 4.0)))

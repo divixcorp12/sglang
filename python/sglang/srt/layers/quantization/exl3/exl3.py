@@ -52,7 +52,7 @@ class Exl3Config(QuantizationConfig):
     # The EXL3 export exists for DeepSeek V4.1 only: this is the expert-engine model profile its MoE layers stream for.
     expert_profile_name = "dsv41"
 
-    def __init__(self, bits: Optional[float], head_bits: int, codebook: str, version: str):
+    def __init__(self, bits: Optional[float], head_bits: int, codebook: str, version: str, unquantized_modules=()):
         super().__init__()
         if codebook != "mul1":
             raise ValueError(
@@ -64,6 +64,8 @@ class Exl3Config(QuantizationConfig):
             codebook,
             version,
         )
+        # Checkpoint names of linears this export stores as a plain `weight` (exllamav3 1.6.7 does for engram.wkv).
+        self.unquantized_modules = frozenset(unquantized_modules)
 
     def get_name(self) -> str:
         return "exl3"
@@ -88,6 +90,7 @@ class Exl3Config(QuantizationConfig):
             head_bits=config.get("head_bits", 6),
             codebook=config["codebook"],
             version=config["version"],
+            unquantized_modules=tuple(config.get("modules_to_not_convert") or ()),
         )
 
     def get_quant_method(
@@ -109,7 +112,10 @@ class Exl3Config(QuantizationConfig):
         if isinstance(layer, VocabParallelEmbedding):
             return UnquantizedEmbeddingMethod()
         if isinstance(layer, LinearBase):
-            if prefix.endswith(UNQUANTIZED_PREFIX_SUFFIXES):
+            if (
+                prefix.endswith(UNQUANTIZED_PREFIX_SUFFIXES)
+                or prefix.removeprefix("model.") in self.unquantized_modules
+            ):
                 return UnquantizedLinearMethod()
             return Exl3LinearMethod(self)
         if isinstance(layer, FusedMoE):

@@ -78,6 +78,12 @@ def select_weight_map(weight_map: dict, n_layers: int) -> dict:
     return out
 
 
+def unquantized_engram_linears(weight_map: dict) -> list[str]:
+    """The Engram projections stored as a plain `weight`: Exl3Config reads them from `modules_to_not_convert`."""
+    suffix = ".engram.wkv.weight"
+    return sorted(name.removesuffix(".weight") for name in weight_map if name.endswith(suffix))
+
+
 def _read_safetensors_header(path: str) -> dict:
     """Read only a safetensors file's JSON header (shape/dtype), never tensor data."""
     with open(path, "rb") as f:
@@ -120,12 +126,14 @@ def main():
         config = json.load(f)
     config["text_config"] = truncate_text_config(config["text_config"], args.n_layers)
     config["engram_table_dir"] = args.engram_dir
-    with open(os.path.join(args.dst, "config.json"), "w") as f:
-        json.dump(config, f, indent=2)
 
     with open(os.path.join(args.src, "model.safetensors.index.json")) as f:
         index = json.load(f)
     index["weight_map"] = select_weight_map(index["weight_map"], args.n_layers)
+    if unquantized := unquantized_engram_linears(index["weight_map"]):
+        config["quantization_config"]["modules_to_not_convert"] = unquantized
+    with open(os.path.join(args.dst, "config.json"), "w") as f:
+        json.dump(config, f, indent=2)
     if isinstance(index.get("metadata"), dict) and "total_size" in index["metadata"]:
         index["metadata"]["total_size"] = recompute_total_size(args.src, index["weight_map"])
     with open(os.path.join(args.dst, "model.safetensors.index.json"), "w") as f:

@@ -73,6 +73,16 @@ def test_weight_map_keeps_first_layers_and_top_level_only():
     }
 
 
+def test_lists_only_engram_projections_stored_as_plain_weights():
+    wm = {
+        "layers.1.engram.wkv.weight": "a",
+        "layers.14.engram.wkv.trellis": "b",
+        "layers.2.attn.indexer.wk.weight": "c",
+        "layers.2.attn_norm.weight": "c",
+    }
+    assert mtm.unquantized_engram_linears(wm) == ["layers.1.engram.wkv"]
+
+
 if __name__ == "__main__":
     import sys
 

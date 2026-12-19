@@ -145,6 +145,19 @@ def test_weights_proj_stays_unquantized():
     assert isinstance(cfg.get_quant_method(layer, prefix), UnquantizedLinearMethod)
 
 
+def test_modules_to_not_convert_stay_unquantized():
+    """exllamav3 1.6.7 (DeepSeek-V4.1-Flash-1214) stores engram.wkv as a plain weight; 1017 quantizes it."""
+    from sglang.srt.layers.linear import ReplicatedLinear
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    prefix = "model.layers.1.engram.wkv"
+    layer = ReplicatedLinear(64, 32, bias=False, quant_config=None, prefix=prefix)
+    listed = Exl3Config.from_config({**HF_QUANT, "modules_to_not_convert": ["layers.1.engram.wkv"]})
+    assert isinstance(listed.get_quant_method(layer, prefix), UnquantizedLinearMethod)
+    assert isinstance(listed.get_quant_method(layer, "model.layers.14.engram.wkv"), Exl3LinearMethod)
+    assert isinstance(Exl3Config.from_config(HF_QUANT).get_quant_method(layer, prefix), Exl3LinearMethod)
+
+
 def test_lm_head_loads_via_vocab_parallel_embedding_create_weights_order():
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
