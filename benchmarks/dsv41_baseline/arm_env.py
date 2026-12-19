@@ -43,19 +43,19 @@ import msgspec
 NVFP4_WORK = "/data/models/slang/nvfp4-work"
 CC = f"{NVFP4_WORK}/cc-expert-prediction"
 
-# DeepSeek-V4.1-Flash-1017 (EXL3 1.6.2, avg 2.9 bpw, mixed K) since 2026-10-23 (owner; the 3.0 bpw export was deleted).
+# DeepSeek-V4.1-Flash-1214 (EXL3 1.6.7, avg 2.9 bpw, the 1017 export's expert bit widths) since 2026-12-18 (owner).
 # MODEL_PATH is the target only: the export's config with num_nextn_predict_layers 0 and its index without mtp.*,
 # symlinking the shards; the draft's mtp.* layers are DSPARK_DRAFT. Row images: the mirrors' exl3_row_images, built
 # from EXPERT_DIR (their manifest fingerprints it), DSV41_1017_MIXED_K_PLAN.md.
-MODEL_PATH = f"{CC}/dsv41-1017-target"
-ENGRAM_TABLE_DIR = "/mnt/nvme0/dsv41-1071/engram"
-EXPERT_DIR = "/mnt/nvme0/dsv41-1071/dsv41-1017"
+MODEL_PATH = f"{CC}/dsv41-1214-target"
+ENGRAM_TABLE_DIR = "/mnt/nvme0/dsv41-1214/engram"
+EXPERT_DIR = "/mnt/nvme0/dsv41-1214/dsv41-1214"
 # Expert-row mirrors, on by default since 2026-09-22. Mirroring is a property of the
 # box's storage, not of any one arm, so an arm that forgets it measures a drive layout
 # nobody runs. Override to the empty string to measure the unmirrored drive.
 # Three roots since 2026-09-28 (/mnt/nvme2 now x4): 101.7 vs 109.9 ms/token for two,
 # byte-identical, reads split ~33% per drive (analysis/dsv41-drive/mirror3/).
-EXPERT_MIRROR_DIRS = "/mnt/nvme0/dsv41_flash:/mnt/nvme4/dsv41_flash:/mnt/nvme2/dsv41_flash"
+EXPERT_MIRROR_DIRS = "/mnt/nvme0/dsv41_1214:/mnt/nvme4/dsv41_1214:/mnt/nvme2/dsv41_1214"
 EXL3_SRC = f"{NVFP4_WORK}/exllamav3"
 # The torch 2.14.1 venv (upstream merge, flashinfer 0.7.2) and its own build dirs. The old venv's builds link torch
 # 2.13: torch.utils.cpp_extension keys a build on its sources and flags, not on torch, so a shared directory would load
@@ -192,7 +192,9 @@ PROD_HOST = "0.0.0.0"
 # On since 2026-10-07, on the owner's go ("Merge + flip prod to DSpark") after DSV41_REFERENCE.md §33.11: all six
 # bars pass; the median decode is 7.6% above the non-DSpark recipe (95.05 vs 88.30 ms/token, the addendum's A/B).
 PROD_DSPARK = True
-DSPARK_DRAFT = f"{CC}/dsv41-1017-dspark-draft"
+# The 2.9 bpw export's mtp.* with the dense layers (attention, shared experts, main_proj) from the 3.5 bpw export of the
+# same model: 6 bits, as 1017's draft had, where the 2.9 bpw export has 4 (make_dspark_draft_dir.py --dense-src).
+DSPARK_DRAFT = f"{CC}/dsv41-1214-dspark-draft"
 # Each stage's top-32 draft experts stay on the GPU, the other 96 on the CPU (§33.4).
 DSPARK_RESIDENT = f"{CC}/analysis/dsv41-dspark/cpu-draft-routes/resident-top32.json"
 # gamma = 5 draft tokens, a 6-token verify (speculative_hook.py).

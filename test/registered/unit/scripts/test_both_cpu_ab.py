@@ -1153,7 +1153,7 @@ def test_the_cap_arm_is_the_gpu_arm_with_the_per_drive_in_flight_cap(monkeypatch
     assert _strip(c, DYNAMIC, CAPS) == _strip(g, DYNAMIC, CAPS)
     # The caps follow the roots' order in the recipe the arms run on.
     assert ab.arm_env.EXPERT_MIRROR_DIRS.split(":") == [
-        "/mnt/nvme0/dsv41_flash", "/mnt/nvme4/dsv41_flash", "/mnt/nvme2/dsv41_flash"]
+        "/mnt/nvme0/dsv41_1214", "/mnt/nvme4/dsv41_1214", "/mnt/nvme2/dsv41_1214"]
     assert ab.ARMS["dspark-both-prefetch-gpu-cap"][1] is True
     assert ab.REFERENCE["dspark-both-prefetch-gpu-cap"] == "dspark-both"
     _setenv(monkeypatch, (DYNAMIC, False), (CAPS, "9,9,9"))

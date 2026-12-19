@@ -25,7 +25,7 @@ VMSTAT = ("pswpin", "pswpout", "pgmajfault", "pgscan_kswapd", "pgsteal_kswapd", 
           "allocstall_normal", "compact_stall")
 MODEL = "/data/models/slang/nvfp4-work/cc-expert-prediction"
 FILES = sorted(glob.glob(f"{MODEL}/dsv41-full40/*.safetensors") + glob.glob(f"{MODEL}/dsv41-dspark-draft/*.safetensors")
-               + [p for d in ("nvme0", "nvme4", "nvme2") for p in glob.glob(f"/mnt/{d}/dsv41_flash/exl3_row_images/*.rows")])
+               + [p for d in ("nvme0", "nvme4", "nvme2") for p in glob.glob(f"/mnt/{d}/dsv41_1214/exl3_row_images/*.rows")])
 
 
 def node_meminfo(n):
@@ -76,7 +76,7 @@ def kswapd():
 
 def _mount_devices():
     """The block devices under the model, draft and row-image paths (their mounts' sources, dm- names resolved)."""
-    paths = (MODEL, "/mnt/nvme0/dsv41_flash", "/mnt/nvme4/dsv41_flash", "/mnt/nvme2/dsv41_flash")
+    paths = (MODEL, "/mnt/nvme0/dsv41_1214", "/mnt/nvme4/dsv41_1214", "/mnt/nvme2/dsv41_1214")
     names = set()
     for p in paths:
         try:
