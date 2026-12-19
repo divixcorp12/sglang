@@ -167,10 +167,10 @@ def _floor_env(tmp_path, free0_gib, free1_gib):
 def test_a_dry_run_start_reports_the_memory_floor_and_would_start_above_it(tmp_path):
     r = _run(tmp_path, "start", DRY_RUN=1, **_floor_env(tmp_path, 150.0, 140.0))
     assert r.returncode == 0, r.stderr
-    # arm_env.PROD_NODE1_*: HiCache 12.67 + arm A's rest 51.24 + production's layer-major StateStore 5.0 + the pinned
+    # arm_env.PROD_NODE1_*: HiCache 13.61 + arm A's rest 51.24 + production's layer-major StateStore 15.26 + the pinned
     # tier beyond arm A's 48 GiB on node 1 (94,450 - 49,152 MiB = 44.24 GiB) + 1 GiB margin.
-    assert "node-1 floor 114.15 GiB" in r.stdout
-    assert "+ layer-major StateStore 5.0 + pinned tier beyond arm A 44.24 + margin 1.0" in r.stdout
+    assert "node-1 floor 125.35 GiB" in r.stdout
+    assert "+ layer-major StateStore 15.26 + pinned tier beyond arm A 44.24 + margin 1.0" in r.stdout
     assert "evicted 0 files" in r.stdout  # a dry run evicts nothing
     assert "would start: every checked node is above its floor" in r.stdout
     assert not (tmp_path / "servers").exists()
@@ -180,7 +180,7 @@ def test_a_dry_run_start_below_the_floor_names_the_nodes_the_floor_and_the_page_
     r = _run(tmp_path, "start", DRY_RUN=1, **_floor_env(tmp_path, 70.0, 20.0))
     assert r.returncode == 0, r.stderr  # a dry run decides, it does not fail
     assert "would refuse: node 1 has 20.0 GiB free" in r.stderr
-    assert "below its floor of 114.15 GiB" in r.stderr
+    assert "below its floor of 125.35 GiB" in r.stderr
     assert "node 0 has 70.0 GiB free" in r.stderr  # each node's free memory, the short one first (prelaunch-cache)
     assert "WARNING node 0 has 70.0 GiB free" in r.stderr  # under PROD_NODE0_WARN_GIB: a warning, not a refusal
     assert str(tmp_path / "holders" / "big-model") in r.stderr
@@ -225,6 +225,7 @@ def test_the_floors_state_store_term_follows_the_envs_layer_major_threshold():
     # 131072 tokens x (4 x 5120 bf16 + 4 fp32) = 5.00 GiB, for production (layer-major on) and nothing for the arms.
     assert arm_env.LAYER_MAJOR_STATE_BYTES_PER_TOKEN == 40976
     assert arm_env.layer_major_state_gib(arm_env.prod_env()) == 5.0
+    assert arm_env.layer_major_state_gib(arm_env.prod_env(), arm_env.PROD_DSPARK_CONTEXT_LENGTH) == 15.26
     assert arm_env.layer_major_state_gib(arm_env.arm_env(arm_env.dspark_env())) == 0.0
     assert arm_env.layer_major_state_gib({}) == 0.0
 

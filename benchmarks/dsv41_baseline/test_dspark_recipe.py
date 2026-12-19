@@ -203,7 +203,9 @@ def test_prod_argv_carries_its_memory_and_the_arms_keep_theirs():
     argv = arm_env.ServerArgs.prod().argv()
     assert argv.count("--mem-fraction-static") == 1
     assert argv[argv.index("--mem-fraction-static") + 1] == "0.8623"
-    assert argv[argv.index("--max-total-tokens") + 1] == "381184"
+    assert argv[argv.index("--max-total-tokens") + 1] == "409600"
+    assert argv[argv.index("--context-length") + 1] == "400000"
+    assert arm_env.PROD_DSPARK_MAX_TOTAL_TOKENS > arm_env.PROD_DSPARK_CONTEXT_LENGTH
     assert "--weight-loader-drop-cache-after-load" in argv
     # The arms' math (both_cpu_ab.fraction_keeping_kv) reads the OFF arm's measured init, unchanged.
     assert arm_env.DSPARK_HOT_GPU_MB == "10840" and arm_env.dspark_env()["SGLANG_EXPERT_STREAM_HOT_GPU_MB"] == "10840"
@@ -224,7 +226,7 @@ def test_the_prod_argv_parses_with_its_memory_flags():
     ns = parser.parse_args(argv[3:])
     assert ns.speculative_algorithm == "DSPARK"
     assert float(ns.mem_fraction_static) == 0.8623
-    assert int(ns.max_total_tokens) == 381184
+    assert int(ns.max_total_tokens) == 409600
     assert ns.weight_loader_drop_cache_after_load is True
 
 

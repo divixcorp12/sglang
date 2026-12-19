@@ -312,7 +312,10 @@ DSPARK_HOT_GPU_MB = "10840"
 # driver and is not yet re-measured.
 PROD_DSPARK_HOT_GPU_MB = "12623"
 PROD_DSPARK_MEM_FRACTION_STATIC = "0.8623"
-PROD_DSPARK_MAX_TOTAL_TOKENS = 381184
+# 400,000 since 2026-12-19 (owner; it was CONTEXT_LENGTH). The pin must hold the whole context; at the old pin the pool
+# sized to 727,808-750,080 tokens before the cap (prod-20261218-212140, prod-20261219-012046), so it rose from 381,184.
+PROD_DSPARK_CONTEXT_LENGTH = 400_000
+PROD_DSPARK_MAX_TOTAL_TOKENS = 409_600
 # Since 2026-10-22 production's pinned tier holds every routed expert row (owner, after the 128 GB RAM upgrade; the request
 # was +90 GiB, the useful maximum is this). The pin01 arms' tier (both_cpu_ab.PIN01_BUDGET) was layers 0 and 1 whole plus
 # the old tier's rows elsewhere: 111,530 MiB, 0:59656,1:51874. Now every layer is a full layer
@@ -335,33 +338,34 @@ PROD_DSPARK_PINNED_HOST_MB = str(2 * PROD_DSPARK_PINNED_NODE_MB)
 PROD_DSPARK_PINNED_HOST_NUMA_MB = f"0:{PROD_DSPARK_PINNED_NODE_MB},1:{PROD_DSPARK_PINNED_NODE_MB}"
 PROD_DSPARK_PINNED_FULL_LAYERS = ",".join(str(layer) for layer in range(PROD_PINNED_LAYERS))
 # launch_prod.sh's pre-launch floor (analysis/dsv41-drive/dspark/prelaunch_evict.py, the arms' logic): node 1 must hold
-# the HiCache host pools of the pinned 381,184-token pool (12.67 GiB, as the share-64 A/B ran it), the rest of the
-# server's node-1 need (arm A's 51.24 GiB) and 1 GiB of margin: 64.91 GiB, plus layer-major's StateStore when the env
-# prefills layer-major (layer_major_state_gib, 5.00 GiB: 69.91 GiB for production), plus the pinned tier's node-1 share
+# the HiCache host pools of the pinned 409,600-token pool (13.61 GiB: the 381,184-token pool's 12.67, as the share-64 A/B
+# ran it, scaled by tokens, an upper bound because its SWA part is fixed), the rest of the
+# server's node-1 need (arm A's 51.24 GiB) and 1 GiB of margin: 65.85 GiB, plus layer-major's StateStore when the env
+# prefills layer-major (layer_major_state_gib, 15.26 GiB: 81.11 GiB for production), plus the pinned tier's node-1 share
 # beyond arm A's. Arm A's rest was measured with its tier, 48 GiB on node 1 (PINNED_HOST_NUMA_MB "1:49152"), so that is
 # the baseline; the 51,874 MiB production ran until 2026-10-22 was never counted (2.66 GiB). Node 1 then wants
-# 69.91 + (94,450 - 49,152 MiB = 44.24) = 114.15 GiB. Every served -mem arm started with node 0 at 75.4 GiB free or more,
+# 81.11 + (94,450 - 49,152 MiB = 44.24) = 125.35 GiB. Every served -mem arm started with node 0 at 75.4 GiB free or more,
 # against production's old 59,656 MiB node-0 share; below the warn level the start only warns, and the level rises with
 # the node-0 share (+33.98 GiB: 108.98). The wait is bounded so a refusal comes in minutes.
-PROD_NODE1_HICACHE_GIB = 12.67
+PROD_NODE1_HICACHE_GIB = 13.61
 PROD_NODE1_MARGIN_GIB = 1.0
 ARM_A_NODE1_PINNED_MB = 49152
 PROD_NODE1_PINNED_EXTRA_GIB = round((PROD_DSPARK_PINNED_NODE_MB - ARM_A_NODE1_PINNED_MB) / 1024, 2)
 PROD_NODE0_WARN_GIB = round(75.0 + (PROD_DSPARK_PINNED_NODE_MB - 59656) / 1024, 2)
 PROD_FLOOR_WAIT_MIN = 10
 # Layer-major prefill's pinned node-1 StateStore (layer_major/worker_entry.py, SGLANG_LAYER_MAJOR_STATE_NUMA_NODE=1),
-# which arm A's rest predates: CONTEXT_LENGTH tokens of DeepseekV4LayerMajorAdapter.field_specs, `hidden`
+# which arm A's rest predates: the launch's context length in tokens of DeepseekV4LayerMajorAdapter.field_specs, `hidden`
 # [hc_mult 4, 5120] bf16 plus `prev_pre` [4] fp32 = 40,976 bytes a token, 5.00 GiB at 131072. Measured: node-1 anon at
 # the same load point is 5.1-5.4 GiB higher with layer-major on (lmon 61.9 / hotfull 63.3 against confcut-prod 56.5 and
 # lmoff 56.8 GiB, /mnt/nvme1/{layer-major-dspark,hot-smaller-ab-20261017,confcut-ab-20261017}, 2026-10-17).
 LAYER_MAJOR_STATE_BYTES_PER_TOKEN = 4 * 5120 * 2 + 4 * 4
 
 
-def layer_major_state_gib(env: dict[str, str]) -> float:
+def layer_major_state_gib(env: dict[str, str], context_length: int = CONTEXT_LENGTH) -> float:
     """The node-1 floor's StateStore term for a server env: 0 unless it prefills layer-major."""
     if int(env.get("SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS") or 0) <= 0:
         return 0.0
-    return round(CONTEXT_LENGTH * LAYER_MAJOR_STATE_BYTES_PER_TOKEN / 2**30, 2)
+    return round(context_length * LAYER_MAJOR_STATE_BYTES_PER_TOKEN / 2**30, 2)
 # Other servers that read the files the pre-launch step evicts: while one listens, production checks without evicting.
 PROD_PRELAUNCH_SKIP_EVICT_PORTS = (30032,)
 # Where a refusal looks for the page cache that fills node 1.
@@ -600,6 +604,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     # its --mem-fraction-static in place of the mode's, the pinned KV pool, and the loader dropping the shards' page
     # cache once the model is built (the -mem arms', DO 3.4).
     mem_fraction_static: str | None = None
+    context_length: int = CONTEXT_LENGTH
     max_total_tokens: int | None = None
     drop_cache_after_load: bool = False
     # Production's warm-up also runs dsv41_decode_paths (~35 s); the arms keep the prefill-only one they measured with.
@@ -617,6 +622,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             host=PROD_HOST,
             dspark=True,
             mem_fraction_static=PROD_DSPARK_MEM_FRACTION_STATIC,
+            context_length=PROD_DSPARK_CONTEXT_LENGTH,
             max_total_tokens=PROD_DSPARK_MAX_TOTAL_TOKENS,
             drop_cache_after_load=True,
             decode_warmup=True,
@@ -635,7 +641,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--port",
             str(self.port),
             "--context-length",
-            str(CONTEXT_LENGTH),
+            str(self.context_length),
             "--mem-fraction-static",
             self.mem_fraction_static or (DSPARK_MEM_FRACTION_STATIC if self.dspark else str(MEM_FRACTION_STATIC)),
             "--chunked-prefill-size",

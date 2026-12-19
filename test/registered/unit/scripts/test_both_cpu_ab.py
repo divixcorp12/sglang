@@ -1263,16 +1263,18 @@ def test_prod_is_the_best_served_arm_with_both_startup_calibrations_and_the_chec
     rest ={k: v for k, v in differs.items() if k not in prefetch}
     assert rest == {**{k: (v, None) for k, v in stated_defaults.items()}, **calibrations, **layer_major, **cut, **pinned,
                     **hot_insert}
-    # Its server flags are production's: the page-cache drop, its fraction and the KV pin.
+    # Its server flags are production's page-cache drop and fraction, and the KV pin production had until its 400,000-token
+    # context (2026-12-19): the arms keep the context and pool they were measured with.
     argv = arm_env.ServerArgs.prod().argv()
     flags = ab.server_flags(arm)
     assert flags == ("--weight-loader-drop-cache-after-load", "--mem-fraction-static",
                      arm_env.PROD_DSPARK_MEM_FRACTION_STATIC, "--max-total-tokens",
-                     str(arm_env.PROD_DSPARK_MAX_TOTAL_TOKENS))
+                     str(ab.MERGE_KV_TOKENS))
+    assert ab.MERGE_KV_TOKENS < arm_env.PROD_DSPARK_MAX_TOTAL_TOKENS
     # Production starts its hot cache below -expseg's (2026-10-22) and keeps -expseg's fraction, so the freed memory
     # goes to the KV pool and the startup calibration grows the cache back into what remains.
     assert int(arm_env.PROD_DSPARK_HOT_GPU_MB) < ab.EXPSEG_HOT_GPU_MB
-    assert all(flag in argv for flag in flags)
+    assert all(flag in argv for flag in flags[:-1])
 
 
 def test_the_prod_arm_is_production_with_the_arms_stated_defaults_and_takes_no_fixed_split(monkeypatch, tmp_path):
@@ -1293,7 +1295,8 @@ def test_the_prod_arm_is_production_with_the_arms_stated_defaults_and_takes_no_f
     assert ab.ARMS[PROD_ARM][1] is True and ab.REFERENCE[PROD_ARM] == PIN01_HICACHE_ARMS[5]
     # No STS file: production runs the cut at T=1 since 3157590740.
     assert ab.server_flags(PROD_ARM) == ab.server_flags(PIN01_HICACHE_ARMS[5])
-    assert all(flag in arm_env.ServerArgs.prod().argv() for flag in ab.server_flags(PROD_ARM))
+    # All but the KV pin's value, which production raised with its context.
+    assert all(flag in arm_env.ServerArgs.prod().argv() for flag in ab.server_flags(PROD_ARM)[:-1])
     _setenv(monkeypatch, (SPLIT, "0:3,1:5"))
     for arm in PROD_ARMS:
         assert (_get(ab._overrides(arm, "/out"), SPLIT) or "") == "", arm
