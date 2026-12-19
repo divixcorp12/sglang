@@ -67,6 +67,11 @@ class _Pass(msgspec.Struct):
     finalized: bool = False
 
 
+def chunk_hash_ids(handle: _Pass, chunk: int, device) -> torch.Tensor | None:
+    hash_ids = handle.hash_ids[chunk]
+    return None if hash_ids is None else hash_ids.to(device)
+
+
 class DeepseekV4LayerMajorAdapter:
     """Strategy-side adapter for DSV4.1: chunk plan, window-KV ring, per-chunk metadata handoff, one layer on one
     chunk, and the late-layer tail. Implements sglang.srt.layer_major's LayerMajorModelAdapter protocol."""
@@ -238,7 +243,7 @@ class DeepseekV4LayerMajorAdapter:
         # drives the CUDA residual boundary. The range never reaches late_layer_start, so no tail is entered.
         hidden, prev_pre, _ = self.model._forward_layers_hc_pre_from_prev(
             fb.positions, hidden, fb, fb.input_ids, fb.input_ids, False, [],
-            layer_ids=range(layer_id, layer_id + 1), prev_pre_in=prev_pre, hash_ids_in=self._hash_ids(handle, chunk),
+            layer_ids=range(layer_id, layer_id + 1), prev_pre_in=prev_pre, hash_ids_in=chunk_hash_ids(handle, chunk, device),
         )
         store.write_from("hidden", offset, hidden, stream=None)
         store.write_from("prev_pre", offset, prev_pre, stream=None)
@@ -272,11 +277,7 @@ class DeepseekV4LayerMajorAdapter:
         self.backend.install_forward_metadata(store.unpark(span.index, torch.device(device)),
                                               tail_metadata=handle.tail_by_span[span.index])
         return self.causal_lm.forward_late_tail(forward_batch=fb, hidden_states=hidden, prev_pre=prev_pre,
-                                                hash_ids=self._hash_ids(handle, span.index))
-
-    def _hash_ids(self, handle: _Pass, chunk: int) -> torch.Tensor | None:
-        hash_ids = handle.hash_ids[chunk]
-        return None if hash_ids is None else hash_ids.to(self.runner.device)
+                                                hash_ids=chunk_hash_ids(handle, span.index, device))
 
     def _finalize_ring(self, handle: _Pass) -> None:
         if handle.finalized:
