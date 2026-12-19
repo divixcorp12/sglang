@@ -1663,14 +1663,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     image_data.extend(
                         ImageData(url=image["url"]) for image in media["images"]
                     )
-                    tokenizer = self.tokenizer_manager.tokenizer
-                    real_input = real_input.replace(
-                        encoding_dsv41.IMAGE_PLACEHOLDER,
-                        tokenizer.convert_ids_to_tokens(
-                            self.tokenizer_manager.image_token_id
-                        ),
-                    )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+                prompt_ids = encoding_dsv41.tokenize_prompt(
+                    real_input, self.tokenizer_manager.tokenizer
+                )
             else:
                 real_input = encoding_dsv32.encode_messages(
                     messages, thinking_mode=thinking_mode

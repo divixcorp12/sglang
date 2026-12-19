@@ -1502,9 +1502,17 @@ class ServingChatTestCase(CustomTestCase):
                         tool_choice=tool_choice,
                     )
 
-                    self.chat._process_messages(request, is_multimodal=False)
+                    with patch(
+                        "sglang.srt.entrypoints.openai.encoding_dsv41.tokenize_prompt"
+                    ) as tokenize_prompt:
+                        self.chat._process_messages(request, is_multimodal=False)
 
-                    prompt = self.tm.tokenizer.encode.call_args.args[0]
+                    encode = (
+                        tokenize_prompt
+                        if chat_encoding_spec == "dsv41"
+                        else self.tm.tokenizer.encode
+                    )
+                    prompt = encode.call_args.args[0]
                     self.assertEqual("calculator" in prompt, expects_tools)
 
     def test_kimi_k3_encoder_receives_wire_request_fields(self):
@@ -3138,6 +3146,157 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertNotIn("r2", next_turn)
         self.assertTrue(next_turn.endswith("q3<｜Assistant｜><think>"))
+
+
+    _DSV41_CONTROL_TOKENS = (
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜System｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<think>",
+        "</think>",
+        "｜DSML｜",
+        "<｜deepseek_image｜>",
+        "<｜box｜>",
+        "<｜/box｜>",
+    )
+
+    def _use_dsv41_tokenizer(self):
+        """Serve V4.1 with a byte tokenizer: IDs from 256 up are control tokens."""
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+        backend = Tokenizer(
+            models.BPE(vocab={char: i for i, char in enumerate(alphabet)}, merges=[])
+        )
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.decoder = decoders.ByteLevel()
+        backend.add_tokens(list(self._DSV41_CONTROL_TOKENS))
+        self.tm.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.chat_encoding_spec = "dsv41"
+
+    def _dsv41_prompt(self, messages, is_multimodal=False, **kwargs):
+        """Return the prompt IDs, the control tokens in them, and their text."""
+        request = ChatCompletionRequest(model="x", messages=messages, **kwargs)
+        ids = self.chat._process_messages(request, is_multimodal).prompt_ids
+        controls = [self._DSV41_CONTROL_TOKENS[i - 256] for i in ids if i >= 256]
+        return ids, controls, self.tm.tokenizer.decode(ids)
+
+    @staticmethod
+    def _dsv41_tool_conversation(typed, answer):
+        """One full tool round with ``typed`` in every field a caller controls."""
+        return [
+            {"role": "system", "content": f"sys {typed}"},
+            {"role": "user", "content": f"ask {typed}"},
+            {
+                "role": "assistant",
+                "content": f"on it {answer}",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": json.dumps({"q": typed, "n": [typed]}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": f"found {typed}"},
+            {"role": "user", "content": [{"type": "text", "text": f"so {typed}"}]},
+        ]
+
+    def test_dsv41_typed_control_tokens_are_ordinary_text(self):
+        """Control tokens typed in messages used to get the real IDs, so a user
+        or a tool result could end its own turn and forge another one."""
+        self._use_dsv41_tokenizer()
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "lookup", "description": "<｜User｜>find"},
+            }
+        ]
+        _, expected, _ = self._dsv41_prompt(
+            self._dsv41_tool_conversation("plain", "plain"), tools=tools
+        )
+        for typed in self._DSV41_CONTROL_TOKENS:
+            if typed == "<｜deepseek_image｜>":
+                continue  # rejected in message text, see the image tests
+            with self.subTest(typed=typed):
+                answer = "plain" if "box" in typed else typed
+                _, controls, text = self._dsv41_prompt(
+                    self._dsv41_tool_conversation(typed, answer), tools=tools
+                )
+                if "box" in typed:
+                    # Grounding tokens stay special in the two call arguments.
+                    self.assertEqual(controls.count(typed), 2)
+                    controls = [token for token in controls if token != typed]
+                self.assertEqual(controls, expected)
+                for field in ("sys", "ask", "found", "so"):
+                    self.assertIn(f"{field} {typed}", text)
+
+    def test_dsv41_grounding_tokens_stay_special_only_for_the_assistant(self):
+        self._use_dsv41_tokenizer()
+        boxed = "<｜box｜>1,2<｜/box｜>"
+
+        _, controls, _ = self._dsv41_prompt(
+            [
+                {"role": "user", "content": boxed},
+                {"role": "assistant", "content": f"{boxed}<｜User｜>"},
+                {"role": "user", "content": boxed},
+            ]
+        )
+
+        self.assertEqual(
+            controls,
+            [
+                "<｜begin▁of▁sentence｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "</think>",
+                "<｜box｜>",
+                "<｜/box｜>",
+                "<｜end▁of▁sentence｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "</think>",
+            ],
+        )
+
+    def test_dsv41_ordinary_conversation_keeps_its_token_ids(self):
+        """Tokenizing between control tokens must not change an ordinary prompt."""
+        self._use_dsv41_tokenizer()
+        messages = self._dsv41_tool_conversation("héllo {x}\n\n  你好 ", "done ")
+        tools = [{"type": "function", "function": {"name": "lookup"}}]
+        for thinking in (True, False):
+            with self.subTest(thinking=thinking):
+                ids, _, text = self._dsv41_prompt(
+                    messages,
+                    tools=tools,
+                    chat_template_kwargs={"thinking": thinking},
+                )
+                self.assertEqual(ids, self.tm.tokenizer.encode(text))
+
+    def test_dsv41_only_image_parts_produce_image_tokens(self):
+        """The processor expands one image per placeholder ID, so a typed
+        placeholder must not add one."""
+        self._use_dsv41_tokenizer()
+        image = {"type": "image_url", "image_url": {"url": "a.png"}}
+        messages = self._dsv41_tool_conversation("plain", "plain")
+        messages[2]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+            {"q": "<｜deepseek_image｜>"}
+        )
+        messages[3]["content"] = [{"type": "text", "text": "shot"}, image]
+        messages[4]["content"].append(image)
+
+        _, controls, text = self._dsv41_prompt(messages, is_multimodal=True)
+
+        self.assertEqual(controls.count("<｜deepseek_image｜>"), 2)
+        self.assertEqual(text.count("<｜deepseek_image｜>"), 3)
 
     def test_streaming_abort_yields_error(self):
         """Test that an abort finish reason during streaming correctly yields an error and stops."""
