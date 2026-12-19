@@ -229,7 +229,6 @@ def tokenize_prompt(prompt: str, tokenizer: Any) -> List[int]:
     return token_ids
 
 
-
 def to_json(value: Any) -> str:
     try:
         return json.dumps(value, ensure_ascii=False)

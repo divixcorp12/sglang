@@ -3147,7 +3147,6 @@ class ServingChatTestCase(CustomTestCase):
         self.assertNotIn("r2", next_turn)
         self.assertTrue(next_turn.endswith("q3<｜Assistant｜><think>"))
 
-
     _DSV41_CONTROL_TOKENS = (
         "<｜begin▁of▁sentence｜>",
         "<｜end▁of▁sentence｜>",
