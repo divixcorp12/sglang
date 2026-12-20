@@ -247,7 +247,7 @@ def eight(server: Server, args) -> dict:
     sizes = [1_000, 2_000, 3_000, 4_500, 6_000, 1_500, 2_500, 12_000, 1_200]
     calls = []
     for code, size in zip(codes, sizes):
-        calls.append(server.call(server.recall(size, code), 256, ignore_eos=True))
+        calls.append(server.call(server.recall(size, code), 512, ignore_eos=True))
         time.sleep(0.2)
     for call in calls:
         call.join()

@@ -105,7 +105,7 @@ class _Fake(BaseHTTPRequestHandler):
                     finish = {"type": "abort"}
                     break
                 self._event(answer[:end], None)
-                time.sleep(0.002)
+                time.sleep(0.005)
             self._event(answer[:end], finish)
             self.holding.pop(rid)
 
