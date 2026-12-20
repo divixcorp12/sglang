@@ -951,7 +951,7 @@ class Envs:
     SGLANG_ENABLE_REQUEST_TURNS = EnvBool(False)
     # With it, a layer-major prefill and the other requests get the GPU for this many seconds each in turn. Alone, the
     # prefill runs without pauses.
-    SGLANG_LAYER_MAJOR_PREFILL_TURN_SECONDS = EnvFloat(2.0)
+    SGLANG_LAYER_MAJOR_PREFILL_TURN_SECONDS = EnvFloat(4.0)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
