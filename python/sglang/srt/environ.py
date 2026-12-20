@@ -949,6 +949,9 @@ class Envs:
     # Serve one request per step: active requests (up to --max-running-requests) take turns instead of sharing a
     # batch, and after each prefill batch every answering request gets a step before the next one.
     SGLANG_ENABLE_REQUEST_TURNS = EnvBool(False)
+    # With it, a layer-major prefill and the other requests get the GPU for this many seconds each in turn. Alone, the
+    # prefill runs without pauses.
+    SGLANG_LAYER_MAJOR_PREFILL_TURN_SECONDS = EnvFloat(2.0)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)

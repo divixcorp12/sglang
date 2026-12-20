@@ -92,6 +92,8 @@ def request_turns_refusal(
     disaggregation_mode: str,
     is_dllm: bool,
     lane_head_path: Optional[str],
+    layer_major_prefill: bool,
+    tp_size: int,
 ) -> Optional[str]:
     """Why this launch cannot serve one request per step, or None."""
     for feature, enabled in (
@@ -103,6 +105,11 @@ def request_turns_refusal(
         ("diffusion LLMs", is_dllm),
         # Its score and age features hold one request's history.
         ("SGLANG_EXPERT_STREAM_LANE_HEAD_PATH", bool(lane_head_path)),
+        # Each rank would pause the pass by its own clock.
+        (
+            "layer-major prefill under tensor parallelism",
+            layer_major_prefill and tp_size > 1,
+        ),
     ):
         if enabled:
             return f"SGLANG_ENABLE_REQUEST_TURNS cannot be combined with {feature}"

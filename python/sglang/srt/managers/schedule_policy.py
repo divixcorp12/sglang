@@ -796,6 +796,12 @@ class PrefillAdder:
             * ratio
         )
 
+    def reserve_for_active_request(self, req: Req) -> None:
+        """Count the tokens an active request outside ``running_batch`` may still decode."""
+        self.memory_budget.total_offset += self._get_running_request_total_token_offset(
+            req
+        )
+
     @property
     def rem_total_tokens(self):
         return self.memory_budget.remaining_total

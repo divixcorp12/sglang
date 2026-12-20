@@ -46,6 +46,7 @@ class _OneReqBatch:
         self.extend = extend
         self.forward_mode = SimpleNamespace(is_extend=lambda: self.extend)
         self.chunked_req = None
+        self.layer_major_ring_tokens = None
         self.is_prefill_only = False
         self.prepared = 0
 
@@ -142,6 +143,8 @@ class TestTurnBatch(CustomTestCase):
             disaggregation_mode="null",
             is_dllm=False,
             lane_head_path=None,
+            layer_major_prefill=True,
+            tp_size=1,
         )
         self.assertIsNone(request_turns_refusal(**ok))
         for change in (
@@ -152,6 +155,7 @@ class TestTurnBatch(CustomTestCase):
             dict(disaggregation_mode="decode"),
             dict(is_dllm=True),
             dict(lane_head_path="/head.safetensors"),
+            dict(tp_size=2),
         ):
             with self.subTest(**change):
                 self.assertIn(

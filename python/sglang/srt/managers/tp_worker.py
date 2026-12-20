@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -25,6 +25,8 @@ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.environ import envs
 from sglang.srt.layer_major.worker_entry import (
+    abandon_layer_major_prefill,
+    advance_layer_major_prefill,
     layer_major_runtime_for_worker,
     run_layer_major_prefill,
     takes_layer_major_path,
@@ -607,6 +609,26 @@ class TpModelWorker(BaseTpWorker):
     def _maybe_finalize_elastic_cuda_graph_scale(self) -> None:
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
+
+    def advance_layer_major_prefill(
+        self,
+        batch: ScheduleBatch,
+        should_pause: Optional[Callable[[], bool]],
+        capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL,
+    ) -> bool:
+        """Run a slice of ``batch``'s layer-major pass; True once only its final
+        forward, through ``forward_batch_generation``, is left."""
+        self.set_hicache_consumer(batch.hicache_consumer_index)
+        return advance_layer_major_prefill(
+            self._layer_major,
+            self.model_runner,
+            batch,
+            capture_hidden_mode=capture_hidden_mode,
+            should_pause=should_pause,
+        )
+
+    def abandon_layer_major_prefill(self) -> None:
+        abandon_layer_major_prefill(self._layer_major)
 
     def forward_batch_generation(
         self,
