@@ -1249,6 +1249,7 @@ class Scheduler(
             get_schedule().min_free_slots_delay,
             self.max_running_requests,
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
+            one_request_per_prefill=envs.SGLANG_ENABLE_REQUEST_TURNS.get(),
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
