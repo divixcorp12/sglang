@@ -43,7 +43,8 @@ def test_the_pinned_row_sizes_are_the_served_checkpoints():
 
 def test_prod_serves_the_dspark_mode_with_its_own_settings():
     assert arm_env.PROD_DSPARK is True
-    assert arm_env.prod_env() == arm_env.arm_env({**arm_env.dspark_env(), **arm_env.prod_dspark_env()})
+    multi = {"SGLANG_ENABLE_REQUEST_TURNS": "1", "SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS": "2048000"}
+    assert arm_env.prod_env() == arm_env.arm_env({**arm_env.dspark_env(), **arm_env.prod_dspark_env(), **multi})
     argv = arm_env.ServerArgs.prod().argv()
     assert argv[argv.index("--speculative-algorithm") + 1] == "DSPARK"
 
@@ -100,9 +101,10 @@ def test_prod_prefills_layer_major_under_dspark_and_the_arms_do_not():
     assert int(env.get("SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS", "0")) == 0
     assert arm_env.dspark_env()["SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS"] == "0"
     assert "SGLANG_ENABLE_LAYER_MAJOR_PREFILL_DSPARK" not in arm_env.dspark_env()
-    # The gate's launch checks production meets: one running request and the DSpark algorithm.
+    # The gate's launch checks production meets: up to 8 requests, taking turns at batch size 1, and the DSpark algorithm.
     argv = arm_env.ServerArgs.prod().argv()
-    assert argv[argv.index("--max-running-requests") + 1] == "1"
+    assert argv[argv.index("--max-running-requests") + 1] == "8"
+    assert argv[argv.index("--cuda-graph-max-bs-decode") + 1] == "1"
     assert argv[argv.index("--speculative-algorithm") + 1] == "DSPARK"
     assert int(env["SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS"]) > arm_env.CHUNKED_PREFILL_SIZE  # above the ring
 
