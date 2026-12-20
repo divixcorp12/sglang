@@ -64,7 +64,7 @@ def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_on
     monkeypatch.setattr(hot_cache_vmm, "MIN_VMM_GRANULES", 1)
     monkeypatch.setattr(hot_cache_calibration, "bounded_upper_capacities", lambda capacity, limit, **_: capacity)
     service_module.ExpertEngineService._instance = None
-    service =service_module.ExpertEngineService.bind(**dsv41_exl3_pairing())
+    service = None
     try:
         with (
             service_row_images(tmp_path),
@@ -77,6 +77,8 @@ def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_on
             envs.SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES.override(VICTIMS),
             envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION.override(live_resize),
         ):
+            # Bound under the overrides: the service resolves its config once, here.
+            service = service_module.ExpertEngineService.bind(**dsv41_exl3_pairing())
             model, layer = torch.nn.Module(), torch.nn.Module()
             layer.layer_id, layer.top_k = 0, TOP_K
             fmt = Exl3ExpertFormat(layout, 0, source_root=str(tmp_path))
@@ -187,4 +189,5 @@ def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_on
                     assert (updater.slot_to_expert[0, slots:] == -1).all(), "an expert in a released slot"
                 assert len([e for e in updater.slot_to_expert[0, :slots].tolist() if e >= 0]) >= 2 * VICTIMS
     finally:
-        service.shutdown()
+        if service is not None:
+            service.shutdown()
