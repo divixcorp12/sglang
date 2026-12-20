@@ -946,6 +946,12 @@ class Envs:
     # Scheduler token budgeting and admission
     # ===================================================================
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
+    # Serve one request per step: active requests (up to --max-running-requests) take turns instead of sharing a
+    # batch, and after each prefill batch every answering request gets a step before the next one.
+    SGLANG_ENABLE_REQUEST_TURNS = EnvBool(False)
+    # With it, a layer-major prefill and the other requests get the GPU for this many seconds each in turn. Alone, the
+    # prefill runs without pauses.
+    SGLANG_LAYER_MAJOR_PREFILL_TURN_SECONDS = EnvFloat(4.0)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
@@ -2061,6 +2067,13 @@ class Envs:
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
     SGLANG_DSV4_COMPRESSED_KV_LAYOUT = EnvStr("auto")
+    # DeepSeek-V4.1 context pool: the most full tokens it may grow to while serving. Only the startup size takes GPU
+    # memory; the rest is reserved address space. 0 keeps the pool at its startup size.
+    SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS = EnvInt(0)
+    # The pool grows by this many tokens at a time, with memory from the expert hot cache, and returns to its startup
+    # size once it has not needed the rest for this many seconds.
+    SGLANG_DSV41_CONTEXT_POOL_STEP_TOKENS = EnvInt(102400)
+    SGLANG_DSV41_CONTEXT_POOL_IDLE_SECONDS = EnvFloat(30.0)
     # unified_kv only: split the pool into an fp8 nope pool plus a parallel
     # bf16 rope pool, 640 B/token instead of 1024. The unified pool takes no
     # dtype, so --kv-cache-dtype has no effect there and this switch is the

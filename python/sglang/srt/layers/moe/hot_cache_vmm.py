@@ -107,7 +107,7 @@ class VmmHotCacheBacking:
                     device_id=self.device_id,
                 )
                 self.row_bytes[name], self.rows[name] = row_bytes, rows
-        self.upper_rows = max(self.rows.values(), default=0)
+        self.upper_rows = max((rows for _, rows, _, _ in specs), default=0)
         self.set_backed_rows(self.upper_rows if backed_rows is None else backed_rows)
 
     @property
@@ -129,6 +129,15 @@ class VmmHotCacheBacking:
         for name, handles in self._handles.items():
             missing += sum(h is None for h in handles[: self._needed_granules(name, rows)])
         return missing * self.granularity
+
+    def bytes_to_release(self, rows: int) -> int:
+        """Device memory ``set_backed_rows(rows)`` would free. 0 when growing."""
+        if not 0 <= rows <= self.upper_rows:
+            raise ValueError(f"backed rows {rows} outside [0, {self.upper_rows}]")
+        mapped = 0
+        for name, handles in self._handles.items():
+            mapped += sum(h is not None for h in handles[self._needed_granules(name, rows) :])
+        return mapped * self.granularity
 
     def _unmap(self, name: str, g: int, drv) -> None:
         from sglang.srt.utils.cuda_vmm_utils import check_drv

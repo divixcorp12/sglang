@@ -7,6 +7,8 @@ Plan 2026-10-06-dsv41-dspark-both-cpu-experts Task 13. A lane per route (36 on a
     the CPU, every token within the CPU kernel's bar of the fp32 reference.
   - Armed, 36 distinct cold experts, all NVMe misses on the one node (Review Focus 2) are served with no overflow:
     the live misses stage, the forced ones are read into RAM victims and computed there, and stay cached.
+  - ``live_resize``: the hot cache is on VMM memory and, armed, shrinks and regrows between replays of the one captured
+    graph (hot_cache_retire.resize_hot_cache_live); every verify stays exact and no expert lands in a released slot.
 Run on divix01 from the pushed worktree, holding rowimg-disk.lock then cc-gpu.lock, on the recipe's server cores (the
 CPU expert team derives node 0's 6-15):
   CUDA_MODULE_LOADING=EAGER SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS=1 SGLANG_EXL3_MOE_CPU_PIN=0 SGLANG_EXL3_SRC=... SGLANG_EXL3_CPU_CXX=...
@@ -40,8 +42,10 @@ def _distinct(experts):
     return [experts[TOP_K * t : TOP_K * (t + 1)] for t in range(TOKENS)]
 
 
-def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_once_armed(tmp_path):
+@pytest.mark.parametrize("live_resize", [False, True])
+def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_once_armed(tmp_path, monkeypatch, live_resize):
     from sglang.srt.environ import envs
+    from sglang.srt.layers.moe import hot_cache_calibration, hot_cache_retire, hot_cache_vmm
     from sglang.srt.layers.moe.expert_engine import service as service_module
     from sglang.srt.layers.moe.expert_engine.formats.exl3 import Exl3ExpertFormat
     from sglang.srt.layers.moe.exl3_expert_layout import build_exl3_expert_layout
@@ -56,8 +60,11 @@ def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_on
     source = _source_rows(tmp_path, num_experts=EXPERTS)
     source_cuda = {name: rows.cuda() for name, rows in source.items()}
     layout = build_exl3_expert_layout(str(tmp_path))
+    # These slots are far smaller than a model's: put them on VMM memory anyway, so a read of a released slot faults.
+    monkeypatch.setattr(hot_cache_vmm, "MIN_VMM_GRANULES", 1)
+    monkeypatch.setattr(hot_cache_calibration, "bounded_upper_capacities", lambda capacity, limit, **_: capacity)
     service_module.ExpertEngineService._instance = None
-    service = service_module.ExpertEngineService.bind(**dsv41_exl3_pairing())
+    service = None
     try:
         with (
             service_row_images(tmp_path),
@@ -68,7 +75,10 @@ def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_on
             envs.SGLANG_EXPERT_STREAM_COPY_MODE.override("copy_engine"),
             envs.SGLANG_EXPERT_STREAM_CPU_SPLIT.override('{"calibration": false}'),
             envs.SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES.override(VICTIMS),
+            envs.SGLANG_EXPERT_STREAM_ENABLE_HOT_CALIBRATION.override(live_resize),
         ):
+            # Bound under the overrides: the service resolves its config once, here.
+            service = service_module.ExpertEngineService.bind(**dsv41_exl3_pairing())
             model, layer = torch.nn.Module(), torch.nn.Module()
             layer.layer_id, layer.top_k = 0, TOP_K
             fmt = Exl3ExpertFormat(layout, 0, source_root=str(tmp_path))
@@ -168,5 +178,16 @@ def test_a_verify_spills_every_victimless_lane_to_the_cpu_and_never_overflows_on
             resident = {e for e, s in enumerate(service.host.mapping(0)) if s >= 0}
             assert len(set(cold) - resident) <= VICTIMS, "the forced misses are cached in their RAM victims"
             assert updater.gather_overflow[0].item() == before, "no armed verify overflowed"
+
+            # The same captured graph, armed engine and CPU experts, over a hot cache that shrinks and regrows live.
+            for slots in (2 * VICTIMS, HOT, 2 * VICTIMS, HOT) if live_resize else ():
+                result = hot_cache_retire.resize_hot_cache_live(manager, {0: slots})
+                assert result.kept == {0: slots} and (result.freed_bytes > 0) == (slots < HOT)
+                for _ in range(3):  # each verify inserts misses, so later ones hit slots filled since the resize
+                    hot = [e for e in updater.slot_to_expert[0, :slots].tolist() if e >= 0]
+                    assert served_without_overflow(_distinct((hot + outsiders())[:LANES])) == LANES - len(hot)
+                    assert (updater.slot_to_expert[0, slots:] == -1).all(), "an expert in a released slot"
+                assert len([e for e in updater.slot_to_expert[0, :slots].tolist() if e >= 0]) >= 2 * VICTIMS
     finally:
-        service.shutdown()
+        if service is not None:
+            service.shutdown()

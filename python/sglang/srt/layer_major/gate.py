@@ -34,9 +34,11 @@ def launch_refusal(
     enable_two_batch_overlap: bool,
     pp_size: int = 1,
 ) -> str | None:
-    # One blocking pass per request; nothing may run between its chunks.
-    if max_running_requests != 1:
-        return "SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS requires --max-running-requests 1"
+    # The pass takes a batch of one request.
+    if max_running_requests != 1 and not envs.SGLANG_ENABLE_REQUEST_TURNS.get():
+        return (
+            "SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS requires --max-running-requests 1 or SGLANG_ENABLE_REQUEST_TURNS=1"
+        )
     # The scheduler passes str(SpeculativeAlgorithm.DSPARK), the launch hook the raw "DSPARK".
     dspark_allowed = (
         speculative_algorithm is not None

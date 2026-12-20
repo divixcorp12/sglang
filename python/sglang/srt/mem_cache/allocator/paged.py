@@ -403,6 +403,27 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.staged_pages: list[torch.Tensor] = []
         self.num_staged_pages = 0
 
+    def set_num_pages(self, num_pages: int) -> bool:
+        """Move the end of the pool to page ``num_pages`` without disturbing allocated pages. Growing adds free pages.
+        Shrinking needs every page past the new end to be free: if one is not, nothing is removed, the free list is
+        left in page order so later allocations keep away from the tail, and the result is False."""
+        assert self.free_group is None, "cannot resize the pool inside a free group"
+        free = self.get_all_free_pages()
+        if num_pages >= self.num_pages:
+            free = torch.cat(
+                (free, torch.arange(self.num_pages + 1, num_pages + 1, dtype=free.dtype, device=self.device))
+            )
+        free, _ = torch.sort(free)
+        self.free_pages, self.staged_pages, self.num_staged_pages = free, [], 0
+        if num_pages < self.num_pages:
+            kept = free[free <= num_pages]
+            if len(free) - len(kept) != self.num_pages - num_pages:
+                return False
+            self.free_pages = kept
+        self.num_pages = num_pages
+        self.size = num_pages * self.page_size
+        return True
+
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(
             indices,

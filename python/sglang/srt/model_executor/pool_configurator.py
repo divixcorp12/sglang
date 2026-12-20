@@ -936,11 +936,17 @@ def compute_swa_request_cap(
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
         )
     else:
+        chunk = get_schedule().chunked_prefill_size
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
+        paused_ring = 0
+        if (
+            envs.SGLANG_ENABLE_REQUEST_TURNS.get()
+            and envs.SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS.get() > 0
+        ):
+            # A paused layer-major pass keeps its window ring while other prompts prefill.
+            paused_ring = chunk + 2 * page_size
         return (
-            per_request * num_reqs
-            + chunks_in_flight * get_schedule().chunked_prefill_size
-            + page_size
+            per_request * num_reqs + chunks_in_flight * chunk + page_size + paused_ring
         )
 
 

@@ -164,11 +164,11 @@ class EagerRunner(BaseRunner):
         num_tokens_per_req = 1
         if mr.spec_algorithm.is_speculative():
             num_tokens_per_req = mr.decode_num_tokens_per_req()
+        # With request turns every step holds one request, however many are active.
+        bs = 1 if envs.SGLANG_ENABLE_REQUEST_TURNS.get() else self._eager_max_bs
         return (
-            self._alloc_dummy_decode_buffers(
-                self._eager_max_bs, num_tokens_per_req=num_tokens_per_req
-            ),
-            self._eager_max_bs,
+            self._alloc_dummy_decode_buffers(bs, num_tokens_per_req=num_tokens_per_req),
+            bs,
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:

@@ -89,16 +89,17 @@ def census_error(manager, *, service: Any = "auto") -> Optional[str]:
     return None
 
 
-def check_retire_allowed(manager, service) -> None:
-    """Refuse once anything froze the slot count: a captured graph or an armed copy engine."""
+def check_retire_allowed(manager, service, *, live: bool = False) -> None:
+    """Refuse once anything froze the slot count: a captured graph or an armed copy engine. ``live`` lifts those two
+    for ``resize_hot_cache_live``, which stays within the captured slot count and pauses the engine itself."""
     updater = getattr(manager, "gpu_residency", None)
     if updater is None:
         raise RetireRefused("hot slot retire needs the GPU residency updater")
-    if bool(updater.enabled.item()):
+    if not live and bool(updater.enabled.item()):
         raise RetireRefused("hot slot retire after CUDA graph capture (the residency updater is enabled)")
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         raise RetireRefused("hot slot retire during CUDA graph capture")
-    if service is not None and getattr(service, "_copy_armed", False):
+    if not live and service is not None and getattr(service, "_copy_armed", False):
         raise RetireRefused("hot slot retire after the RAM-miss copy engine armed")
     for layer_id, cache in manager.caches.items():
         if cache.vmm_backing is None:
@@ -123,6 +124,7 @@ def set_hot_capacity(
     free_memory: Optional[Callable[[], int]] = None,
     keep_free: int = 0,
     strict: bool = True,
+    live: bool = False,
 ) -> RetireResult:
     """Set each listed layer's hot capacity to ``keep[layer]`` slots, lower or higher. Lowering evicts the retired
     slots and then releases their memory; raising maps the memory for the new slots first and then adds them FREE
@@ -139,7 +141,7 @@ def set_hot_capacity(
     call, the error is logged, and the result reports the whole change as short, so the launch goes on at the
     configured size."""
     service = _service() if service == "auto" else service
-    check_retire_allowed(manager, service)
+    check_retire_allowed(manager, service, live=live)
     updater = manager.gpu_residency
     _check_unlisted_holders(manager, updater, service, keep)  # before anything changes
     floor = 2 * getattr(updater, "victim_lanes", 0)
@@ -199,7 +201,7 @@ def set_hot_capacity(
             "capacity before it and starting at the configured size",
             error,
         )
-        back = set_hot_capacity(manager, before, service=service)
+        back = set_hot_capacity(manager, before, service=service, live=live)
         return RetireResult(
             back.kept,
             {layer_id: (c, c) for layer_id, c in back.kept.items()},
@@ -226,6 +228,44 @@ def set_hot_capacity(
             short_reason,
         )
     return RetireResult(kept, retired, evicted, freed, short, short_reason)
+
+
+def resize_hot_cache_live(
+    manager,
+    keep: Mapping[int, int],
+    *,
+    service: Any = "auto",
+    free_memory: Optional[Callable[[], int]] = None,
+    keep_free: int = 0,
+) -> RetireResult:
+    """``set_hot_capacity`` while serving: between forwards, with the decode graph captured and the copy engine armed.
+
+    A layer moves only up to the slot count it had at the first live resize, which is the count its graph was captured
+    with. The captured kernels hold that count as a plain number: it marks miss lanes (``scratch_base``) and bounds the
+    scan of ``slot_to_expert``, where a released slot reads -1. Everything else they read is a tensor updated in place.
+
+    The caller must be on the stream that later forwards post on, as for any eager pinned-tier use."""
+    service = _service() if service == "auto" else service
+    check_retire_allowed(manager, service, live=True)
+    captured = getattr(manager, "_captured_hot_slots", None)
+    if captured is None:
+        captured = {layer_id: cache.capacity for layer_id, cache in manager.caches.items()}
+    for layer_id, k in keep.items():
+        if k > captured[layer_id]:
+            raise RetireRefused(f"layer {layer_id}: keep {k} above the {captured[layer_id]} slots its graph captured")
+    manager._captured_hot_slots = captured
+    # A forward in flight may wait on the RAM and copy threads, so the device drains before they pause.
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    if service is not None:
+        service.before_host_use()
+    try:
+        return set_hot_capacity(
+            manager, keep, service=service, free_memory=free_memory, keep_free=keep_free, strict=False, live=True
+        )
+    finally:
+        if service is not None:
+            service.after_host_use()
 
 
 def _evict_tail(cache, updater, urow: int, k: int, c: int) -> List[int]:

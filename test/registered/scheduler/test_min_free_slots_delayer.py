@@ -21,6 +21,13 @@ class TestResolveMinFreeSlots(unittest.TestCase):
         self.assertIsNone(resolve_min_free_slots(None, 7, is_dflash_family=True))
         self.assertIsNone(resolve_min_free_slots(None, 0, is_dflash_family=True))
 
+    def test_one_request_per_prefill_disables_dflash_default(self):
+        self.assertIsNone(
+            resolve_min_free_slots(
+                None, 8, is_dflash_family=True, one_request_per_prefill=True
+            )
+        )
+
     def test_le_one_disables(self):
         # <= 1 can never batch, so it is a no-op.
         self.assertIsNone(resolve_min_free_slots(1, 512))

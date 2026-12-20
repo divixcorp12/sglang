@@ -43,7 +43,8 @@ def test_the_pinned_row_sizes_are_the_served_checkpoints():
 
 def test_prod_serves_the_dspark_mode_with_its_own_settings():
     assert arm_env.PROD_DSPARK is True
-    assert arm_env.prod_env() == arm_env.arm_env({**arm_env.dspark_env(), **arm_env.prod_dspark_env()})
+    multi = {"SGLANG_ENABLE_REQUEST_TURNS": "1", "SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS": "2048000"}
+    assert arm_env.prod_env() == arm_env.arm_env({**arm_env.dspark_env(), **arm_env.prod_dspark_env(), **multi})
     argv = arm_env.ServerArgs.prod().argv()
     assert argv[argv.index("--speculative-algorithm") + 1] == "DSPARK"
 
@@ -100,9 +101,10 @@ def test_prod_prefills_layer_major_under_dspark_and_the_arms_do_not():
     assert int(env.get("SGLANG_EXPERT_STREAM_GPU_DRIP_SLOTS", "0")) == 0
     assert arm_env.dspark_env()["SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS"] == "0"
     assert "SGLANG_ENABLE_LAYER_MAJOR_PREFILL_DSPARK" not in arm_env.dspark_env()
-    # The gate's launch checks production meets: one running request and the DSpark algorithm.
+    # The gate's launch checks production meets: up to 8 requests, taking turns at batch size 1, and the DSpark algorithm.
     argv = arm_env.ServerArgs.prod().argv()
-    assert argv[argv.index("--max-running-requests") + 1] == "1"
+    assert argv[argv.index("--max-running-requests") + 1] == "8"
+    assert argv[argv.index("--cuda-graph-max-bs-decode") + 1] == "1"
     assert argv[argv.index("--speculative-algorithm") + 1] == "DSPARK"
     assert int(env["SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS"]) > arm_env.CHUNKED_PREFILL_SIZE  # above the ring
 
@@ -215,6 +217,40 @@ def test_prod_argv_carries_its_memory_and_the_arms_keep_theirs():
     for k in (*PROD_DSPARK_SETTINGS, "SGLANG_EXPERT_STREAM_CPU_SPLIT"):
         if k not in arm_env.base_env() and k != "SGLANG_EXPERT_STREAM_HOT_GPU_MB":
             assert k not in arm_env.dspark_env(), f"{k} would reach every arm"
+
+
+MULTI_REQUEST_PROBE = """
+import json, arm_env
+print(json.dumps([arm_env.prod_env(), arm_env.ServerArgs.prod().argv(), arm_env.PROD_NODE1_HICACHE_GIB]))
+"""
+
+
+def _prod_recipe(**env):
+    import os
+    import subprocess
+    import sys
+
+    env = {**{k: v for k, v in os.environ.items() if k != "LAUNCH_PROD_MULTI_REQUEST"}, **env}
+    here = os.path.dirname(os.path.abspath(arm_env.__file__))
+    out = subprocess.run([sys.executable, "-c", MULTI_REQUEST_PROBE], cwd=here, env=env, check=True, capture_output=True)
+    return json.loads(out.stdout)
+
+
+def test_production_serves_several_requests_unless_opted_out():
+    one_env, one_argv, one_gib = _prod_recipe(LAUNCH_PROD_MULTI_REQUEST="0")
+    multi_env, multi_argv, multi_gib = _prod_recipe()
+    assert _prod_recipe(LAUNCH_PROD_MULTI_REQUEST="1")[0] == multi_env
+    assert "SGLANG_ENABLE_REQUEST_TURNS" not in one_env and "--swa-prefix-tails" not in one_argv
+    assert one_argv[one_argv.index("--max-running-requests") + 1] == "1"
+    assert {k: v for k, v in multi_env.items() if one_env.get(k) != v} == {
+        "SGLANG_ENABLE_REQUEST_TURNS": "1",
+        "SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS": "2048000",
+    }
+    assert multi_argv[multi_argv.index("--max-running-requests") + 1] == "8"
+    assert multi_argv[multi_argv.index("--swa-prefix-tails") + 1] == "4"
+    # One request per step: the batch-1 decode graph stays.
+    assert multi_argv[multi_argv.index("--cuda-graph-max-bs-decode") + 1] == "1"
+    assert multi_gib > one_gib  # the launch floor counts the larger host pool
 
 
 def test_the_prod_argv_parses_with_its_memory_flags():

@@ -169,7 +169,7 @@ class PoolStats:
         stats.kv_used_tokens = self.full_num_used
 
 
-@dataclass(kw_only=True, slots=True, frozen=True)
+@dataclass(kw_only=True, slots=True)
 class SchedulerPoolStatsObserver:
     tree_cache: BasePrefixCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator

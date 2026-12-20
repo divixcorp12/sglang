@@ -1817,6 +1817,10 @@ class KVCacheConfigurator:
             kv_layout_kwargs = dict(
                 kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
             )
+            max_full = envs.SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS.get()
+            max_full -= max_full % self.pool_page_size
+            if not self.is_draft_worker and max_full > full_max_total_num_tokens:
+                kv_layout_kwargs["reserve_full_size"] = max_full
 
         unified_fp8 = unified_fp8_for_dsv4_pool(
             is_draft_worker=self.is_draft_worker,
@@ -2581,6 +2585,9 @@ class KVCacheConfigurator:
                         kvcache=token_to_kv_pool,
                         need_sort=need_sort,
                         req_to_token_pool=req_to_token_pool,
+                        reserve_size=getattr(
+                            token_to_kv_pool, "reserve_full_size", None
+                        ),
                     )
                 else:
                     if get_memory().enable_hisparse:
@@ -2674,6 +2681,10 @@ class KVCacheConfigurator:
                     # allocator's virtual ids directly. Size its SWA side for that
                     # whole space and use an identity mapping. The trailing -1
                     # sentinel keeps a -1 last_loc mapped to -1.
+                    assert (
+                        getattr(swa_allocator._kvcache, "reserve_full_size", None)
+                        is None
+                    ), "a draft pool sized for every target id cannot follow a resize"
                     n = sizes.full_max_total_num_tokens + self.page_size
                     identity_mapping = torch.arange(
                         n + 1, dtype=torch.int64, device=self.device

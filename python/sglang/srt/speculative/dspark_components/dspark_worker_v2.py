@@ -920,6 +920,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._observers.note_prefill_step()
         return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
+    def advance_layer_major_prefill(self, batch: ScheduleBatch, should_pause) -> bool:
+        """A slice of the target's layer-major pass; ``_forward_prefill`` runs its
+        final forward and injects the hidden states captured on the way."""
+        self._verify_planner.note_non_decode_step()
+        self._observers.note_prefill_step()
+        return self.target_worker.advance_layer_major_prefill(
+            batch, should_pause, capture_hidden_mode=CaptureHiddenMode.FULL
+        )
+
     def _forward_prefill(
         self,
         batch: ScheduleBatch,

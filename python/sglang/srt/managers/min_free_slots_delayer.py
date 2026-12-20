@@ -5,19 +5,21 @@ def resolve_min_free_slots(
     user_value: Optional[int],
     max_running_requests: int,
     is_dflash_family: bool = False,
+    one_request_per_prefill: bool = False,
 ) -> Optional[int]:
     """Resolve the min-free-slots threshold (None = disabled).
 
     An explicit user value always wins, capped by max_running_requests
     (<= 1 disables). When unset, DFlash workloads fall back to the legacy
     formula (preserving the always-on behavior, disabled when
-    max_running_requests < 8); other workloads stay disabled.
+    max_running_requests < 8); other workloads stay disabled, as does a server
+    whose prefills hold one request: waiting would only leave a slot unused.
     """
     max_running_requests = max(0, int(max_running_requests))
     if user_value is not None:
         threshold = min(user_value, max_running_requests)
         return threshold if threshold > 1 else None
-    if is_dflash_family and max_running_requests >= 8:
+    if is_dflash_family and not one_request_per_prefill and max_running_requests >= 8:
         return min(4, max(2, (max_running_requests + 5) // 6))
     return None
 

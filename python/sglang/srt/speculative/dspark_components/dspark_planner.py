@@ -1048,8 +1048,10 @@ def build_sps_cost_table(
     sps_table_path = get_spec().speculative_dspark_sps_table_path
     if sps_table_path:
         return load_sps_table_from_path(sps_table_path)
-    max_batch_tokens = max(
-        1,
-        int(get_schedule().max_running_requests or 1) * verify_num_draft_tokens,
+    requests_per_step = (
+        1
+        if envs.SGLANG_ENABLE_REQUEST_TURNS.get()
+        else int(get_schedule().max_running_requests or 1)
     )
+    max_batch_tokens = max(1, requests_per_step * verify_num_draft_tokens)
     return build_uninitialized_sps_table(max_batch_tokens=max_batch_tokens)

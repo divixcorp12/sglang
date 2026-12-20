@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import EPLB_BALANCEDNESS_WINDOW_SIZES
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.turn_batch import TurnBatch
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.observability.metrics_collector import (
     DPCooperationInfo,
@@ -921,7 +922,12 @@ class SchedulerMetricsReporter:
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
 
         self.num_generated_tokens = 0
-        num_running_reqs = len(batch.reqs)
+        # A step serves one request when requests take turns; report every active one.
+        num_running_reqs = len(
+            self.scheduler.running_batch.reqs
+            if isinstance(self.scheduler.running_batch, TurnBatch)
+            else batch.reqs
+        )
 
         pool_stats = self.scheduler.pool_stats_observer.get_pool_stats()
         token_usage_msg = ", ".join(pool_stats.get_decode_usage_msg_parts()) + ", "

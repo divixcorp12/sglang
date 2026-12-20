@@ -64,6 +64,8 @@ class _Pass(msgspec.Struct):
     ring: torch.Tensor
     tail_by_span: dict
     copy_stream: Any
+    tail_indices: set
+    capture_hidden_mode: Any
     finalized: bool = False
 
 
@@ -145,42 +147,47 @@ class DeepseekV4LayerMajorAdapter:
         tail_indices = {s.index for s in tail_run_spans(spans, window=DSV4_WINDOW, prefix_len=prefix_len)}
         handle = _Pass(schedule_batch=schedule_batch, spans=spans, forward_batches=[], hash_ids=[],
                        extend_full_locs=full, ring=ring, tail_by_span={},
-                       copy_stream=torch.cuda.Stream())
+                       copy_stream=torch.cuda.Stream(), tail_indices=tail_indices,
+                       capture_hidden_mode=forward_batch.capture_hidden_mode)
         try:
-            # Map the whole suffix once, before the per-chunk loop: mapping per span left a begin_pass failure
-            # mid-loop with the kept window mapped two ways (ring slots for processed spans, allocation-time
+            # Map the whole suffix once, before any chunk: mapping per span left a failure between two spans
+            # with the kept window mapped two ways (ring slots for processed spans, allocation-time
             # slots for the rest), so two kept positions could share one ring slot and double-free later.
             # Chunk 0's own suffix positions are mapped like every other chunk; only its PREDECESSOR window
             # (positions before prefix_len, already resident in the prefix's own slots) is never touched here.
             positions = torch.arange(prefix_len, seq_len, device=full.device)
             self.allocator.map_ring_positions(full, positions, ring)
-            for span in spans:
-                # A tail span runs the late layers, where DSpark's aux hiddens are captured (FULL from its worker).
-                fb = self._chunk_forward_batch(
-                    schedule_batch, req, slot, span, last=span is spans[-1],
-                    capture_hidden_mode=forward_batch.capture_hidden_mode if span.index in tail_indices else None,
-                )
-                # Mapping before init_forward_metadata: the tail's swa_out_cache_loc is translated through the
-                # mapping when metadata is built.
-                self.backend.init_forward_metadata(fb)
-                meta = self.backend.forward_metadata
-                meta.layer_major_skip_candidates = span.index not in tail_indices
-                if span.index in tail_indices:
-                    handle.tail_by_span[span.index] = self.backend.tail_forward_metadata
-                store.park(span.index, meta)
-                hash_ids = None
-                if self.model.engram_hasher is not None:
-                    # Every chunk's ids live for the whole pass, at 384 B a token: keep them off the GPU.
-                    hash_ids = self.model.engram_hasher(fb.input_ids, fb).to("cpu")
-                handle.hash_ids.append(hash_ids)
-                embedded = self.model.embed_tokens(fb.input_ids).unsqueeze(1).repeat(1, self.model.hc_mult, 1)
-                store.write("hidden", span.start - prefix_len, embedded.to("cpu"))
-                handle.forward_batches.append(fb)
         except Exception:
-            store.clear_parked()
             self._finalize_ring(handle)
             raise
         return handle
+
+    def _prepare_chunk(self, handle: _Pass, chunk: int, store: StateStore) -> None:
+        """Build a chunk's batch, metadata, engram ids and embeddings. Its first layer does this, not ``begin_pass``:
+        all chunks together take about 50 us a token, and a pass can only pause between chunks."""
+        batch, span = handle.schedule_batch, handle.spans[chunk]
+        is_tail = span.index in handle.tail_indices
+        # A tail span runs the late layers, where DSpark's aux hiddens are captured (FULL from its worker).
+        fb = self._chunk_forward_batch(
+            batch, batch.reqs[0], int(batch.req_pool_indices_cpu[0]), span, last=span is handle.spans[-1],
+            capture_hidden_mode=handle.capture_hidden_mode if is_tail else None,
+        )
+        # begin_pass mapped the suffix before this: the tail's swa_out_cache_loc is translated through the
+        # mapping when metadata is built.
+        self.backend.init_forward_metadata(fb)
+        meta = self.backend.forward_metadata
+        meta.layer_major_skip_candidates = not is_tail
+        if is_tail:
+            handle.tail_by_span[span.index] = self.backend.tail_forward_metadata
+        store.park(span.index, meta)
+        hash_ids = None
+        if self.model.engram_hasher is not None:
+            # Every chunk's ids live for the whole pass, at 384 B a token: keep them off the GPU.
+            hash_ids = self.model.engram_hasher(fb.input_ids, fb).to("cpu")
+        handle.hash_ids.append(hash_ids)
+        embedded = self.model.embed_tokens(fb.input_ids).unsqueeze(1).repeat(1, self.model.hc_mult, 1)
+        store.write("hidden", span.start - int(batch.prefix_lens[0]), embedded.to("cpu"))
+        handle.forward_batches.append(fb)
 
     def _chunk_forward_batch(self, batch, req, slot, span, *, last, capture_hidden_mode=None):
         from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardBatch
@@ -223,6 +230,8 @@ class DeepseekV4LayerMajorAdapter:
         return len(handle.spans)
 
     def run_layer(self, handle: _Pass, layer_id: int, chunk: int, store: StateStore) -> None:
+        if chunk == len(handle.forward_batches):
+            self._prepare_chunk(handle, chunk, store)
         span = handle.spans[chunk]
         fb = handle.forward_batches[chunk]
         offset = span.start - int(handle.schedule_batch.prefix_lens[0])

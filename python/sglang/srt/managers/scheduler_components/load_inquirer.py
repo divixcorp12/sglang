@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@dataclass(kw_only=True, slots=True, frozen=True)
+@dataclass(kw_only=True, slots=True)
 class SchedulerLoadInquirer:
     disaggregation_mode: DisaggregationMode
     server_args: ServerArgs

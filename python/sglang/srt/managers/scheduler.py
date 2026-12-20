@@ -298,6 +298,13 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.layers.moe.hot_cache_loan import HotCacheLoan
+from sglang.srt.managers.context_pool_resizer import (
+    ContextPoolResizer,
+    context_pool_resizing_refusal,
+)
+from sglang.srt.managers.long_prefill import LongPrefill
+from sglang.srt.managers.turn_batch import TurnBatch, request_turns_refusal
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -479,6 +486,12 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+
+    # The layer-major prefill that takes turns with the other requests, until its final forward.
+    long_prefill: Optional[LongPrefill] = None
+
+    # Set when the context pool can grow while serving.
+    context_pool_resizer: Optional[ContextPoolResizer] = None
 
     def __init__(
         self,
@@ -669,6 +682,8 @@ class Scheduler(
         # Init diffusion LLM
         self.init_diffusion_llm()
 
+        self.maybe_init_request_turns()
+
         self.init_metrics_reporter()
         self.scheduler_stage_metrics = self.metrics_reporter.scheduler_stage_metrics
 
@@ -733,6 +748,8 @@ class Scheduler(
         self.init_load_publisher()
 
         self.init_load_inquirer()
+
+        self.maybe_init_context_pool_resizer()
 
         self.init_output_streamer()
 
@@ -1232,6 +1249,7 @@ class Scheduler(
             get_schedule().min_free_slots_delay,
             self.max_running_requests,
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
+            one_request_per_prefill=envs.SGLANG_ENABLE_REQUEST_TURNS.get(),
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
@@ -1355,6 +1373,57 @@ class Scheduler(
         self._engine_paused = False
         self._deferred_input_requests: List = []
 
+    def maybe_init_request_turns(self) -> None:
+        """One request per step: the active requests take turns instead of sharing a batch."""
+        if not envs.SGLANG_ENABLE_REQUEST_TURNS.get():
+            return
+        reason = request_turns_refusal(
+            enable_mixed_chunk=self.is_mixed_chunk,
+            enable_hisparse=self.enable_hisparse,
+            enable_dp_attention=get_parallel().attn_dp_enabled,
+            pp_size=get_parallel().pp_size,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            is_dllm=self.dllm_config is not None,
+            lane_head_path=envs.SGLANG_EXPERT_STREAM_LANE_HEAD_PATH.get(),
+            layer_major_prefill=envs.SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS.get() > 0,
+            tp_size=get_parallel().tp_size,
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        self.running_batch = TurnBatch()
+
+    def maybe_init_context_pool_resizer(self) -> None:
+        """Let the context pool grow while serving, with memory from the expert hot cache."""
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "reserve_full_size", None) is None:
+            return
+        manager = getattr(
+            self.tp_worker.model_runner, "expert_hot_cache_manager", None
+        )
+        reason = context_pool_resizing_refusal(
+            manager=manager,
+            draft_pools=[
+                runner.token_to_kv_pool
+                for runner in (
+                    self.draft_worker._draft_model_runners()
+                    if self.draft_worker is not None
+                    else ()
+                )
+            ],
+            tp_size=get_parallel().tp_size,
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        self.context_pool_resizer = ContextPoolResizer(
+            allocator=self.token_to_kv_pool_allocator,
+            tree_cache=self.tree_cache,
+            loan=HotCacheLoan(manager),
+            step_tokens=envs.SGLANG_DSV41_CONTEXT_POOL_STEP_TOKENS.get(),
+            idle_seconds=envs.SGLANG_DSV41_CONTEXT_POOL_IDLE_SECONDS.get(),
+            expert_stream=self._on_forward_stream,
+        )
+
+
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
@@ -1408,8 +1477,18 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
-    def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+    def _arm_prefill_decode_interval(
+        self,
+        batch: Optional[ScheduleBatch],
+        running_batch: Union[ScheduleBatch, TurnBatch, None] = None,
+    ) -> None:
+        interval = self.prefill_decode_interval
+        if batch is not None and isinstance(running_batch, TurnBatch):
+            # Every answering request gets a step before the next prefill batch,
+            # including the one this batch finishes prefilling.
+            joining = [r for r in batch.reqs if r is not self.chunked_req]
+            interval = max(interval, running_batch.batch_size() + len(joining))
+        if interval == 0 or batch is None:
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
@@ -1421,7 +1500,7 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            self._prefill_decode_interval_remaining = interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -2081,7 +2160,11 @@ class Scheduler(
 
             # Update last_batch
             self.last_batch = batch
-            if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
+            # The check does not count a paused long prefill's pages.
+            if (
+                envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get()
+                and self.long_prefill is None
+            ):
                 self.invariant_checker.self_check_during_busy()
 
     @DynamicGradMode()
@@ -2157,7 +2240,11 @@ class Scheduler(
             # Update last_batch
             self.last_batch = batch
 
-            if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
+            # The check does not count a paused long prefill's pages.
+            if (
+                envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get()
+                and self.long_prefill is None
+            ):
                 self.invariant_checker.self_check_during_busy()
 
     def is_disable_overlap_for_batch(
@@ -3964,7 +4051,9 @@ class Scheduler(
             # DP attention converted to extend is last_batch itself: filtered
             # in place above, nothing to merge.
             if not last_batch.is_empty() and last_batch is not running_batch:
-                if running_batch.is_empty():
+                if running_batch.is_empty() and not isinstance(
+                    running_batch, TurnBatch
+                ):
                     running_batch = last_batch
                 else:
                     # Merge running_batch with prefill batch
@@ -3976,8 +4065,24 @@ class Scheduler(
         running_batch.filter_batch()
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
+        if isinstance(running_batch, TurnBatch) and running_batch.is_empty():
+            # Nobody is left to take the turns a prefill was held back for.
+            self._prefill_decode_interval_remaining = 0
 
-        if self.dllm_config is not None:
+        if self.context_pool_resizer is not None and self._resize_context_pool(
+            running_batch
+        ):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
+        is_long_prefill_step, new_batch = False, None
+        if self.long_prefill is not None:
+            is_long_prefill_step, new_batch = self._run_long_prefill_turn(running_batch)
+            if is_long_prefill_step and new_batch is None:
+                return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
+        if is_long_prefill_step:
+            pass
+        elif self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
         elif self._should_defer_prefill():
             new_batch = None
@@ -3985,6 +4090,15 @@ class Scheduler(
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
+            if (
+                new_batch is not None
+                and isinstance(running_batch, TurnBatch)
+                and new_batch.layer_major_ring_tokens is not None
+            ):
+                self.long_prefill = LongPrefill(
+                    new_batch, envs.SGLANG_LAYER_MAJOR_PREFILL_TURN_SECONDS.get()
+                )
+                return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -4023,7 +4137,7 @@ class Scheduler(
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
-        self._arm_prefill_decode_interval(ret)
+        self._arm_prefill_decode_interval(ret, running_batch)
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
@@ -4034,8 +4148,172 @@ class Scheduler(
             set_schedule_time_batch(ret)
             if self.enable_fpm:
                 ret.fpm_start_time = self._fpm_batch_t0
+        elif self.long_prefill is not None:
+            self.long_prefill.end_others_turn()
+            if running_batch.is_empty() and not self.enable_hicache_storage:
+                # Nothing but the long prefill holds memory, so what did not fit now fits only after it.
+                # (With a storage backend, a request may only be waiting for its prefetch.)
+                self.long_prefill.held.update(r.rid for r in self.waiting_queue)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    @contextmanager
+    def _on_forward_stream(self):
+        """Run target work outside ``run_batch`` on the streams ``run_batch`` gives a forward."""
+        if not self.enable_overlap:
+            yield
+            return
+        with self.forward_stream_ctx:
+            self.forward_stream.wait_stream(self.schedule_stream)
+            yield
+        self._apply_war_barrier()
+
+    def _resize_context_pool(self, running_batch: ScheduleBatch) -> bool:
+        """Resize the context pool if the requests call for it.
+
+        Returns whether the step must end here, so that the last result is
+        processed before the resize.
+        """
+        active = list(running_batch.reqs)
+        if self.chunked_req is not None:
+            active.append(self.chunked_req)
+        if self.long_prefill is not None:
+            active.append(self.long_prefill.req)
+        resizer = self.context_pool_resizer
+        needed = resizer.tokens_needed(
+            active,
+            self.waiting_queue,
+            free_slots=self.max_running_requests - len(active),
+            held=self.long_prefill.held if self.long_prefill is not None else (),
+        )
+        target = resizer.next_size(needed)
+        if target is None:
+            return False
+        if self.enable_overlap and self.result_queue:
+            return True
+        if resizer.resize(target):
+            self._set_context_capacity(resizer.size)
+            # Requests that did not fit may fit now.
+            running_batch.batch_is_full = False
+        return False
+
+    def _set_context_capacity(self, num_tokens: int) -> None:
+        self.max_total_num_tokens = num_tokens
+        self.full_tokens_per_layer = num_tokens
+        for component in (self.pool_stats_observer, self.invariant_checker):
+            component.full_tokens_per_layer = num_tokens
+            component.max_total_num_tokens = num_tokens
+        self.load_inquirer.max_total_num_tokens = num_tokens
+        self.kv_events_publisher.max_total_num_tokens = num_tokens
+        self.emit_metrics_constants()
+
+    def _run_long_prefill_turn(
+        self, running_batch: TurnBatch
+    ) -> Tuple[bool, Optional[ScheduleBatch]]:
+        """Run the long prefill's next slice if it is its turn.
+
+        Returns whether this step was the long prefill's, and its batch once only
+        the pass's final forward is left to launch.
+        """
+        long_prefill = self.long_prefill
+        if long_prefill.req.to_finish is not None:
+            self._cancel_long_prefill()
+            return False, None
+
+        shared = (
+            not running_batch.is_empty()
+            or self.chunked_req is not None
+            or long_prefill.has_startable(self.waiting_queue)
+            or self.grammar_manager.has_waiting_grammars()
+        )
+        if not shared:
+            long_prefill.end_others_turn()
+        elif long_prefill.is_others_turn(
+            owes_steps=self._prefill_decode_interval_remaining > 0
+        ):
+            return False, None
+        if self.enable_overlap and self.result_queue:
+            # Send out the last step's tokens before a slice keeps this thread busy.
+            return True, None
+
+        if shared:
+            deadline = long_prefill.turn_deadline()
+            should_pause = partial(long_prefill.is_past, deadline)
+        else:
+            should_pause = self._poll_input_during_long_prefill
+        self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+        self.forward_ct += 1
+        try:
+            with self._on_forward_stream():
+                done = self.model_worker.advance_layer_major_prefill(
+                    long_prefill.batch, should_pause
+                )
+        except Exception as exc:
+            self.long_prefill = None
+            self._finish_layer_major_batch_after_exception(long_prefill.batch, exc)
+            return True, None
+        self._run_expert_fail_stop_checks()
+        if not done:
+            long_prefill.start_others_turn()
+            return True, None
+        self.long_prefill = None
+        logger.info(
+            f"Long prefill: rid={long_prefill.req.rid} paused "
+            f"{long_prefill.num_pauses} times for other requests"
+        )
+        return True, long_prefill.batch
+
+    def _poll_input_during_long_prefill(self) -> bool:
+        """Take in new messages between two chunks of a long prefill that runs alone.
+
+        Returns whether one of them needs the pass to stop.
+        """
+        with (
+            self.device_module.stream(self.schedule_stream)
+            if self.enable_overlap
+            else nullcontext()
+        ):
+            self.ingest_requests(stop_at_pause=True)
+        return (
+            self.gracefully_exit
+            or len(self._deferred_input_requests) > 0
+            or self.long_prefill.req.to_finish is not None
+            or self.long_prefill.has_startable(self.waiting_queue)
+            or self.grammar_manager.has_waiting_grammars()
+        )
+
+    def _cancel_long_prefill(self) -> None:
+        """Drop an aborted long prefill: no further forward runs for it."""
+        long_prefill, self.long_prefill = self.long_prefill, None
+        req = long_prefill.req
+        with self._on_forward_stream():
+            self.tp_worker.abandon_layer_major_prefill()
+        reason, req.to_finish = req.to_finish, None
+        req.finished_reason = reason
+        self._release_aborted_request(req)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        long_prefill.batch.reqs = []
+        # A client abort leaves the message to the tokenizer.
+        finished_reason = reason.to_json() if reason.status_code is not None else None
+        self.ipc_channels.send_to_tokenizer.send_output(
+            _make_abort_req(req, finished_reason=finished_reason), req
+        )
+        logger.info(f"Long prefill aborted: rid={req.rid}")
+
+    def _is_held_by_long_prefill(self, req: Req) -> bool:
+        """Whether a queued request needs a layer-major pass of its own; one runs at a time.
+
+        Call after ``init_next_round_input``. The answer holds until the pass is over.
+        """
+        if req.host_hit_length > 0 or not self.layer_major_gate.admits(
+            extend_len=len(req.full_untruncated_fill_ids) - req.prefix_len,
+            wants_prompt_logprobs=req.return_logprob
+            and req.logprob_start_len < len(req.origin_input_ids) - 1,
+            wants_hidden_states=req.return_hidden_states,
+        ):
+            return False
+        self.long_prefill.held.add(req.rid)
+        return True
 
     def get_num_allocatable_reqs(
         self,
@@ -4045,6 +4323,8 @@ class Scheduler(
         num_held_rows: int = 0,
     ) -> int:
         pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
+        if self.long_prefill is not None:
+            pp_budget -= 1
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members.
@@ -4179,7 +4459,11 @@ class Scheduler(
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
-            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_max_requests=(
+                1
+                if isinstance(running_batch, TurnBatch)
+                else get_schedule().prefill_max_requests
+            ),
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
@@ -4187,6 +4471,8 @@ class Scheduler(
             layer_major_gate=self.layer_major_gate,
             layer_major_ring_tokens=self.layer_major_ring_tokens,
         )
+        if self.long_prefill is not None:
+            adder.reserve_for_active_request(self.long_prefill.req)
 
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
@@ -4222,6 +4508,8 @@ class Scheduler(
             if adder.budget_state() == AddReqResult.OTHER:
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                continue
+            if self.long_prefill is not None and req.rid in self.long_prefill.held:
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -4273,6 +4561,8 @@ class Scheduler(
                     req.host_hit_is_storage = False
 
             req.init_next_round_input(self.tree_cache)
+            if self.long_prefill is not None and self._is_held_by_long_prefill(req):
+                continue
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
@@ -4562,6 +4852,9 @@ class Scheduler(
 
         if batch.is_empty():
             return batch
+
+        if isinstance(batch, TurnBatch):
+            batch = batch.take_turn()
 
         # Update batch tensors
         batch.prepare_for_decode()
@@ -5410,6 +5703,7 @@ class Scheduler(
         idle = (
             self.running_batch.is_empty()
             and self.chunked_req is None
+            and self.long_prefill is None
             and not self.dllm_manager.any_staging_reqs()
             and (self.last_batch is None or self.last_batch.is_empty())
             and (not self.enable_overlap or len(self.result_queue) == 0)
@@ -5686,6 +5980,8 @@ class Scheduler(
             inflight_batches = [self.running_batch, self.last_batch]
         else:
             inflight_batches = [*self.running_mbs, *self.mbs]
+        if self.long_prefill is not None:
+            inflight_batches.append(self.long_prefill.batch)
         if self.enable_continuous_input_polling and self.result_queue:
             # Polling can run intake before the newest queued batch becomes last_batch.
             inflight_batches.extend(batch for batch, _ in self.result_queue)
@@ -5885,6 +6181,12 @@ class Scheduler(
             and self.disaggregation_mode != DisaggregationMode.PREFILL
         ):
             retract_reqs.append(self.chunked_req)
+
+        if self.long_prefill is not None:
+            with self._on_forward_stream():
+                self.tp_worker.abandon_layer_major_prefill()
+            retract_reqs.append(self.long_prefill.req)
+            self.long_prefill = None
 
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             # Transferred requests wait for a slot holding their row and KV;

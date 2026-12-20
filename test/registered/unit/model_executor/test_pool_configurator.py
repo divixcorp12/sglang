@@ -801,6 +801,30 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertEqual(config.swa_max_total_num_tokens, 76)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
+    def test_swa_request_cap_holds_a_paused_long_prompts_ring(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+
+        _publish_config(
+            self,
+            page_size=4,
+            chunked_prefill_size=16,
+            max_running_requests=2,
+            disable_overlap_schedule=False,
+        )
+
+        def cap(turns, min_tokens):
+            with (
+                envs.SGLANG_ENABLE_REQUEST_TURNS.override(turns),
+                envs.SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS.override(min_tokens),
+            ):
+                return compute_swa_request_cap(page_size=4, window=8, attn_dp_size=1)
+
+        one_at_a_time = cap(False, 64)
+        self.assertEqual(cap(True, 0), one_at_a_time)
+        # One chunk(16) and a page(4) at each end.
+        self.assertEqual(cap(True, 64), one_at_a_time + 24)
+
     def test_swa_request_cap_disagg_decode_pre_alloc(self):
         # decode adds disaggregation_decode_extra_slots in-transfer slots to the
         # request count (num_reserved_decode_tokens is a full-pool concern, not SWA).

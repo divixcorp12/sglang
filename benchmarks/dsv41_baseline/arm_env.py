@@ -103,6 +103,17 @@ MAX_PREFILL_TOKENS = 16384
 # skips the path under test. Sequential driver, one turn at a time (team ruling).
 MAX_RUNNING_REQUESTS = 1
 
+# Production with several active requests (spec F217): they take turns, one request per step, so the batch-1 decode graph
+# stays. On since the owner approved the switch (2026-12-20); LAUNCH_PROD_MULTI_REQUEST=0 launches the one-request server.
+PROD_MULTI_REQUEST = os.environ.get("LAUNCH_PROD_MULTI_REQUEST", "1") != "0"
+PROD_MULTI_REQUEST_ACTIVE = 8
+# The context pool rests at PROD_DSPARK_MAX_TOTAL_TOKENS and grows to this with memory from the expert hot cache.
+PROD_MULTI_REQUEST_POOL_MAX_TOKENS = 2_048_000
+# One request's default. The default for 8 (32 tails) makes the window pool 34,816 tokens against 11,264, ~565 MB more
+# before the pinned context pool is sized, where launches had 531-569 MB to spare: KvPinMissed on many of them. With 4 it
+# is at most 24,064 tokens, ~307 MB more.
+PROD_MULTI_REQUEST_SWA_TAILS = 4
+
 MAX_TOKENS = 128
 
 # Core layout of 2026-10-21, for divix01's 2x Xeon Platinum 8280 (28 physical cores per socket, SMT 2, 112 CPUs, ~160 GB
@@ -184,7 +195,7 @@ HEALTH_TIMEOUT_S = 900  # /health runs a real generation; slow cold. Never short
 DSPARK_HEALTH_TIMEOUT_S = 2700
 
 # Production serves the base recipe unchanged on all interfaces; launch_prod.sh is its only launcher.
-PROD_PORT = 7867
+PROD_PORT = int(os.environ.get("LAUNCH_PROD_PORT", "7867"))  # another port keeps clients out of a test window
 PROD_HOST = "0.0.0.0"
 
 # DSpark with both CPU-expert clients (plan 2026-10-06-dsv41-dspark-both-cpu-experts). Production serves it only once
@@ -347,7 +358,9 @@ PROD_DSPARK_PINNED_FULL_LAYERS = ",".join(str(layer) for layer in range(PROD_PIN
 # 81.11 + (94,450 - 49,152 MiB = 44.24) = 125.35 GiB. Every served -mem arm started with node 0 at 75.4 GiB free or more,
 # against production's old 59,656 MiB node-0 share; below the warn level the start only warns, and the level rises with
 # the node-0 share (+33.98 GiB: 108.98). The wait is bounded so a refusal comes in minutes.
-PROD_NODE1_HICACHE_GIB = 13.61
+# With several active requests the window's host pool follows its device pool: 94 pages x ratio 14 = 1,316 against 616, at
+# 43 layers x 149,760 bytes a page, 4.20 GiB more.
+PROD_NODE1_HICACHE_GIB = 17.81 if PROD_MULTI_REQUEST else 13.61
 PROD_NODE1_MARGIN_GIB = 1.0
 ARM_A_NODE1_PINNED_MB = 49152
 PROD_NODE1_PINNED_EXTRA_GIB = round((PROD_DSPARK_PINNED_NODE_MB - ARM_A_NODE1_PINNED_MB) / 1024, 2)
@@ -563,7 +576,13 @@ def check_prod_assets(head: str = PROD_RAM_PREFETCH_LEARNED_HEAD,
 def prod_env() -> dict[str, str]:
     """Production's env: the base recipe, with the DSpark mode and production's DSpark settings once PROD_DSPARK is
     set."""
-    return arm_env({**dspark_env(), **prod_dspark_env()}) if PROD_DSPARK else base_env()
+    if not PROD_DSPARK:
+        return base_env()
+    multi = {
+        "SGLANG_ENABLE_REQUEST_TURNS": "1",
+        "SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS": str(PROD_MULTI_REQUEST_POOL_MAX_TOKENS),
+    }
+    return arm_env({**dspark_env(), **prod_dspark_env(), **(multi if PROD_MULTI_REQUEST else {})})
 
 
 def node_of_cpu(cpu: int) -> int:
@@ -612,6 +631,8 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
     # The confidence cut's STS file; production passes none (T=1), the arms append theirs through
     # both_cpu_ab.ARM_SPEC_FLAGS.
     dspark_sts_path: str | None = None
+    max_running_requests: int = MAX_RUNNING_REQUESTS
+    swa_prefix_tails: int | None = None
 
     @classmethod
     def prod(cls) -> "ServerArgs":
@@ -626,6 +647,8 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             max_total_tokens=PROD_DSPARK_MAX_TOTAL_TOKENS,
             drop_cache_after_load=True,
             decode_warmup=True,
+            max_running_requests=PROD_MULTI_REQUEST_ACTIVE if PROD_MULTI_REQUEST else MAX_RUNNING_REQUESTS,
+            swa_prefix_tails=PROD_MULTI_REQUEST_SWA_TAILS if PROD_MULTI_REQUEST else None,
         )
 
     def argv(self, *, python: str = PYTHON) -> list[str]:
@@ -649,7 +672,7 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             "--max-prefill-tokens",
             str(MAX_PREFILL_TOKENS),
             "--max-running-requests",
-            str(MAX_RUNNING_REQUESTS),
+            str(self.max_running_requests),
             "--cuda-graph-backend-decode",
             "breakable",
             "--cuda-graph-bs-decode",
@@ -698,6 +721,8 @@ class ServerArgs(msgspec.Struct, frozen=True, kw_only=True):
             argv += list(DSPARK_ARGV)
         if self.max_total_tokens is not None:
             argv += ["--max-total-tokens", str(self.max_total_tokens)]
+        if self.swa_prefix_tails is not None:
+            argv += ["--swa-prefix-tails", str(self.swa_prefix_tails)]
         if self.drop_cache_after_load:
             argv += ["--weight-loader-drop-cache-after-load"]
         if self.dspark_sts_path is not None:

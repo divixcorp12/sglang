@@ -14,7 +14,7 @@ separate region at the end of each page.
 import logging
 import math
 from functools import lru_cache
-from typing import FrozenSet, Optional, Tuple
+from typing import Callable, FrozenSet, Optional, Tuple
 
 import torch
 import triton
@@ -401,6 +401,7 @@ def flash_mla_with_kvcache_sm120(**kwargs):
 #   [data: 64 * 576 bytes] [scale: 64 * 8 bytes] [padding to 37440]
 _PBS_SRC = 256  # SGLang physical page size
 _PBS_DST = 64  # FlashInfer page_block_size
+_EXTRA_TAG = ":extra"
 _NOPE_ROPE_STRIDE = 576  # bytes per token for nope+rope
 _SCALE_STRIDE = 8  # bytes per token for scale (7 + 1 pad)
 _BYTES_PER_DST_PAGE = (
@@ -512,8 +513,26 @@ def _extra_kv_to_64(
         # unsplit, matching the pre-124f0db954 behaviour.
         return extra_kv_u8
     return _split_kv_pages_to_64(
-        extra_kv_u8, src_pbs, touched_indices=extra_idx, tag=":extra"
+        extra_kv_u8, src_pbs, touched_indices=extra_idx, tag=_EXTRA_TAG
     )
+
+
+def _split_buffer_key(tag: str, device: torch.device) -> str:
+    return f"flash_mla_sm120_split{tag}:{device}"
+
+
+def use_extra_split_rows(
+    page_size: int, add_rows: Callable[[int, int], torch.Tensor]
+) -> None:
+    """Keep the extra KV pool's split copy in rows of the caller's, for a pool that reserves more pages than it backs:
+    allocated here, the copy would take memory for every reserved page. ``page_size`` is the pool's largest, in tokens;
+    ``add_rows(rows per page, row bytes)`` returns one row per 64 tokens of each reserved page."""
+    from sglang.srt.runtime_context import get_resources
+
+    rows = add_rows(page_size // _PBS_DST, _BYTES_PER_DST_PAGE_PADDED)
+    get_resources().buffers[_split_buffer_key(_EXTRA_TAG, rows.device)] = rows
+
+
 
 
 def _split_kv_pages_to_64(
@@ -545,7 +564,7 @@ def _split_kv_pages_to_64(
     dev = kv_u8.device
     buffers = get_resources().buffers
     # ``tag`` keeps separate persistent buffers per source pool (main vs extra).
-    key = f"flash_mla_sm120_split{tag}:{dev}"
+    key = _split_buffer_key(tag, dev)
     buf = buffers.get(key)
     if buf is None or buf.shape[0] < num_dst_pages:
         # The first allocation can happen under inference mode (autotune), but
