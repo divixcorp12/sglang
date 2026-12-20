@@ -407,7 +407,7 @@ def quality(server: Server, args) -> dict:
     idle = compare([follow(server.generate, text, ids) for text, (ids, _) in zip(texts, wanted)])
     server.call(server.shared_recall("prime"), 1).join()
     log_start = Path(args.log).stat().st_size if args.log else 0
-    long, done, sizes = server.call(server.prompt(128_000, "Summarize:"), 16), threading.Event(), set()
+    long, done, sizes = server.call(server.prompt(LONG_PROMPTS[-1], "Summarize:"), 16), threading.Event(), set()
 
     def churn():
         while not done.is_set():
