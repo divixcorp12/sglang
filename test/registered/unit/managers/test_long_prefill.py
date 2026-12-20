@@ -28,6 +28,9 @@ class _Req:
         self.to_finish = None
         self.finished_reason = None
         self.beam_group = None
+        self.session = None
+        self.cache_request_handle = None
+        self.release_mm_inputs_on_abort = Mock()
         self.extend_end, self.prefix_len = 1, 0
 
     def finished(self):
@@ -74,7 +77,7 @@ class _Worker:
         self.chunks = chunks
         self.on_chunk = {}
         self.abandoned = 0
-        self.fail_at = None
+        self.fail_at: int | None = None
 
     def advance_layer_major_prefill(self, batch, should_pause):
         while self.chunks:
@@ -187,9 +190,7 @@ class TestLongPrefillTurns(CustomTestCase):
     def test_alone_the_pass_never_pauses(self):
         self.start(chunks=20)
         self.s.waiting_queue = [self.long]
-        self.assertEqual(
-            self.run_steps(4), ["L"] * 20 + ["P:long", "D:long", "D:long"][:2]
-        )
+        self.assertEqual(self.run_steps(3), ["L"] * 20 + ["P:long", "D:long"])
         self.assertIsNone(self.s.long_prefill)
 
     def test_equal_turns_with_an_answering_request(self):
@@ -216,8 +217,8 @@ class TestLongPrefillTurns(CustomTestCase):
         worker = self.start(chunks=10)
         worker.on_chunk[7] = lambda: self.s.waiting_queue.append(_Req("long2"))
         self.s.waiting_queue = [self.long]
-        self.run_steps(6)
-        self.assertEqual(self.log[:11], ["L"] * 10 + ["P:long"])
+        self.run_steps(4)
+        self.assertEqual(self.log, ["L"] * 10 + ["P:long"])
         self.assertEqual([r.rid for r in self.s.waiting_queue], ["long2"])
         worker.chunks = 2
         self.run_steps(6)
