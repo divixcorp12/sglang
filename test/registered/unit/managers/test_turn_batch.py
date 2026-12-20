@@ -73,6 +73,24 @@ class _OneReqBatch:
         self.prepared += 1
 
 
+class TestWarmupShape(CustomTestCase):
+    def test_warmup_forward_holds_one_request_under_turns(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+
+        runner = object.__new__(EagerRunner)
+        runner.model_runner = Mock()
+        runner.model_runner.decode_num_tokens_per_req.return_value = 6
+        runner._eager_max_bs = 8
+        runner._alloc_dummy_decode_buffers = Mock()
+        for turns, bs in ((True, 1), (False, 8)):
+            with envs.SGLANG_ENABLE_REQUEST_TURNS.override(turns):
+                self.assertEqual(runner._autotune_buffers()[1], bs)
+            runner._alloc_dummy_decode_buffers.assert_called_with(bs, num_tokens_per_req=6)
+
+
+
+
 def _pool(free=100):
     return SimpleNamespace(free=free, released=[])
 
