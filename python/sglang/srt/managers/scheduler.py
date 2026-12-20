@@ -298,6 +298,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.turn_batch import TurnBatch, request_turns_refusal
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -668,6 +669,8 @@ class Scheduler(
 
         # Init diffusion LLM
         self.init_diffusion_llm()
+
+        self.maybe_init_request_turns()
 
         self.init_metrics_reporter()
         self.scheduler_stage_metrics = self.metrics_reporter.scheduler_stage_metrics
@@ -1355,6 +1358,23 @@ class Scheduler(
         self._engine_paused = False
         self._deferred_input_requests: List = []
 
+    def maybe_init_request_turns(self) -> None:
+        """One request per step: the active requests take turns instead of sharing a batch."""
+        if not envs.SGLANG_ENABLE_REQUEST_TURNS.get():
+            return
+        reason = request_turns_refusal(
+            enable_mixed_chunk=self.is_mixed_chunk,
+            enable_hisparse=self.enable_hisparse,
+            enable_dp_attention=get_parallel().attn_dp_enabled,
+            pp_size=get_parallel().pp_size,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            is_dllm=self.dllm_config is not None,
+            lane_head_path=envs.SGLANG_EXPERT_STREAM_LANE_HEAD_PATH.get(),
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        self.running_batch = TurnBatch()
+
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
@@ -1408,8 +1428,18 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
-    def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+    def _arm_prefill_decode_interval(
+        self,
+        batch: Optional[ScheduleBatch],
+        running_batch: Union[ScheduleBatch, TurnBatch, None] = None,
+    ) -> None:
+        interval = self.prefill_decode_interval
+        if batch is not None and isinstance(running_batch, TurnBatch):
+            # Every answering request gets a step before the next prefill batch,
+            # including the one this batch finishes prefilling.
+            joining = [r for r in batch.reqs if r is not self.chunked_req]
+            interval = max(interval, running_batch.batch_size() + len(joining))
+        if interval == 0 or batch is None:
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
@@ -1421,7 +1451,7 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            self._prefill_decode_interval_remaining = interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -3964,7 +3994,9 @@ class Scheduler(
             # DP attention converted to extend is last_batch itself: filtered
             # in place above, nothing to merge.
             if not last_batch.is_empty() and last_batch is not running_batch:
-                if running_batch.is_empty():
+                if running_batch.is_empty() and not isinstance(
+                    running_batch, TurnBatch
+                ):
                     running_batch = last_batch
                 else:
                     # Merge running_batch with prefill batch
@@ -3976,6 +4008,9 @@ class Scheduler(
         running_batch.filter_batch()
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
+        if isinstance(running_batch, TurnBatch) and running_batch.is_empty():
+            # Nobody is left to take the turns a prefill was held back for.
+            self._prefill_decode_interval_remaining = 0
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
@@ -4023,7 +4058,7 @@ class Scheduler(
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
-        self._arm_prefill_decode_interval(ret)
+        self._arm_prefill_decode_interval(ret, running_batch)
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
@@ -4179,7 +4214,11 @@ class Scheduler(
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
-            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_max_requests=(
+                1
+                if isinstance(running_batch, TurnBatch)
+                else get_schedule().prefill_max_requests
+            ),
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
@@ -4562,6 +4601,9 @@ class Scheduler(
 
         if batch.is_empty():
             return batch
+
+        if isinstance(batch, TurnBatch):
+            batch = batch.take_turn()
 
         # Update batch tensors
         batch.prepare_for_decode()

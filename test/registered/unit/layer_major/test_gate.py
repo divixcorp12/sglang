@@ -40,6 +40,8 @@ class TestGate(unittest.TestCase):
                   enable_two_batch_overlap=False)
         self.assertIsNone(launch_refusal(**ok))
         self.assertIn("max-running-requests", launch_refusal(**{**ok, "max_running_requests": 2}))
+        with envs.SGLANG_ENABLE_REQUEST_TURNS.override(True):
+            self.assertIsNone(launch_refusal(**{**ok, "max_running_requests": 8}))
         self.assertIn("speculative", launch_refusal(**{**ok, "speculative_algorithm": "EAGLE"}))
         self.assertIn("DP attention", launch_refusal(**{**ok, "enable_dp_attention": True}))
         self.assertIn("context parallelism", launch_refusal(**{**ok, "attn_cp_size": 2}))
