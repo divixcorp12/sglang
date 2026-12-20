@@ -4149,8 +4149,9 @@ class Scheduler(
                 ret.fpm_start_time = self._fpm_batch_t0
         elif self.long_prefill is not None:
             self.long_prefill.end_others_turn()
-            if running_batch.is_empty():
+            if running_batch.is_empty() and not self.enable_hicache_storage:
                 # Nothing but the long prefill holds memory, so what did not fit now fits only after it.
+                # (With a storage backend, a request may only be waiting for its prefetch.)
                 self.long_prefill.held.update(r.rid for r in self.waiting_queue)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
@@ -4312,7 +4313,6 @@ class Scheduler(
             return False
         self.long_prefill.held.add(req.rid)
         return True
-
 
     def get_num_allocatable_reqs(
         self,

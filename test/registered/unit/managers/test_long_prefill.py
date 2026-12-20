@@ -110,6 +110,7 @@ class TestLongPrefillTurns(CustomTestCase):
         s.enable_fpm = False
         s.enable_overlap = False
         s.enable_hisparse = False
+        s.enable_hicache_storage = False
         s.require_mlp_sync = False
         s.dllm_config = None
         s.chunked_req = None
@@ -230,6 +231,16 @@ class TestLongPrefillTurns(CustomTestCase):
         self.s.waiting_queue = [self.long, _Req("b")]
         self.run_steps(8)
         self.assertEqual(self.log[:11], ["L"] * 10 + ["P:long"])
+
+    def test_a_prompt_waiting_for_its_storage_prefetch_is_not_put_off_until_the_end(self):
+        worker = self.start(chunks=20)
+        self.s.enable_hicache_storage = True
+        self.blocked = {"b"}
+        worker.on_chunk[10] = lambda: self.blocked.clear()
+        self.s.waiting_queue = [self.long, _Req("b")]
+        self.run_steps(12)
+        self.assertIn("P:b", self.log)
+        self.assertIn("L", self.log[self.log.index("P:b") :])
 
     def test_abort_while_paused_frees_the_request_and_the_next_long_prompt_runs(self):
         from sglang.srt.managers import scheduler as scheduler_mod

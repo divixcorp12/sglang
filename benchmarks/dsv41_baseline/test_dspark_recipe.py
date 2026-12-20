@@ -217,6 +217,39 @@ def test_prod_argv_carries_its_memory_and_the_arms_keep_theirs():
             assert k not in arm_env.dspark_env(), f"{k} would reach every arm"
 
 
+MULTI_REQUEST_PROBE = """
+import json, arm_env
+print(json.dumps([arm_env.prod_env(), arm_env.ServerArgs.prod().argv(), arm_env.PROD_NODE1_HICACHE_GIB]))
+"""
+
+
+def _prod_recipe(**env):
+    import os
+    import subprocess
+    import sys
+
+    env = {**{k: v for k, v in os.environ.items() if k != "LAUNCH_PROD_MULTI_REQUEST"}, **env}
+    here = os.path.dirname(os.path.abspath(arm_env.__file__))
+    out = subprocess.run([sys.executable, "-c", MULTI_REQUEST_PROBE], cwd=here, env=env, check=True, capture_output=True)
+    return json.loads(out.stdout)
+
+
+def test_several_active_requests_are_a_test_windows_opt_in():
+    one_env, one_argv, one_gib = _prod_recipe()
+    multi_env, multi_argv, multi_gib = _prod_recipe(LAUNCH_PROD_MULTI_REQUEST="1")
+    assert "SGLANG_ENABLE_REQUEST_TURNS" not in one_env and "--swa-prefix-tails" not in one_argv
+    assert one_argv[one_argv.index("--max-running-requests") + 1] == "1"
+    assert {k: v for k, v in multi_env.items() if one_env.get(k) != v} == {
+        "SGLANG_ENABLE_REQUEST_TURNS": "1",
+        "SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS": "2048000",
+    }
+    assert multi_argv[multi_argv.index("--max-running-requests") + 1] == "8"
+    assert multi_argv[multi_argv.index("--swa-prefix-tails") + 1] == "4"
+    # One request per step: the batch-1 decode graph stays.
+    assert multi_argv[multi_argv.index("--cuda-graph-max-bs-decode") + 1] == "1"
+    assert multi_gib > one_gib  # the launch floor counts the larger host pool
+
+
 def test_the_prod_argv_parses_with_its_memory_flags():
     from sglang.srt.server_args import ServerArgs
 
