@@ -150,7 +150,8 @@ class _ResizerCase(CustomTestCase):
 class TestLoan(CustomTestCase):
     def test_release_takes_from_the_fullest_layers_and_respects_the_floor(self):
         released = lambda layer, keep: ({0: 10, 1: 8}[layer] - keep) * 4
-        self.assertEqual(plan_release({0: 10, 1: 8}, 9, 2, released), {0: 8, 1: 7})
+        self.assertEqual(plan_release({0: 10, 1: 8}, 9, 2, released), {0: 7, 1: 8})
+        self.assertEqual(plan_release({0: 10, 1: 8}, 16, 2, released), {0: 7, 1: 7})
         self.assertIsNone(plan_release({0: 10, 1: 8}, 1000, 2, released))
 
     def test_release_counts_whole_granules(self):
