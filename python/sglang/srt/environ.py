@@ -2070,6 +2070,10 @@ class Envs:
     # DeepSeek-V4.1 context pool: the most full tokens it may grow to while serving. Only the startup size takes GPU
     # memory; the rest is reserved address space. 0 keeps the pool at its startup size.
     SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS = EnvInt(0)
+    # The pool grows by this many tokens at a time, with memory from the expert hot cache, and returns to its startup
+    # size once it has not needed the rest for this many seconds.
+    SGLANG_DSV41_CONTEXT_POOL_STEP_TOKENS = EnvInt(102400)
+    SGLANG_DSV41_CONTEXT_POOL_IDLE_SECONDS = EnvFloat(30.0)
     # unified_kv only: split the pool into an fp8 nope pool plus a parallel
     # bf16 rope pool, 640 B/token instead of 1024. The unified pool takes no
     # dtype, so --kv-cache-dtype has no effect there and this switch is the

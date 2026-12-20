@@ -1649,6 +1649,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.c128_kv_pool = self.kv_pools.get(128)
         self.c4_indexer_kv_pool = self.index_pools.get(4)
 
+    def bytes_to_back_full(self, full_size: int) -> int:
+        """Device memory ``resize_full(full_size)`` would map; 0 when shrinking."""
+        assert self.full_rows is not None, "this context pool has a fixed size"
+        return self.full_rows.bytes_to_back(full_size // self.page_size + 1)
+
+
     def resize_full(self, full_size: int) -> int:
         """Back exactly ``full_size`` full tokens; return the device bytes added (negative when freed). Addresses stay
         put. ``SWATokenToKVPoolAllocator.resize_full`` is the caller: it keeps the page ids in step."""

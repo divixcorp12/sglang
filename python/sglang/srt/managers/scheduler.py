@@ -298,6 +298,11 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.layers.moe.hot_cache_loan import HotCacheLoan
+from sglang.srt.managers.context_pool_resizer import (
+    ContextPoolResizer,
+    context_pool_resizing_refusal,
+)
 from sglang.srt.managers.long_prefill import LongPrefill
 from sglang.srt.managers.turn_batch import TurnBatch, request_turns_refusal
 from sglang.srt.managers.utils import (
@@ -484,6 +489,9 @@ class Scheduler(
 
     # The layer-major prefill that takes turns with the other requests, until its final forward.
     long_prefill: Optional[LongPrefill] = None
+
+    # Set when the context pool can grow while serving.
+    context_pool_resizer: Optional[ContextPoolResizer] = None
 
     def __init__(
         self,
@@ -740,6 +748,8 @@ class Scheduler(
         self.init_load_publisher()
 
         self.init_load_inquirer()
+
+        self.maybe_init_context_pool_resizer()
 
         self.init_output_streamer()
 
@@ -1380,6 +1390,38 @@ class Scheduler(
         if reason is not None:
             raise ValueError(reason)
         self.running_batch = TurnBatch()
+
+    def maybe_init_context_pool_resizer(self) -> None:
+        """Let the context pool grow while serving, with memory from the expert hot cache."""
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if getattr(pool, "reserve_full_size", None) is None:
+            return
+        manager = getattr(
+            self.tp_worker.model_runner, "expert_hot_cache_manager", None
+        )
+        reason = context_pool_resizing_refusal(
+            manager=manager,
+            draft_pools=[
+                runner.token_to_kv_pool
+                for runner in (
+                    self.draft_worker._draft_model_runners()
+                    if self.draft_worker is not None
+                    else ()
+                )
+            ],
+            tp_size=get_parallel().tp_size,
+        )
+        if reason is not None:
+            raise ValueError(reason)
+        self.context_pool_resizer = ContextPoolResizer(
+            allocator=self.token_to_kv_pool_allocator,
+            tree_cache=self.tree_cache,
+            loan=HotCacheLoan(manager),
+            step_tokens=envs.SGLANG_DSV41_CONTEXT_POOL_STEP_TOKENS.get(),
+            idle_seconds=envs.SGLANG_DSV41_CONTEXT_POOL_IDLE_SECONDS.get(),
+            expert_stream=self._on_forward_stream,
+        )
+
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -4026,6 +4068,11 @@ class Scheduler(
             # Nobody is left to take the turns a prefill was held back for.
             self._prefill_decode_interval_remaining = 0
 
+        if self.context_pool_resizer is not None and self._resize_context_pool(
+            running_batch
+        ):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
         is_long_prefill_step, new_batch = False, None
         if self.long_prefill is not None:
             is_long_prefill_step, new_batch = self._run_long_prefill_turn(running_batch)
@@ -4109,8 +4156,8 @@ class Scheduler(
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
     @contextmanager
-    def _long_prefill_forward(self):
-        """The streams of a long-prefill slice, as ``run_batch`` orders them for a forward."""
+    def _on_forward_stream(self):
+        """Run target work outside ``run_batch`` on the streams ``run_batch`` gives a forward."""
         if not self.enable_overlap:
             yield
             return
@@ -4118,6 +4165,45 @@ class Scheduler(
             self.forward_stream.wait_stream(self.schedule_stream)
             yield
         self._apply_war_barrier()
+
+    def _resize_context_pool(self, running_batch: ScheduleBatch) -> bool:
+        """Resize the context pool if the requests call for it.
+
+        Returns whether the step must end here, so that the last result is
+        processed before the resize.
+        """
+        active = list(running_batch.reqs)
+        if self.chunked_req is not None:
+            active.append(self.chunked_req)
+        if self.long_prefill is not None:
+            active.append(self.long_prefill.req)
+        resizer = self.context_pool_resizer
+        needed = resizer.tokens_needed(
+            active,
+            self.waiting_queue,
+            free_slots=self.max_running_requests - len(active),
+            held=self.long_prefill.held if self.long_prefill is not None else (),
+        )
+        target = resizer.next_size(needed)
+        if target is None:
+            return False
+        if self.enable_overlap and self.result_queue:
+            return True
+        if resizer.resize(target):
+            self._set_context_capacity(resizer.size)
+            # Requests that did not fit may fit now.
+            running_batch.batch_is_full = False
+        return False
+
+    def _set_context_capacity(self, num_tokens: int) -> None:
+        self.max_total_num_tokens = num_tokens
+        self.full_tokens_per_layer = num_tokens
+        for component in (self.pool_stats_observer, self.invariant_checker):
+            component.full_tokens_per_layer = num_tokens
+            component.max_total_num_tokens = num_tokens
+        self.load_inquirer.max_total_num_tokens = num_tokens
+        self.kv_events_publisher.max_total_num_tokens = num_tokens
+        self.emit_metrics_constants()
 
     def _run_long_prefill_turn(
         self, running_batch: TurnBatch
@@ -4156,7 +4242,7 @@ class Scheduler(
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         try:
-            with self._long_prefill_forward():
+            with self._on_forward_stream():
                 done = self.model_worker.advance_layer_major_prefill(
                     long_prefill.batch, should_pause
                 )
@@ -4198,7 +4284,7 @@ class Scheduler(
         """Drop an aborted long prefill: no further forward runs for it."""
         long_prefill, self.long_prefill = self.long_prefill, None
         req = long_prefill.req
-        with self._long_prefill_forward():
+        with self._on_forward_stream():
             self.tp_worker.abandon_layer_major_prefill()
         reason, req.to_finish = req.to_finish, None
         req.finished_reason = reason
@@ -6096,7 +6182,7 @@ class Scheduler(
             retract_reqs.append(self.chunked_req)
 
         if self.long_prefill is not None:
-            with self._long_prefill_forward():
+            with self._on_forward_stream():
                 self.tp_worker.abandon_layer_major_prefill()
             retract_reqs.append(self.long_prefill.req)
             self.long_prefill = None
