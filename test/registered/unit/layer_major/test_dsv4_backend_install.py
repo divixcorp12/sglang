@@ -114,6 +114,35 @@ class TestRunLayerTailMetadata(unittest.TestCase):
         self.assertEqual(backend.calls, [("META0", None), ("META1", "TAIL")])
 
 
+class TestChunksArePreparedOnDemand(unittest.TestCase):
+    def test_the_first_layer_prepares_each_chunk_right_before_running_it(self):
+        spans = [ChunkSpan(index=0, start=0, end=4), ChunkSpan(index=1, start=4, end=7)]
+        handle = SimpleNamespace(
+            spans=spans, forward_batches=[], schedule_batch=SimpleNamespace(prefix_lens=[0]),
+            tail_by_span={}, hash_ids=[],
+        )
+        store, backend, steps = _FakeStore({}), _RecordingBackend(), []
+
+        def prepare(handle, chunk, store):
+            steps.append(("prepare", chunk, len(backend.calls)))
+            store._meta_by_index[chunk] = f"META{chunk}"
+            handle.hash_ids.append(None)
+            handle.forward_batches.append(SimpleNamespace(positions=None, input_ids=None))
+
+        adapter_self = SimpleNamespace(
+            runner=SimpleNamespace(device="cpu"), model=_FakeModel(), backend=backend, _prepare_chunk=prepare
+        )
+        for layer_id in (0, 1):
+            for chunk in range(len(spans)):
+                DeepseekV4LayerMajorAdapter.run_layer(
+                    adapter_self, handle, layer_id=layer_id, chunk=chunk, store=store
+                )
+        # Chunk 1 is prepared after chunk 0 ran, and the second layer prepares nothing.
+        self.assertEqual(steps, [("prepare", 0, 0), ("prepare", 1, 1)])
+        self.assertEqual(len(backend.calls), 4)
+
+
+
 class TestRunLayerPenultimateTailMetadata(unittest.TestCase):
     """C1: when the final span is short, the penultimate span is also a needed tail. run_layer
     must hand the candidate-source layer THAT span's own tail metadata (distinct from the final
