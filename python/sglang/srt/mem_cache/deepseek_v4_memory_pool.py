@@ -1644,6 +1644,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 **alloc_rows(page_size // ratio // DSV41_INDEX_PAGE_SIZE),
             )
 
+        if self.full_rows is not None and get_platform().is_sm120:
+            from sglang.kernels.ops.attention.flash_mla_sm120 import (
+                use_extra_split_rows,
+            )
+
+            use_extra_split_rows(
+                page_size // min(low_ratio_sources),
+                lambda n, nbytes: self.full_rows.add(rows_per_page=n, row_bytes=nbytes),
+            )
+
         # HiCache and hardware backends still read these per-ratio attributes.
         self.c4_kv_pool = self.kv_pools.get(4)
         self.c128_kv_pool = self.kv_pools.get(128)

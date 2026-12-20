@@ -540,6 +540,26 @@ class TestResizableContextPool(CustomTestCase):
         self.assertEqual(len(mapping), (self.MAX + 1) * PAGE_SIZE + 1)
         self.assertEqual(int(mapping[-1]), -1)
 
+
+    def test_sm120_split_copy_is_backed_with_the_pool(self):
+        # FlashMLA's 64-token copy of the pool: one sized for the reservation would hold memory the pool never backs.
+        from sglang.kernels.ops.attention import flash_mla_sm120 as kernel
+        from sglang.srt.runtime_context import get_resources, override_platform
+
+        key = kernel._split_buffer_key(kernel._EXTRA_TAG, torch.device("cpu"))
+        with override_platform(is_sm120=True), patch.dict(get_resources().buffers):
+            pool = self.make_pool(
+                self.RATIOS, self.SOURCES, KVLayout.V41, reserve_full_size=self.MAX * PAGE_SIZE
+            )
+            split = get_resources().buffers[key]
+        self.assertEqual(len(split), (self.MAX + 1) * PAGE_SIZE // 64)
+        backing, _ = pool.full_rows._buffers[-1]
+        self.assertEqual(backing.backed_rows, self.START + 1)
+        grown = pool.bytes_to_back_full(self.MAX * PAGE_SIZE)
+        fixed = self.pool.bytes_to_back_full(self.MAX * PAGE_SIZE)
+        self.assertEqual(grown - fixed, (self.MAX - self.START) * backing.row_bytes)
+
+
     def test_other_layouts_are_refused(self):
         with self.assertRaises(ValueError):
             self.make_pool(

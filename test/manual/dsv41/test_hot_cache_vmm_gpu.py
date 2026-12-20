@@ -89,6 +89,39 @@ def test_context_pool_rows_grow_and_shrink_in_place():
     assert [r.data_ptr() for r in rows] == addresses
 
 
+def test_split_copy_of_a_partly_backed_pool():
+    """FlashMLA's 64-token copy lives in the pool's rows: it touches backed pages only, before and after a grow."""
+    from sglang.kernels.ops.attention import flash_mla_sm120 as kernel
+    from sglang.srt.mem_cache.kv_vmm_backing import ResizablePageRows
+    from sglang.srt.runtime_context import get_resources
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    start, most, ps = 401, 2001, 256
+    arena = ResizablePageRows(dev, reserved_pages=most, backed_pages=start)
+    rows = arena.add(rows_per_page=1, row_bytes=149_760)
+    key = kernel._split_buffer_key(kernel._EXTRA_TAG, rows.device)
+    try:
+        kernel.use_extra_split_rows(ps, lambda n, nbytes: arena.add(rows_per_page=n, row_bytes=nbytes))
+        copy = get_resources().buffers[key]
+        for backed in (start, most, start):
+            arena.resize(backed)
+            pages = torch.tensor([0, 1, backed // 2, backed - 1], device=dev)
+            rows[pages] = torch.randint(0, 256, (len(pages), 149_760), dtype=torch.uint8, device=dev)
+            view = rows[:, : ps * 584].view(most, ps, 1, 584)
+            tokens = (pages[:, None] * ps + torch.arange(0, ps, 64, device=dev)).int()
+            out = kernel._extra_kv_to_64(view, tokens)
+            assert out.data_ptr() == copy.data_ptr() and out.shape[0] == most * ps // 64
+            for page in pages.tolist():
+                for sub in range(ps // 64):
+                    got = copy[page * 4 + sub]
+                    assert torch.equal(got[: 64 * 576], rows[page, sub * 64 * 576 : (sub + 1) * 64 * 576])
+                    scale = ps * 576 + sub * 512
+                    assert torch.equal(got[64 * 576 : 64 * 584], rows[page, scale : scale + 512])
+    finally:
+        get_resources().buffers.pop(key, None)
+
+
+
 
 
 def test_works_beside_expandable_segments():
