@@ -234,9 +234,10 @@ def _prod_recipe(**env):
     return json.loads(out.stdout)
 
 
-def test_several_active_requests_are_a_test_windows_opt_in():
-    one_env, one_argv, one_gib = _prod_recipe()
-    multi_env, multi_argv, multi_gib = _prod_recipe(LAUNCH_PROD_MULTI_REQUEST="1")
+def test_production_serves_several_requests_unless_opted_out():
+    one_env, one_argv, one_gib = _prod_recipe(LAUNCH_PROD_MULTI_REQUEST="0")
+    multi_env, multi_argv, multi_gib = _prod_recipe()
+    assert _prod_recipe(LAUNCH_PROD_MULTI_REQUEST="1")[0] == multi_env
     assert "SGLANG_ENABLE_REQUEST_TURNS" not in one_env and "--swa-prefix-tails" not in one_argv
     assert one_argv[one_argv.index("--max-running-requests") + 1] == "1"
     assert {k: v for k, v in multi_env.items() if one_env.get(k) != v} == {
@@ -248,6 +249,7 @@ def test_several_active_requests_are_a_test_windows_opt_in():
     # One request per step: the batch-1 decode graph stays.
     assert multi_argv[multi_argv.index("--cuda-graph-max-bs-decode") + 1] == "1"
     assert multi_gib > one_gib  # the launch floor counts the larger host pool
+  # the launch floor counts the larger host pool
 
 
 def test_the_prod_argv_parses_with_its_memory_flags():

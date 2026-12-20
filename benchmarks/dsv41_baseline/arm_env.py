@@ -104,8 +104,8 @@ MAX_PREFILL_TOKENS = 16384
 MAX_RUNNING_REQUESTS = 1
 
 # Production with several active requests (spec F217): they take turns, one request per step, so the batch-1 decode graph
-# stays. Off until the owner approves the switch; LAUNCH_PROD_MULTI_REQUEST=1 launches it for a test window.
-PROD_MULTI_REQUEST = os.environ.get("LAUNCH_PROD_MULTI_REQUEST") == "1"
+# stays. On since the owner approved the switch (2026-12-20); LAUNCH_PROD_MULTI_REQUEST=0 launches the one-request server.
+PROD_MULTI_REQUEST = os.environ.get("LAUNCH_PROD_MULTI_REQUEST", "1") != "0"
 PROD_MULTI_REQUEST_ACTIVE = 8
 # The context pool rests at PROD_DSPARK_MAX_TOTAL_TOKENS and grows to this with memory from the expert hot cache.
 PROD_MULTI_REQUEST_POOL_MAX_TOKENS = 2_048_000
