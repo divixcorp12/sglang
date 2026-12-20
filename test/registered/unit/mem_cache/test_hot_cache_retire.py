@@ -230,7 +230,58 @@ def test_growing_then_shrinking_back_restores_every_holder():
     assert all(grown[k] != before[k] for k in before), (before, grown)  # every holder moved
     result = hr.set_hot_capacity(manager, {3: C}, service=service)
     assert _holders(manager, updater, service, 3) == before
-    assert result.evicted.get(3, []) == []  # the added slots were empty
+    assert result.evicted.get(3, []) == []
+
+
+def _serving_world(**kwargs):
+    """``_world`` past startup: the decode graph captured (the updater enabled) and the copy engine armed. ``events``
+    records the service's pauses and the slot counts in force when it resumed."""
+    manager, updater, service, pushed, bound, ranked = _world(**kwargs)
+    updater.enabled, service._copy_armed, events = torch.tensor(True), True, []
+    service.before_host_use = lambda: events.append("pause")
+    service.after_host_use = lambda: events.append(("resume", updater.capacity.tolist()))
+    return manager, updater, service, pushed, ranked, events
+
+
+def test_live_resize_shrinks_and_regrows_under_a_captured_graph_and_an_armed_copy_engine():
+    manager, updater, service, pushed, ranked, events = _serving_world(upper=26)
+    before = _holders(manager, updater, service, 3)
+    tensors = {n: getattr(updater, n).data_ptr() for n in ("capacity", "slot_valid", "scratch_columns", "mapping")}
+    result = hr.resize_hot_cache_live(manager, {3: 17}, service=service)
+    assert result.kept == {3: 17} and result.evicted == {3: [13, 14, 15]} and result.freed_bytes == 3 << 20
+    assert pushed[0] == list(range(13)) and len(ranked) == 1  # a stale victim could name a released slot
+    assert events[0] == "pause" and events[-1] == ("resume", [17, C])
+    result = hr.resize_hot_cache_live(manager, {3: C}, service=service)
+    assert result.kept == {3: C} and result.freed_bytes == -(3 << 20) and len(ranked) == 2
+    assert _holders(manager, updater, service, 3) == before
+    # The captured graph reads these by address.
+    assert tensors == {n: getattr(updater, n).data_ptr() for n in tensors}
+
+
+def test_live_resize_never_passes_the_slot_count_the_graph_captured():
+    manager, updater, service, pushed, _, events = _serving_world(upper=26)
+    hr.resize_hot_cache_live(manager, {3: 17}, service=service)
+    del events[:]
+    with pytest.raises(hr.RetireRefused, match="its graph captured"):
+        hr.resize_hot_cache_live(manager, {3: C + 1}, service=service)  # within the reservation, past the capture
+    assert manager.caches[3].capacity == 17 and not events
+
+
+def test_live_resize_resumes_the_service_when_it_is_refused():
+    manager, updater, service, _, _, events = _serving_world(victim_lanes=8)
+    with pytest.raises(hr.RetireRefused, match="victim lanes"):
+        hr.resize_hot_cache_live(manager, {3: 15}, service=service)
+    assert events == ["pause", ("resume", [C, C])] and manager.caches[3].capacity == C
+
+
+def test_live_regrow_without_memory_stops_short_and_keeps_serving():
+    manager, updater, service, _, _, events = _serving_world()
+    hr.resize_hot_cache_live(manager, {3: 17, 7: 17}, service=service)
+    manager.caches[7].vmm_backing.oom = True
+    result = hr.resize_hot_cache_live(manager, {3: C, 7: C}, service=service)
+    assert result.kept == {3: C, 7: 17} and result.short == {7: 3}
+    assert updater.capacity.tolist() == [C, 17] and events[-1] == ("resume", [C, 17])
+  # the added slots were empty
 
 
 def test_an_unlisted_capacity_attribute_is_refused():
