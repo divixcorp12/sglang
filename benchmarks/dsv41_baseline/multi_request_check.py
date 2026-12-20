@@ -4,7 +4,7 @@
     python multi_request_check.py ... --base DIR/base/alone.json --log server.log eight shared resize cancel quality
 
 Each phase writes DIR/<phase>.json with its measurements and a verdict per criterion. ``alone`` on the one-request base
-build gives the decode step the others are held to. ``resize`` and ``quality`` grow the pool with requests that share one
+build gives the decode step and times to first token the others are held to.``resize`` and ``quality`` grow the pool with requests that share one
 long document, so its full size is reached without prefilling 2M tokens. Every other prompt starts with a nonce, so none
 is served from the prefix cache."""
 
@@ -23,8 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REST_TOKENS, MAX_TOKENS = 409_600, 2_048_000
-# One request on the one-request server, this model (2026-12-19).
-TTFT_ALONE_S = {128_000: 139.7, 399_000: 455.1}
+LONG_PROMPTS = (128_000, 399_000)
 MAX_GAP_S = 5.0
 SHARED_CODE = "GNT-6184"
 CODE = re.compile(r"\b[A-Z]{3}-\d{4}\b")
@@ -83,6 +82,15 @@ def pool_moves(log: str) -> list:
     """The scheduler's resize lines: (tokens before, after, slots before, after, ms)."""
     line = r"Context pool: (\d+) -> (\d+) tokens \(wanted \d+\), expert cache (\d+) -> (\d+) slots, (\d+) ms"
     return [tuple(map(int, m)) for m in re.findall(line, log)]
+
+
+def ttft_alone(args) -> dict:
+    """Each long prompt's time to first token on the one-request base build, for this corpus: how many experts a text
+    routes to sets its time, so another text's timing is no reference. Empty without --base."""
+    if not args.base:
+        return {}
+    prompts = json.loads(Path(args.base).read_text())["prompts"]
+    return {int(tokens): run["ttft_s"] for tokens, run in prompts.items()}
 
 
 # ---- the server ----
@@ -221,25 +229,27 @@ class Server:
 
 
 def alone(server: Server, args) -> dict:
-    decode = server.call(server.prompt(600, "Continue the document:"), 512, ignore_eos=True)
-    decode.join()
-    runs, checks = {}, []
-    for tokens, base in TTFT_ALONE_S.items():
+    server.call(server.prompt(600, "Continue the document:"), 256, ignore_eos=True).join()  # warm-up, not measured
+    runs, checks, alone_s = {}, [], ttft_alone(args)
+    for tokens in LONG_PROMPTS:
         call = server.call(server.recall(tokens, "KQX-4417"), 24)
         call.join()
         runs[tokens] = {**call.summary(), "recalled": "KQX-4417" in call.text}
-        if call.ttft is None:
-            checks.append(judge(f"a {tokens}-token prompt is answered", call.error, None, False))
-            continue
-        checks += [
-            judge(f"time to first token alone, {tokens} tokens (s)", call.ttft, base * 1.05, call.ttft <= base * 1.05),
-            judge(f"hidden code recalled, {tokens} tokens", call.text[:80], None, runs[tokens]["recalled"]),
-        ]
-    step = decode.summary()["step_ms_median"]
+        checks.append(judge(f"hidden code recalled, {tokens} tokens", call.text[:80], None, runs[tokens]["recalled"]))
+        if alone_s:
+            limit = alone_s[tokens] * 1.05
+            ok = call.ttft is not None and call.ttft <= limit
+            checks.append(judge(f"time to first token alone, {tokens} tokens (s)", call.ttft, limit, ok))
+    decodes = []
+    for _ in range(3):
+        call = server.call(server.prompt(600, "Continue the document:"), 512, ignore_eos=True)
+        call.join()
+        decodes.append(call.summary())
+    step = statistics.median(run["step_ms_median"] for run in decodes)
     if args.base:
-        base = json.loads(Path(args.base).read_text())["decode"]["step_ms_median"]
+        base = json.loads(Path(args.base).read_text())["step_ms_median"]
         checks.append(judge("median decode step alone (ms)", step, base * 1.03, step <= base * 1.03))
-    return {"decode": decode.summary(), "prompts": runs, "checks": checks}
+    return {"step_ms_median": step, "decodes": decodes, "prompts": runs, "checks": checks}
 
 
 def eight(server: Server, args) -> dict:
@@ -268,8 +278,8 @@ def eight(server: Server, args) -> dict:
 
 
 def shared(server: Server, args) -> dict:
-    runs, checks = {}, []
-    for tokens in (128_000, 399_000):
+    runs, checks, alone_s = {}, [], ttft_alone(args)
+    for tokens in LONG_PROMPTS:
         answer = server.answering()
         long = server.call(server.recall(tokens, "WZT-9026"), 24)
         long.join()
@@ -284,8 +294,8 @@ def shared(server: Server, args) -> dict:
             judge(f"longest wait for a token beside a {tokens}-token prompt (s)", gap, MAX_GAP_S, gap <= MAX_GAP_S),
             judge(f"hidden code recalled, shared {tokens} tokens", long.text[:80], None, recalled),
         ]
-        if tokens == 128_000:
-            limit = 2.2 * TTFT_ALONE_S[tokens]
+        if tokens == 128_000 and alone_s:
+            limit = 2.2 * alone_s[tokens]
             checks.append(judge("time to first token, 128k shared (s)", long.ttft, limit, (long.ttft or 1e9) <= limit))
     return {"runs": runs, "checks": checks}
 

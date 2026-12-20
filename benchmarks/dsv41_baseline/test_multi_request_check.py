@@ -131,7 +131,8 @@ def test_the_phases_pass_on_a_server_that_behaves(server, tmp_path):
     log.write_text("")
     args = SimpleNamespace(base=None, log=None)
     assert _failed(check.alone(server, args)) == []
-    (tmp_path / "base.json").write_text(json.dumps({"decode": {"step_ms_median": 1e-3}}))
+    prompts = {"128000": {"ttft_s": 60.0}, "399000": {"ttft_s": 60.0}}
+    (tmp_path / "base.json").write_text(json.dumps({"step_ms_median": 1e-3, "prompts": prompts}))
     slow = check.alone(server, SimpleNamespace(base=str(tmp_path / "base.json"), log=None))
     assert _failed(slow) == ["median decode step alone (ms)"]
     assert _failed(check.eight(server, args)) == []
