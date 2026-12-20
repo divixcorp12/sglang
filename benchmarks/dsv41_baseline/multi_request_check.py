@@ -26,6 +26,7 @@ REST_TOKENS, MAX_TOKENS = 409_600, 2_048_000
 LONG_PROMPTS = (128_000, 399_000)
 MAX_GAP_S = 5.0
 SHARED_CODE = "GNT-6184"
+SHARED_ANSWER = 4_000  # fits the 400,000-token limit beside the 395k shared document
 CODE = re.compile(r"\b[A-Z]{3}-\d{4}\b")
 
 
@@ -321,7 +322,7 @@ def resize(server: Server, args) -> dict:
         prime = server.call(server.shared_recall("prime"), 1)
         prime.join()
         answer = server.answering()
-        calls = [server.call(server.shared_recall(str(i)), 100_000, ignore_eos=True) for i in range(5)]
+        calls = [server.call(server.shared_recall(str(i)), SHARED_ANSWER, ignore_eos=True) for i in range(5)]
         grown, grow_s, up = _wait_capacity(server, MAX_TOKENS, 600)
         recalled = []
         for call in calls:
@@ -360,8 +361,10 @@ def resize(server: Server, args) -> dict:
             f.seek(start)
             moves = pool_moves(f.read().decode(errors="replace"))
         result["moves"] = moves
-        slots = (moves[0][2], moves[-1][3]) if moves else (None, None)
-        back = bool(moves) and slots[0] == slots[1]
+        # An earlier phase may have left the pool grown: the resting count is the one before a move away from rest.
+        resting = [slots for before, _, slots, _, _ in moves if before == REST_TOKENS]
+        slots = (resting[0], moves[-1][3]) if resting else (None, None)
+        back = bool(resting) and slots[0] == slots[1]
         checks.append(judge("expert slots back at their resting count", slots[1], slots[0], back))
     return {**result, "checks": checks}
 
@@ -408,7 +411,7 @@ def quality(server: Server, args) -> dict:
 
     def churn():
         while not done.is_set():
-            calls = [server.call(server.shared_recall(str(i)), 100_000, ignore_eos=True) for i in range(2)]
+            calls = [server.call(server.shared_recall(str(i)), SHARED_ANSWER, ignore_eos=True) for i in range(2)]
             done.wait(20)
             sizes.add(server.capacity())
             for call in calls:
