@@ -107,7 +107,7 @@ class VmmHotCacheBacking:
                     device_id=self.device_id,
                 )
                 self.row_bytes[name], self.rows[name] = row_bytes, rows
-        self.upper_rows = max(self.rows.values(), default=0)
+        self.upper_rows = max((rows for _, rows, _, _ in specs), default=0)
         self.set_backed_rows(self.upper_rows if backed_rows is None else backed_rows)
 
     @property
