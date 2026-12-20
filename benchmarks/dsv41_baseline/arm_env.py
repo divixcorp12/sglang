@@ -195,7 +195,7 @@ HEALTH_TIMEOUT_S = 900  # /health runs a real generation; slow cold. Never short
 DSPARK_HEALTH_TIMEOUT_S = 2700
 
 # Production serves the base recipe unchanged on all interfaces; launch_prod.sh is its only launcher.
-PROD_PORT = 7867
+PROD_PORT = int(os.environ.get("LAUNCH_PROD_PORT", "7867"))  # another port keeps clients out of a test window
 PROD_HOST = "0.0.0.0"
 
 # DSpark with both CPU-expert clients (plan 2026-10-06-dsv41-dspark-both-cpu-experts). Production serves it only once
