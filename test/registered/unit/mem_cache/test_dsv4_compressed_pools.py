@@ -16,6 +16,8 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     compute_dspark_window_gather,
 )
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
+from sglang.srt.layers.moe.hot_cache_vmm import HotCacheMapOutOfMemory
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
 )
@@ -320,6 +322,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
             compression_ratios=ratios,
             kv_source_layers=kv_source_layers,
             full_size=FULL_SIZE,
+            reserve_full_size=sizes.get("reserve_full_size"),
             kv_layout=kv_layout,
             compressed_kv_layout=compressed,
         )
@@ -388,6 +391,165 @@ class TestV41KVPoolLayouts(CustomTestCase):
         c4_kv_rows = _num_dsv4_physical_kv_pages(PAGE_SIZE, PAGE_SIZE // 4, PAGE_SIZE)
         self.assertEqual(rows[:2], [c4_kv_rows] * 2)  # c4 KV, then its indexer
         self.assertEqual(min(rows), c4_kv_rows)
+
+
+class _FakeRowBacking:
+    """VmmHotCacheBacking on host memory: newly backed rows hold garbage, and a shared page budget stands in for the
+    device's free memory."""
+
+    budget = 0
+
+    def __init__(self, device, specs, backed_rows=None):
+        ((name, rows, shape, dtype),) = specs
+        self.tensors = {name: torch.full((rows, *shape), 0xAB, dtype=dtype)}
+        self.row_bytes = self.tensors[name][0].nbytes
+        self.backed_rows = backed_rows
+
+    def bytes_to_back(self, rows):
+        return max(0, rows - self.backed_rows) * self.row_bytes
+
+    def set_backed_rows(self, rows):
+        added = rows - self.backed_rows
+        if added > type(self).budget:
+            raise HotCacheMapOutOfMemory("no room")
+        type(self).budget -= added
+        (buf,) = self.tensors.values()
+        buf[min(rows, self.backed_rows) :] = 0xAB
+        self.backed_rows = rows
+        return added * self.row_bytes
+
+
+class TestResizableContextPool(CustomTestCase):
+    """The full side moves between its startup size and its reservation while allocated pages keep their contents."""
+
+    RATIOS, SOURCES = [0, 0, 2, 1, 1], [2, 3]
+    START, MAX = FULL_SIZE // PAGE_SIZE, FULL_SIZE // PAGE_SIZE + 12
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch(
+            "sglang.srt.layers.moe.hot_cache_vmm.VmmHotCacheBacking", _FakeRowBacking
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        _FakeRowBacking.budget = 10_000
+        self.pool = self.make_pool(
+            self.RATIOS, self.SOURCES, KVLayout.V41, reserve_full_size=self.MAX * PAGE_SIZE
+        )
+        self.allocator = SWATokenToKVPoolAllocator(
+            FULL_SIZE,
+            FULL_SIZE,
+            page_size=PAGE_SIZE,
+            dtype=torch.float8_e4m3fn,
+            device="cpu",
+            kvcache=self.pool,
+            need_sort=False,
+            reserve_size=self.MAX * PAGE_SIZE,
+        )
+        self.full = self.allocator.full_attn_allocator
+
+    def buffers(self):
+        return [
+            buf
+            for ratio in (1, 2)
+            for buf in (
+                *self.pool.kv_pools[ratio].kv_buffer,
+                *self.pool.index_pools[ratio].index_k_with_scale_buffer,
+            )
+        ]
+
+    def take_pages(self, n):
+        tokens = self.full.alloc(n * PAGE_SIZE)
+        self.assertIsNotNone(tokens)
+        return tokens
+
+    def free_pages(self):
+        return sorted(self.full.get_all_free_pages().tolist())
+
+    def test_buffers_match_the_fixed_pool_up_to_the_startup_size(self):
+        fixed = self.make_pool(self.RATIOS, self.SOURCES, KVLayout.V41)
+        for ratio in (1, 2):
+            for got, want in (
+                (self.pool.kv_pools[ratio].kv_buffer, fixed.kv_pools[ratio].kv_buffer),
+                (
+                    self.pool.index_pools[ratio].index_k_with_scale_buffer,
+                    fixed.index_pools[ratio].index_k_with_scale_buffer,
+                ),
+            ):
+                self.assertEqual(len(got), len(want))
+                for a, b in zip(got, want):
+                    self.assertEqual((a.dtype, a.shape[1:]), (b.dtype, b.shape[1:]))
+                    rows_per_page = a.shape[0] // (self.MAX + 1)
+                    backed = a[: (self.START + 1) * rows_per_page]
+                    self.assertFalse(backed.any())
+                    self.assertTrue((a[len(backed) :] == 0xAB).all())
+
+    def test_grow_then_shrink_keeps_addresses_contents_and_page_ids(self):
+        held = self.take_pages(2)
+        addresses = [b.data_ptr() for b in self.buffers()]
+        for b in self.buffers():
+            b[: b.shape[0] // (self.MAX + 1) * 3] = 7
+        added = self.allocator.resize_full(self.MAX * PAGE_SIZE)
+        self.assertGreater(added, 0)
+        self.assertEqual(self.allocator.size_full, self.MAX * PAGE_SIZE)
+        self.assertEqual(self.free_pages(), list(range(3, self.MAX + 1)))
+        for b in self.buffers():
+            kept = b.shape[0] // (self.MAX + 1) * 3
+            self.assertTrue((b[:kept] == 7).all())
+            self.assertFalse(b[kept:].any())
+
+        self.assertEqual(self.allocator.resize_full(FULL_SIZE), -added)
+        self.assertEqual(self.free_pages(), list(range(3, self.START + 1)))
+        self.assertEqual([b.data_ptr() for b in self.buffers()], addresses)
+        self.full.free(held)
+        self.assertEqual(self.free_pages(), list(range(1, self.START + 1)))
+
+    def test_shrink_waits_for_an_allocated_tail_page(self):
+        self.allocator.resize_full(self.MAX * PAGE_SIZE)
+        everything = self.take_pages(self.MAX)
+        tail = everything[everything // PAGE_SIZE == self.MAX]
+        self.full.free(everything[everything // PAGE_SIZE != self.MAX])
+        backed = self.pool.full_rows.backed_pages
+        self.assertIsNone(self.allocator.resize_full(FULL_SIZE))
+        self.assertEqual(self.pool.full_rows.backed_pages, backed)
+        self.assertEqual(self.allocator.size_full, self.MAX * PAGE_SIZE)
+        self.assertEqual(len(self.free_pages()), self.MAX - 1)
+        # New allocations take the low pages, so the tail drains.
+        self.assertEqual(int(self.take_pages(1)[0]) // PAGE_SIZE, 1)
+        self.full.free(tail)
+        self.assertLess(self.allocator.resize_full(FULL_SIZE), 0)
+
+    def test_failed_grow_changes_nothing(self):
+        # Room for some of the buffers only: the ones that grew go back.
+        _FakeRowBacking.budget = 2 * (self.MAX - self.START)
+        free = self.free_pages()
+        with self.assertRaises(HotCacheMapOutOfMemory):
+            self.allocator.resize_full(self.MAX * PAGE_SIZE)
+        self.assertEqual(_FakeRowBacking.budget, 2 * (self.MAX - self.START))
+        self.assertEqual(self.pool.full_rows.backed_pages, self.START + 1)
+        self.assertEqual(self.pool.full_size, FULL_SIZE)
+        self.assertEqual(self.allocator.size_full, FULL_SIZE)
+        self.assertEqual(self.free_pages(), free)
+
+    def test_mapping_covers_the_reservation(self):
+        mapping = self.allocator.full_to_swa_index_mapping
+        self.assertEqual(len(mapping), (self.MAX + 1) * PAGE_SIZE + 1)
+        self.assertEqual(int(mapping[-1]), -1)
+
+    def test_other_layouts_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.make_pool(
+                [0, 4, 128],
+                [],
+                KVLayout.V41,
+                c4_size=PAGE_SIZE,
+                c128_size=PAGE_SIZE,
+                c4_state_pool_size=16,
+                c128_state_pool_size=16,
+                reserve_full_size=self.MAX * PAGE_SIZE,
+            )
+
+
 
 
 class TestDSparkDraftRingWithEncoderReplay(CustomTestCase):

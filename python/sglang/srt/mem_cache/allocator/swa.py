@@ -48,7 +48,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         kvcache: BaseSWAKVPool,
         need_sort: bool,
         req_to_token_pool=None,
+        reserve_size: int | None = None,
     ):
+        """``reserve_size``: the most full tokens ``resize_full`` may reach; ``size`` when None."""
         assert isinstance(kvcache, BaseSWAKVPool)
         self._size_full = size
         self._size_swa = size_swa
@@ -103,7 +105,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.full_to_swa_index_mapping = torch.cat(
             [
                 torch.zeros(
-                    size + self.page_size,
+                    (reserve_size or size) + self.page_size,
                     dtype=torch.int64,
                     device=device,
                 ),
@@ -725,6 +727,26 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             if self.page_size > 1:
                 alloc.num_pages = int(sz) // self.page_size
         self.clear()
+
+    def resize_full(self, size_full: int) -> int | None:
+        """Move the full side to ``size_full`` tokens while serving, up to the pool's reservation; allocated pages and
+        the SWA side keep their place. Returns the device bytes added (negative when freed), or None when a shrink
+        must wait for a page past the new end. Out of memory raises with both the pool and the allocator unchanged.
+
+        Call between forwards, with the device drained before a shrink."""
+        assert size_full % self.page_size == 0, f"{size_full} tokens are not whole pages"
+        num_pages = size_full // self.page_size
+        full = self.full_attn_allocator
+        # Memory first when growing, pages first when shrinking: a page is free only while it is backed.
+        if num_pages >= full.num_pages:
+            added = self._kvcache.resize_full(size_full)
+            full.set_num_pages(num_pages)
+        else:
+            if not full.set_num_pages(num_pages):
+                return None
+            added = self._kvcache.resize_full(size_full)
+        self._size_full = size_full
+        return added
 
     def clear(self):
         self.swa_attn_allocator.clear()

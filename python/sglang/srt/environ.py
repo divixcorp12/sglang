@@ -2061,6 +2061,9 @@ class Envs:
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
     SGLANG_DSV4_COMPRESSED_KV_LAYOUT = EnvStr("auto")
+    # DeepSeek-V4.1 context pool: the most full tokens it may grow to while serving. Only the startup size takes GPU
+    # memory; the rest is reserved address space. 0 keeps the pool at its startup size.
+    SGLANG_DSV41_CONTEXT_POOL_MAX_TOKENS = EnvInt(0)
     # unified_kv only: split the pool into an fp8 nope pool plus a parallel
     # bf16 rope pool, 640 B/token instead of 1024. The unified pool takes no
     # dtype, so --kv-cache-dtype has no effect there and this switch is the

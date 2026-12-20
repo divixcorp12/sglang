@@ -276,3 +276,59 @@ class KvVmmBufferOwner:
         if self._arena is not None:
             self._arena.close()
             self._arena = None
+
+
+class ResizablePageRows:
+    """Page-row buffers that grow and shrink together, in whole allocator pages, while every address stays put.
+
+    Each buffer reserves ``reserved_pages`` pages and backs the first ``backed_pages``; a row past the backed pages
+    faults on access, so the allocator must hand out backed pages only. ``resize`` either moves every buffer or none."""
+
+    def __init__(self, device: torch.device, *, reserved_pages: int, backed_pages: int):
+        if not 0 < backed_pages <= reserved_pages:
+            raise ValueError(f"backed pages {backed_pages} outside (0, {reserved_pages}]")
+        self.device = torch.device(device)
+        self.reserved_pages = int(reserved_pages)
+        self.backed_pages = int(backed_pages)
+        self._buffers = []  # (backing, [reserved_pages, rows_per_page, row_bytes] uint8)
+
+    def add(self, *, rows_per_page: int, row_bytes: int) -> torch.Tensor:
+        """A zeroed ``[reserved_pages * rows_per_page, row_bytes]`` uint8 buffer, backed like the others."""
+        from sglang.srt.layers.moe.hot_cache_vmm import VmmHotCacheBacking
+
+        backing = VmmHotCacheBacking(
+            self.device,
+            [("rows", self.reserved_pages, (rows_per_page, row_bytes), torch.uint8)],
+            backed_rows=self.backed_pages,
+        )
+        pages = backing.tensors["rows"]
+        pages[: self.backed_pages].zero_()
+        self._buffers.append((backing, pages))
+        return pages.flatten(0, 1)
+
+    def bytes_to_back(self, pages: int) -> int:
+        """Device memory ``resize(pages)`` would map; 0 when shrinking."""
+        return sum(backing.bytes_to_back(pages) for backing, _ in self._buffers)
+
+    def resize(self, pages: int) -> int:
+        """Back exactly the first ``pages`` pages; return the bytes added (negative when freed). New rows are zeroed.
+
+        Raises ``HotCacheMapOutOfMemory`` with every buffer back at its size when the device has no room to grow. The
+        caller has drained the device and taken every page past ``pages`` out of use before a shrink."""
+        if not 0 < pages <= self.reserved_pages:
+            raise ValueError(f"backed pages {pages} outside (0, {self.reserved_pages}]")
+        before, delta, moved = self.backed_pages, 0, []
+        try:
+            for backing, _ in self._buffers:
+                delta += backing.set_backed_rows(pages)
+                moved.append(backing)
+        except RuntimeError:
+            for backing in moved:
+                backing.set_backed_rows(before)
+            raise
+        if pages > before:
+            for _, rows in self._buffers:
+                rows[before:pages].zero_()
+        self.backed_pages = int(pages)
+        return delta
+

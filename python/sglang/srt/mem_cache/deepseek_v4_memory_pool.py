@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from contextlib import nullcontext
 from typing import (
+    Callable,
     FrozenSet,
     List,
     Literal,
@@ -38,6 +39,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
+from sglang.srt.mem_cache.kv_vmm_backing import ResizablePageRows
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
@@ -239,7 +241,10 @@ class DeepSeekV4SingleKVPool(KVCache):
         end_layer: Optional[int] = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: Optional[int] = None,
+        alloc_rows: Optional[Callable[[int], torch.Tensor]] = None,
     ):
+        """``alloc_rows``: row bytes -> one layer's page rows, in place of a plain allocation."""
+        self.alloc_rows = alloc_rows
         super().__init__(
             size,
             page_size,
@@ -307,6 +312,8 @@ class DeepSeekV4SingleKVPool(KVCache):
             )
         assert self.store_dtype == torch.uint8
 
+        if self.alloc_rows is not None:
+            return self.alloc_rows(self.bytes_per_page_padded)
         return torch.zeros(
             num_pages,
             self.bytes_per_page_padded,
@@ -548,7 +555,10 @@ class DeepSeekV4IndexerPool(KVCache):
         end_layer: Optional[int] = None,
         use_fp4_indexer: Optional[bool] = None,
         global_page_size: Optional[int] = None,
+        alloc_rows: Optional[Callable[[int], torch.Tensor]] = None,
     ):
+        """``alloc_rows``: row bytes -> one layer's page rows, in place of a plain allocation."""
+        self.alloc_rows = alloc_rows
         super().__init__(
             size,
             page_size,
@@ -586,6 +596,12 @@ class DeepSeekV4IndexerPool(KVCache):
         num_pages = _num_dsv4_physical_kv_pages(
             self.size, self.page_size, self.global_page_size
         )
+        if self.alloc_rows is not None:
+            assert not self.uses_aiter_fp4_layout
+            self.index_k_with_scale_buffer = [
+                self.alloc_rows(page_bytes) for _ in range(self.layer_num)
+            ]
+            return
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
@@ -972,6 +988,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         unified_fp8: Optional[bool] = None,
         kv_source_layers: Sequence[int] = (),
         full_size: Optional[int] = None,
+        reserve_full_size: Optional[int] = None,
         is_draft_worker: bool = False,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
@@ -1241,6 +1258,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             self.needs_paged_swa_allocator,
         )
         self.full_size = full_size
+        # Set when the full side may move between full_size and this many tokens while serving (resize_full).
+        self.reserve_full_size = reserve_full_size
         self.kv_source_layers = list(kv_source_layers)
         self.sources_by_ratio = collect_sources_by_ratio(
             self.compression_ratios,
@@ -1526,6 +1545,28 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             )
             assert not self._unified_kv, "unified_kv has no low compress ratio layout"
 
+        self.full_rows: Optional[ResizablePageRows] = None
+        if getattr(self, "reserve_full_size", None) is not None:
+            if not low_ratio_sources or any(layer_counts.values()) or enable_memory_saver:
+                raise ValueError(
+                    "a context pool that resizes needs ratio-1/2 layers only, without --enable-memory-saver"
+                )
+            # Full page 0 is the allocator's dummy page, so n pages of tokens take n + 1 pages of rows.
+            self.full_rows = ResizablePageRows(
+                torch.device(device),
+                reserved_pages=self.reserve_full_size // page_size + 1,
+                backed_pages=self.full_size // page_size + 1,
+            )
+
+        def alloc_rows(rows_per_page: int) -> dict:
+            if self.full_rows is None:
+                return {}
+            return {
+                "alloc_rows": lambda row_bytes: self.full_rows.add(
+                    rows_per_page=rows_per_page, row_bytes=row_bytes
+                )
+            }
+
         if not self._unified_kv:
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
@@ -1556,6 +1597,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     global_page_size=page_size,
                     cls=kv_pool_cls,
                     kv_layout=self.compressed_kv_layout(ratio),
+                    **alloc_rows(1),
                 )
 
         index_k_page8 = _is_hip and envs.SGLANG_HIP_DSV41_INDEX_K_PAGE8.get()
@@ -1599,12 +1641,22 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 force_fp4=True,
                 # only the candidate consumers (ratio 1) score a subset of blocks
                 index_k_page8=ratio == 1 and index_k_page8,
+                **alloc_rows(page_size // ratio // DSV41_INDEX_PAGE_SIZE),
             )
 
         # HiCache and hardware backends still read these per-ratio attributes.
         self.c4_kv_pool = self.kv_pools.get(4)
         self.c128_kv_pool = self.kv_pools.get(128)
         self.c4_indexer_kv_pool = self.index_pools.get(4)
+
+    def resize_full(self, full_size: int) -> int:
+        """Back exactly ``full_size`` full tokens; return the device bytes added (negative when freed). Addresses stay
+        put. ``SWATokenToKVPoolAllocator.resize_full`` is the caller: it keeps the page ids in step."""
+        assert self.full_rows is not None, "this context pool has a fixed size"
+        delta = self.full_rows.resize(full_size // self.page_size + 1)
+        self.full_size = full_size
+        return delta
+
 
     def _make_kv_pool(
         self,
@@ -1618,6 +1670,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         global_page_size: int,
         cls: type = DeepSeekV4SingleKVPool,
         kv_layout: KVLayout = KVLayout.V4,
+        **pool_kwargs,
     ) -> DeepSeekV4SingleKVPool:
         """Build a full / SWA / c4 / c128 single-KV pool. ``global_page_size``
         is the model-wide logical page size. CUDA pools use it to reserve enough
@@ -1635,6 +1688,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
+            **pool_kwargs,
         )
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
@@ -1657,6 +1711,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         force_fp4: bool = False,
         global_page_size: Optional[int] = None,
         index_k_page8: bool = False,
+        alloc_rows: Optional[Callable[[int], torch.Tensor]] = None,
     ) -> DeepSeekV4IndexerPool:
         """Build the c4 lightning-indexer K pool (packed CUDA layout).
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the
@@ -1674,6 +1729,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 enable_memory_saver,
                 use_fp4_indexer=True,
                 global_page_size=global_page_size,
+                alloc_rows=alloc_rows,
             )
             # The dsv41 low-ratio indexer rounds to nearest even (reference rounding).
             pool.index_k_rne = True

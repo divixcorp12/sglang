@@ -56,6 +56,41 @@ def test_release_frees_trailing_granules_and_keeps_the_rest():
     assert abs(out["free_rise"] - out["freed"]) <= 64 << 20, out
 
 
+def test_context_pool_rows_grow_and_shrink_in_place():
+    """ResizablePageRows with the production row sizes (256-token pages, ratio-1 and ratio-2 KV and index)."""
+    from sglang.srt.mem_cache.kv_vmm_backing import ResizablePageRows
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    start, most = 401, 2001
+    arena = ResizablePageRows(dev, reserved_pages=most, backed_pages=start)
+    rows = [
+        arena.add(rows_per_page=n, row_bytes=b)
+        for n, b in ((1, 149_760), (4, 17_408 // 4), (1, 74_880), (2, 8_704 // 2))
+    ]
+    per_page = [len(r) // most for r in rows]
+    for r, n in zip(rows, per_page):
+        assert not r[: start * n].any()
+        r[: start * n] = 7
+    addresses = [r.data_ptr() for r in rows]
+    for _ in range(2):
+        torch.cuda.synchronize()
+        free0 = torch.cuda.mem_get_info()[0]
+        expect = arena.bytes_to_back(most)
+        added = arena.resize(most)
+        assert added == expect > 0
+        assert abs(free0 - torch.cuda.mem_get_info()[0] - added) <= 64 << 20
+        for r, n in zip(rows, per_page):
+            assert (r[: start * n] == 7).all() and not r[start * n :].any()
+            r[start * n :] = 9
+        assert arena.resize(start) == -added
+        assert abs(free0 - torch.cuda.mem_get_info()[0]) <= 64 << 20
+        for r, n in zip(rows, per_page):
+            assert (r[: start * n] == 7).all()
+    assert [r.data_ptr() for r in rows] == addresses
+
+
+
+
 def test_works_beside_expandable_segments():
     code = textwrap.dedent(
         f"""
