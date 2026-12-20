@@ -249,7 +249,6 @@ def test_production_serves_several_requests_unless_opted_out():
     # One request per step: the batch-1 decode graph stays.
     assert multi_argv[multi_argv.index("--cuda-graph-max-bs-decode") + 1] == "1"
     assert multi_gib > one_gib  # the launch floor counts the larger host pool
-  # the launch floor counts the larger host pool
 
 
 def test_the_prod_argv_parses_with_its_memory_flags():
