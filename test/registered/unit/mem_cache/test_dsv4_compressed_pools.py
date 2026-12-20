@@ -424,9 +424,13 @@ class TestResizableContextPool(CustomTestCase):
 
     RATIOS, SOURCES = [0, 0, 2, 1, 1], [2, 3]
     START, MAX = FULL_SIZE // PAGE_SIZE, FULL_SIZE // PAGE_SIZE + 12
+    make_pool = TestV41KVPoolLayouts.make_pool
 
     def setUp(self):
         super().setUp()
+        override = get_context().override_server_args(page_size=PAGE_SIZE)
+        override.install()
+        self.addCleanup(override.restore)
         patcher = patch(
             "sglang.srt.layers.moe.hot_cache_vmm.VmmHotCacheBacking", _FakeRowBacking
         )

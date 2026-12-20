@@ -331,4 +331,3 @@ class ResizablePageRows:
                 rows[before:pages].zero_()
         self.backed_pages = int(pages)
         return delta
-
