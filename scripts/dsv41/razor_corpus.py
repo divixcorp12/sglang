@@ -11,7 +11,7 @@ from razor_inventory import MODEL, digest, require
 
 BANK = Path("/mnt/nvme4/mimo-reap/data")
 FILES = ("audited-trajectory-bank-v1/train.jsonl", "calibration-supplement-v3/normalized.jsonl")
-MIX = dict(repo=25, code=16, math=16, tools=13, long=10, research_qa=10, science=7, notebook=3)
+MIX = dict(repo=25, code=16, math=16, tools=16, long=10, research_qa=10, science=7)
 SEED = 121402
 SECRET = re.compile(r"(?i)(?:AKIA[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{24,}|sk-[a-z0-9_-]{26,}|"
                     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|bearer [a-z0-9._-]{24,}|"
@@ -29,7 +29,7 @@ def category(d):
     if source == "openthoughts3":
         return "code" if d["domain"] == "coding" else d["domain"]
     if source == "notebook":
-        return "notebook"
+        return "tools"
     if source in {"api_tools", "search_tools", "finance_agent"}:
         return "tools"
     if source == "scholar":
@@ -90,6 +90,15 @@ def build(out):
     family = {}
     seen = set()
     sketches = []
+    excluded = set()
+    with (BANK / "audited-trajectory-bank-v1/heldout.jsonl").open() as heldout:
+        for line in heldout:
+            record = json.loads(line)
+            excluded.add(record["split_group"])
+            seen.add(record["task_key"])
+            q = next((m["content"] for m in record["messages"] if m["role"] == "user"), "")
+            if isinstance(q, str) and q.strip():
+                sketches.append(signature(q))
     rows = []
     total = Counter()
     rejects = Counter()
@@ -107,7 +116,7 @@ def build(out):
         stream.seek(offset)
         d = json.loads(stream.readline())
         group = d["split_group"]
-        if not group or not d["messages"]:
+        if not group or group in excluded or not d["messages"]:
             continue
         messages = d["messages"]
         question = next((m.get("content") for m in messages if m["role"] == "user"), "")
