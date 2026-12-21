@@ -200,7 +200,8 @@ def execute(corpus, output, fallback, limit, smoke):
     for name, expected in read(inventory)["hashes"].items():
         require(digest(MODEL / name) == expected, name)
     groups = list(windows(manifest, limit))
-    require(sum(r["scored"] for rows in groups for r in rows) == 2000000, "fit count")
+    budget = 1000000 if "parent" in coverage else 2000000
+    require(sum(r["scored"] for rows in groups for r in rows) == budget, "fit count")
     if smoke:
         fit = [r for rows in groups for r in rows]
         groups = [[min(fit,key=lambda r:r["tokens"]),max(fit,key=lambda r:r["tokens"])]]

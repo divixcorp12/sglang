@@ -42,7 +42,7 @@ def build(parent, dest):
         for line in src:
             block(json.loads(line))
     # Domain totals, scored tokens only. Each independent family appears once.
-    quotas = dict(code=360000,repo=300000,tools=270000,long=70000)
+    quotas = dict(code=405000,repo=195000,tools=330000,long=70000)
     remaining = {(f,k):v//3 for f in "ABC" for k,v in quotas.items()}
     remaining["A","long"] += 1
     dev = Counter()
