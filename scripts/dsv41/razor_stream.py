@@ -79,7 +79,8 @@ def server(root, scratch):
                               context_length=32768, max_total_tokens=49152).argv()
     args[args.index("--enable-decoder-swa-bounded-replay"):args.index("--language-model-only")] = [
         "--no-enable-decoder-swa-bounded-replay"]
-    args.extend(["--forward-hooks", json.dumps(specs(scratch))])
+    if scratch is not None:
+        args.extend(["--forward-hooks", json.dumps(specs(scratch))])
     import socket
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
