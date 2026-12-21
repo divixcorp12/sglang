@@ -67,7 +67,7 @@ def prepare(out):
                                  max_bias=.02, min_spearman=.98, max_regret=.02,
                                  hardware=subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv"], text=True),
                                  torch_version=torch.__version__, python=sys.version, seed=121400,
-                                 masks="all-keep", codebook="mul1", domain_weights=None,
+                                 masks="all-keep", codebook="mul1", domain_weights=None, hot_mb=13200, mem_fraction_static=.80,
                                  replay="stride per chunk, approximately 128 samples", precision="EXL3",
                                  scope="synthetic text capacity only", export=False))
 
@@ -97,7 +97,8 @@ def run(root, data, capture):
     env = dict(os.environ)
     env.update(arm_env.base_env())
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    args = arm_env.ServerArgs(port=PORT, host="127.0.0.1").argv()
+    env["SGLANG_EXPERT_STREAM_HOT_GPU_MB"] = "13200"
+    args = arm_env.ServerArgs(port=PORT, host="127.0.0.1", mem_fraction_static="0.80").argv()
     if capture:
         args.extend(["--forward-hooks", json.dumps(specs(root))])
     with (root / "server.log").open("x") as log:
@@ -118,8 +119,14 @@ def run(root, data, capture):
                     (root / "armed").touch(exist_ok=False)
                 results = []
                 for item in data:
-                    requests.post(URL + "/flush_cache", timeout=60).raise_for_status()
-                    results.append(request(item["ids"], 1 if capture else 8))
+                    for attempt in range(41):
+                        flushed = requests.post(URL + "/flush_cache", timeout=60)
+                        if flushed.status_code != 400 or attempt == 40:
+                            flushed.raise_for_status()
+                            break
+                        time.sleep(.25)
+                    results.append(request(item["ids"], 8))
+                    write(root / f"request-{item['history']:03}.json", results[-1])
                 return results
         finally:
             (root / "armed").unlink(missing_ok=True)
