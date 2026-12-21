@@ -11,7 +11,7 @@ from razor_direct import MODEL, arm_env, checksum, load_layer, require, routed
 from sglang.srt.calibration.razor_hope.oracle import alternatives, coefficients, losses, normalize
 
 
-def batch(data, packed, direct=False):
+def batch(data, packed, direct=False, take=None):
     w13, w2, gate = packed
     x, original = data["x"], data["ids"].long()
     scores = F.softplus(x.float() @ gate[0].T).sqrt()
@@ -34,7 +34,7 @@ def batch(data, packed, direct=False):
     # Use delta weights to avoid cancellation from subtracting three large norms.
     gram = losses(vectors, sparse, gram=True)
     require(torch.isfinite(gram).all() and (gram[:, 0] == 0).all(), "invalid Gram")
-    result = coefficients(ids, gram)
+    result = coefficients(ids[:take], gram[:take])
     if not direct:
         return result
     target = data["y"].float()
@@ -47,7 +47,7 @@ def batch(data, packed, direct=False):
     require(torch.isfinite(observed).all(), "nonfinite direct")
     # Quantify the old cross-term estimator on identical inputs.
     cross = losses(vectors, sparse, target, gram=True)
-    return coefficients(ids, observed), result, coefficients(ids, cross)
+    return coefficients(ids[:take], observed[:take]), result, coefficients(ids[:take], cross[:take])
 
 
 def compare(parts):
