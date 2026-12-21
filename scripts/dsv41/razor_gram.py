@@ -29,6 +29,7 @@ def batch(data, packed, direct=False, take=None):
     out = torch.zeros_like(expanded, dtype=torch.float32)
     exl3_moe_accumulate_planned(out, expanded, torch.ones_like(flat, dtype=torch.float32),
                                plan, w13, w2, 10., plan.experts)
+    del expanded
     vectors = out.view(len(x), 8, -1)
     # At the all-keep parent the loss of doing nothing is exactly zero.
     # Use delta weights to avoid cancellation from subtracting three large norms.
@@ -38,6 +39,8 @@ def batch(data, packed, direct=False, take=None):
     if not direct:
         return result
     target = data["y"].float()
+    cross = losses(vectors, sparse, target, gram=True)
+    del vectors, out
     teacher = routed(x, original, data["weights"], w13, w2)
     require(torch.equal(teacher, target), "full batch replay drift")
     observed = torch.zeros_like(gram)
@@ -45,8 +48,6 @@ def batch(data, packed, direct=False, take=None):
         y = routed(x, ids[:, slots[k]], weights[:, k] / 1.5, w13, w2)
         observed[:, k] = (y - teacher).square().sum(1)
     require(torch.isfinite(observed).all(), "nonfinite direct")
-    # Quantify the old cross-term estimator on identical inputs.
-    cross = losses(vectors, sparse, target, gram=True)
     return coefficients(ids[:take], observed[:take]), result, coefficients(ids[:take], cross[:take])
 
 

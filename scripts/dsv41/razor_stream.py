@@ -181,6 +181,7 @@ def score(temp, attempt, rows, fallback):
             records[r["id"]] = dict(n=used, energy=energy, a=single, counts=support,
                                     edges=edge.int(), b=pair[tuple(edge)], support=pair_support[tuple(edge)])
         del packed
+        torch.cuda.empty_cache()
         path = attempt / f"{layer}.pt"
         torch.save(records, path)
         layers.append(checksum(path))
@@ -233,7 +234,8 @@ def execute(corpus, output, fallback, limit, smoke):
                     paths = capture(proc, scratch, corpus, rows, Path(work))
                     atomic(attempt/"capture.json",paths)
                     subprocess.run([sys.executable,__file__,"score",work,str(attempt),str(corpus),
-                                    json.dumps([r["id"] for r in rows]), json.dumps(fallback)],check=True)
+                                    json.dumps([r["id"] for r in rows]), json.dumps(fallback)],check=True,
+                                   env=dict(os.environ, PYTORCH_ALLOC_CONF="expandable_segments:True"))
                     hashes = read(attempt/"layers.json")
                     atomic(root/"complete.json",dict(pin=digest(pin),ids=[r["id"] for r in rows],
                            scored=sum(r["scored"] for r in rows),attempt=attempt.name,layers=hashes))
