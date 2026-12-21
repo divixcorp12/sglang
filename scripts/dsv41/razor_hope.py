@@ -78,6 +78,8 @@ def request(ids, generate=1):
 
 
 def run(root, data, capture):
+    from razor_resources import monitor
+
     env = dict(os.environ)
     env.update(arm_env.base_env())
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -87,23 +89,24 @@ def run(root, data, capture):
     with (root / "server.log").open("x") as log:
         proc = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            for _ in range(600):
-                require(proc.poll() is None, "server exited")
-                try:
-                    if requests.get(URL + "/health", timeout=2).ok:
-                        break
-                except requests.RequestException:
-                    pass
-                time.sleep(2)
-            else:
-                raise TimeoutError("startup")
-            if capture:
-                (root / "armed").touch(exist_ok=False)
-            results = []
-            for item in data:
-                requests.post(URL + "/flush_cache", timeout=60).raise_for_status()
-                results.append(request(item["ids"], 1 if capture else 8))
-            return results
+            with monitor(root, proc):
+                for _ in range(600):
+                    require(proc.poll() is None, "server exited")
+                    try:
+                        if requests.get(URL + "/health", timeout=2).ok:
+                            break
+                    except requests.RequestException:
+                        pass
+                    time.sleep(2)
+                else:
+                    raise TimeoutError("startup")
+                if capture:
+                    (root / "armed").touch(exist_ok=False)
+                results = []
+                for item in data:
+                    requests.post(URL + "/flush_cache", timeout=60).raise_for_status()
+                    results.append(request(item["ids"], 1 if capture else 8))
+                return results
         finally:
             (root / "armed").unlink(missing_ok=True)
             if proc.poll() is None:

@@ -61,9 +61,17 @@ def replay_layer(root, files, model, index, layer):
         sample = torch.arange(0, len(x), max(1, len(x)//128), device=x.device)
         x, ids, scores = x[sample], ids[sample], scores[sample]
         slots, weights, sparse = alternatives(scores)
-        teacher = exl3_moe_loop(x, data["weights"][sample], data["ids"][sample], w13, w2, 10.).float()
+        original = data["weights"][sample]
+        mass = original.float().sum(1)
+        if torch.allclose(mass, torch.ones_like(mass), atol=.001):
+            scale = 1.5
+        elif torch.allclose(mass, torch.full_like(mass, 1.5), atol=.001):
+            scale = 1.
+        else:
+            raise ValueError("unknown route scaling")
+        teacher = (exl3_moe_loop(x, original, data["ids"][sample], w13, w2, 10.) * scale).float()
         drift.append((teacher - data["y"][sample].float()).norm() / teacher.norm().clamp_min(1e-12))
-        direct = torch.stack([(exl3_moe_loop(x, weights[:, i], ids[:, slot], w13, w2, 10.).float()
+        direct = torch.stack([(exl3_moe_loop(x, weights[:, i] / scale, ids[:, slot], w13, w2, 10.).mul(scale).float()
                                - teacher).square().sum(1) for i, slot in enumerate(slots)], 1)
         vectors = exl3_moe_loop(x.repeat_interleave(8, 0), torch.ones_like(scores).reshape(-1, 1),
                                 ids.reshape(-1, 1), w13, w2, 10.).reshape(len(x), 8, -1)
