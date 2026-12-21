@@ -67,7 +67,8 @@ def prepare(out):
                                  max_bias=.02, min_spearman=.98, max_regret=.02,
                                  hardware=subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv"], text=True),
                                  torch_version=torch.__version__, python=sys.version, seed=121400,
-                                 masks="all-keep", codebook="mul1", domain_weights=None, hot_mb=13200, mem_fraction_static=.80,
+                                 masks="all-keep", codebook="mul1", domain_weights=None, hot_mb=10752, mem_fraction_static=.73,
+                                 context=8192, max_total_tokens=16384, decoder_replay=False, hicache=False,
                                  replay="stride per chunk, approximately 128 samples", precision="EXL3",
                                  scope="synthetic text capacity only", export=False))
 
@@ -97,8 +98,15 @@ def run(root, data, capture):
     env = dict(os.environ)
     env.update(arm_env.base_env())
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    env["SGLANG_EXPERT_STREAM_HOT_GPU_MB"] = "13200"
-    args = arm_env.ServerArgs(port=PORT, host="127.0.0.1", mem_fraction_static="0.80").argv()
+    # Serving only needs the final SWA tail past the last KV source. Calibration
+    # needs all prompt rows, so turn off both tail replay and its layer-major driver.
+    env["SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS"] = "0"
+    env["SGLANG_EXPERT_STREAM_HOT_GPU_MB"] = "10752"
+    args = arm_env.ServerArgs(port=PORT, host="127.0.0.1", mem_fraction_static="0.73",
+                              context_length=8192, max_total_tokens=16384).argv()
+    start = args.index("--enable-decoder-swa-bounded-replay")
+    end = args.index("--language-model-only")
+    args[start:end] = ["--no-enable-decoder-swa-bounded-replay"]
     if capture:
         args.extend(["--forward-hooks", json.dumps(specs(root))])
     with (root / "server.log").open("x") as log:
