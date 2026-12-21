@@ -74,8 +74,8 @@ def server(root, scratch):
     env = dict(os.environ)
     env.update(arm_env.base_env())
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS="0",
-               SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS="0", SGLANG_EXPERT_STREAM_HOT_GPU_MB="5376")
-    args = arm_env.ServerArgs(port=PORT, host="127.0.0.1", mem_fraction_static="0.56",
+               SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS="0", SGLANG_EXPERT_STREAM_HOT_GPU_MB="7168")
+    args = arm_env.ServerArgs(port=PORT, host="127.0.0.1", mem_fraction_static="0.62",
                               context_length=32768, max_total_tokens=49152).argv()
     args[args.index("--enable-decoder-swa-bounded-replay"):args.index("--language-model-only")] = [
         "--no-enable-decoder-swa-bounded-replay"]
