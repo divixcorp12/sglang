@@ -52,6 +52,12 @@ def prepare(out):
     require(inventory["verified_rows"] == 15360, "incomplete inventory")
     for name, expected in inventory["hashes"].items():
         require(digest(MODEL / name) == expected, name)
+    config = json.loads((MODEL / "config.json").read_text())["text_config"]
+    expected = dict(num_hidden_layers=40, hidden_size=5120, moe_intermediate_size=2304,
+                    n_routed_experts=384, num_experts_per_tok=6, n_shared_experts=1,
+                    hc_mult=4, routed_scaling_factor=1.5, engram_layer_ids=[1, 14],
+                    dspark_n_routed_experts=128, dspark_num_experts_per_tok=3)
+    require(all(config[k] == v for k, v in expected.items()), "architecture drift")
     data = list(histories())
     require(sum(len(d["ids"]) for d in data) == 100000, "token count")
     write(out / "corpus.json", data)
@@ -59,6 +65,10 @@ def prepare(out):
                                  corpus=checksum(out / "corpus.json"), target=digest(Path(arm_env.MODEL_PATH) / "config.json"),
                                  stages=[8192, 100000], scale=1.5, direct_layers=[0,1,14,*range(17,24),39],
                                  max_bias=.02, min_spearman=.98, max_regret=.02,
+                                 hardware=subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv"], text=True),
+                                 torch_version=torch.__version__, python=sys.version, seed=121400,
+                                 masks="all-keep", codebook="mul1", domain_weights=None,
+                                 replay="stride per chunk, approximately 128 samples", precision="EXL3",
                                  scope="synthetic text capacity only", export=False))
 
 
@@ -80,6 +90,10 @@ def request(ids, generate=1):
 def run(root, data, capture):
     from razor_resources import monitor
 
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", PORT))
     env = dict(os.environ)
     env.update(arm_env.base_env())
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")

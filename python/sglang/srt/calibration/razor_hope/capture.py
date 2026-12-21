@@ -19,7 +19,7 @@ def factory(config):
 
     def hook(module, inputs, output):
         nonlocal index
-        if torch.cuda.is_current_stream_capturing() or not (root / "armed").exists():
+        if not (root / "armed").exists() or (inputs[0].is_cuda and torch.cuda.is_current_stream_capturing()):
             return
         x, routing = inputs[:2]
         if len(x) <= 1:
