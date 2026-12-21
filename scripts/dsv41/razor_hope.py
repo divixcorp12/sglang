@@ -68,7 +68,7 @@ def prepare(out):
                                  hardware=subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv"], text=True),
                                  torch_version=torch.__version__, python=sys.version, seed=121400,
                                  masks="all-keep", codebook="mul1", domain_weights=None, hot_mb=10752, mem_fraction_static=.73,
-                                 context=8192, max_total_tokens=16384, decoder_replay=False, hicache=False,
+                                 context=8192, max_total_tokens=16384, decoder_replay=False, hicache=False, cpu_experts=False,
                                  replay="stride per chunk, approximately 128 samples", precision="EXL3",
                                  scope="synthetic text capacity only", export=False))
 
@@ -102,6 +102,7 @@ def run(root, data, capture):
     # needs all prompt rows, so turn off both tail replay and its layer-major driver.
     env["SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS"] = "0"
     env["SGLANG_EXPERT_STREAM_HOT_GPU_MB"] = "10752"
+    env["SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS"] = "0"
     args = arm_env.ServerArgs(port=PORT, host="127.0.0.1", mem_fraction_static="0.73",
                               context_length=8192, max_total_tokens=16384).argv()
     start = args.index("--enable-decoder-swa-bounded-replay")
