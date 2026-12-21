@@ -129,7 +129,7 @@ def analyze(parent,extension,out):
     rows,paths,meta = union(old,dataset(extension,"data2") if extension else None)
     fit = [r for r in rows if r["split"] in ("A","B","C")]
     require(sum(r["scored"] for r in fit)==(3000000 if extension else 2000000),"fit count")
-    target = dict(repo=19.5,code=40.5,tools=33,long=7)
+    target = {**dict.fromkeys(DOMAINS,0), **dict(repo=19.5,code=40.5,tools=33,long=7)}
     layers = []
     for layer in range(40):
         stats = {}
