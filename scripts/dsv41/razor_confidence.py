@@ -42,7 +42,7 @@ def union(old,new):
     return rows+more,paths+extra,coverage
 
 
-def choose(rows, stats, mix, seed):
+def choose(rows, stats, mix, seed, *, excluded=()):
     # Bootstrap whole families within each stratum. Penalize upper-tail single costs,
     # ignore poorly observed pair corrections, and protect extreme conditional damage.
     rng = np.random.default_rng(seed)
@@ -91,6 +91,7 @@ def choose(rows, stats, mix, seed):
         families += np.sum(seen,axis=0)
         conditional = np.sum(costs,axis=0)/np.maximum(tokens,1)
         protected[np.argsort(-conditional,kind="stable")[:4]] = True
+    protected[list(excluded)] = True
     eligible = (hits>=100)&(families>=30)&~protected
     weights = np.array([mix[d] for d in DOMAINS],float)
     weights /= weights.sum()
