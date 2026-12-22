@@ -35,3 +35,22 @@ def test_structured():
             "</｜DSML｜ calls><｜User｜><tool_result>done</tool_result><｜Assistant｜>answer")
     tags,calls,results = parse(text,[(i,i+1) for i in range(len(text))])
     assert calls==results==1 and not tags["failure"].any()
+
+def test_global_sequence(tmp_path):
+    import json
+    import pytest
+    from razor_control import validate_sequence
+    rows = [(dict(id="one",tokens=4097),None),(dict(id="two",tokens=3),None)]
+    for name, numbers in [("one",[0,1]),("two",[2])]:
+        folder = tmp_path/name
+        folder.mkdir()
+        paths = {f"layer-{l:02}-{i:06}.pt":"hash" for l in (0,39) for i in numbers}
+        (folder/"sha.json").write_text(json.dumps(paths))
+    assert validate_sequence(tmp_path,rows,(0,39))==3
+    for invalid in (0,3):
+        corrupt = dict(paths)
+        corrupt[f"layer-39-{invalid:06}.pt"] = corrupt.pop("layer-39-000002.pt")
+        (folder/"sha.json").write_text(json.dumps(corrupt))
+        with pytest.raises(ValueError,match="mismatched"):
+            validate_sequence(tmp_path,rows,(0,39))
+

@@ -27,8 +27,8 @@ def score(root, rows, layer):
         energy = dict.fromkeys(ARMS,0.)
         offset = 0
         files = read(folder/"sha.json")
-        for i,name in enumerate(sorted(p for p in files if p.startswith(f"layer-{layer:02}-"))):
-            require(name==f"layer-{layer:02}-{i:06}.pt" and digest(folder/name)==files[name],"batch sequence")
+        for name in sorted(p for p in files if p.startswith(f"layer-{layer:02}-")):
+            require(digest(folder/name)==files[name],"batch checksum")
             data = torch.load(folder/name,map_location="cuda",weights_only=True)
             n = len(data["x"])
             ids,loss = batch(data,packed,direct=layer==39,per_token=True)
@@ -55,6 +55,17 @@ def score(root, rows, layer):
             result[arm][row["id"]] = dict(n=k,energy=energy[arm],a=a.cpu(),counts=hits.cpu(),
                     edges=edge.int().cpu(),b=b[tuple(edge)].cpu(),support=pairs[tuple(edge)].cpu())
     return result
+
+def validate_sequence(folder, rows, layers):
+    first = 0
+    for row, _ in rows:
+        files = read(folder/row["id"]/"sha.json")
+        end = first + (row["tokens"] + 4095)//4096
+        expected = {f"layer-{layer:02}-{i:06}.pt" for layer in layers for i in range(first,end)}
+        require(set(files)==expected,"noncontiguous or mismatched batches")
+        first = end
+    return first
+
 
 
 def parent(out):
@@ -139,7 +150,9 @@ def main(out,root):
     cap = read(root/"capture.json")
     require(cap["selection"]==digest(root/"selection.json") and cap["dev"]==[r["token_sha"] for r,_ in dev],"capture drift")
     cfg = dict(rev=revision(),capture=digest(root/"capture.json"),base=digest(out/"base.json"))
-    pin = root/"analysis.json"
+    validate_sequence(root/"fit",selected,range(40))
+    validate_sequence(root/"dev",dev,AUDIT)
+    pin = root/"analysis-v2.json"
     if not pin.exists():
         atomic(pin,cfg)
     require(read(pin)==cfg,"stale analysis")
