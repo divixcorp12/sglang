@@ -18,6 +18,39 @@ QUOTAS = dict(repo=146,code=94,math=94,tools=93,long=58,research_qa=59,science=4
 def near(sig,others):
     return any(len(sig&x)>=.75*max(len(sig),len(x)) for x in others)
 
+def expanded():
+    from razor_repairs import SOURCE
+    yield from candidates()
+    with (BANK/SOURCE).open("rb") as f:
+        while True:
+            pos = f.tell()
+            raw = f.readline()
+            if not raw:
+                break
+            d = json.loads(raw)
+            if (d["source"]=="swe_hero" and d["split"]=="train" and d["source_split"]=="train"
+                    and d["valid_tokens"]>40000 and not d.get("truncated") and not d.get("synthetic_repetition")
+                    and d.get("source_license") and d.get("revision")):
+                yield sha("extended"+d["sample_id"]),SOURCE,pos,"repo",d["valid_tokens"]
+
+
+def training_turns(d):
+    if d["source"]!="swe_hero":
+        return d["messages"]
+    messages = d["messages"]
+    end = None
+    for i,m in enumerate(messages):
+        if i>32:
+            break
+        if i>=13 and m["role"]=="tool" and m.get("content") and "command" in str(messages[i-1].get("tool_calls")):
+            end = i+1
+            if i>=21:
+                break
+    if end is None:
+        raise ValueError("missing result")
+    return messages[:end]
+
+
 
 def match(rows):
     rng = random.Random(2414)
@@ -66,7 +99,7 @@ def main(out,root):
     remaining = QUOTAS.copy()
     rejected = Counter()
     accepted = []
-    pool = sorted(candidates())
+    pool = sorted(expanded())
     for pass_id in (0,1):
         for key,file,offset,domain,size in pool:
             if len(accepted)>=585:
@@ -91,7 +124,8 @@ def main(out,root):
                 rejected["near"]+=1
                 continue
             try:
-                text,ids = render(tok,d["messages"])
+                turns = training_turns(d)
+                text,ids = render(tok,turns)
             except (ValueError,KeyError,TemplateError,TypeError):
                 rejected["render"]+=1
                 continue
@@ -99,12 +133,12 @@ def main(out,root):
             if not 2048<=n<=32760 or n%4096==1:
                 rejected["length"]+=1
                 continue
-            if n>=16384 and d["source"] in ("search_tools","swe_smith","swe_hero"):
+            if n>=16384 and d["source"]=="search_tools":
                 domain = "long"
             if not pass_id and not remaining[domain]:
                 continue
             ident.update(content=sha(text),token_sha=sha(json.dumps(ids)))
-            prefix = sha(json.dumps(ids[:2048]))
+            prefix = sha(json.dumps(ids[:2048])) if domain!="repo" else sha(json.dumps(ids[-2048:]))
             if seen.intersection(ident.values()) or prefix in seen:
                 rejected["exact"]+=1
                 continue
@@ -114,7 +148,7 @@ def main(out,root):
             remaining[domain]=max(0,remaining[domain]-1)
             accepted.append(dict(**ident,id=key,domain=domain,tokens=n,source_file=file,offset=offset,
                 dataset=d["dataset"],source=d["source"],license=d["source_license"],revision=d["revision"],
-                source_split=d.get("source_split"),roles=Counter(x["role"] for x in d["messages"]),fill=pass_id))
+                source_split=d.get("source_split"),roles=Counter(x["role"] for x in turns),partial=len(turns)<len(d["messages"]),fill=pass_id))
             (root/(key+".json")).write_text(json.dumps(ids))
             if len(accepted)%100==0:
                 print(len(accepted),remaining,flush=True)

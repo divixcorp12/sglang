@@ -74,7 +74,7 @@ def choose_block(block,screen):
 
 
 def main(out,root):
-    bank = out/"bank1"
+    bank = out/"bank2"
     meta = read(bank/"bank.json")
     require(meta["manifest"]==digest(bank/"manifest.jsonl"),"bank")
     records = {r["id"]:r for r in map(json.loads,(bank/"manifest.jsonl").read_text().splitlines())}
