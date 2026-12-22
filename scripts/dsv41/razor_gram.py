@@ -11,7 +11,7 @@ from razor_direct import MODEL, arm_env, checksum, load_layer, require, routed
 from sglang.srt.calibration.razor_hope.oracle import alternatives, coefficients, losses, normalize
 
 
-def batch(data, packed, direct=False, take=None):
+def batch(data, packed, direct=False, take=None, *, per_token=False):
     w13, w2, gate = packed
     x, original = data["x"], data["ids"].long()
     scores = F.softplus(x.float() @ gate[0].T).sqrt()
@@ -35,6 +35,8 @@ def batch(data, packed, direct=False, take=None):
     # Use delta weights to avoid cancellation from subtracting three large norms.
     gram = losses(vectors, sparse, gram=True)
     require(torch.isfinite(gram).all() and (gram[:, 0] == 0).all(), "invalid Gram")
+    if per_token and not direct:
+        return ids, gram
     result = coefficients(ids[:take], gram[:take])
     if not direct:
         return result
@@ -48,6 +50,8 @@ def batch(data, packed, direct=False, take=None):
         y = routed(x, ids[:, slots[k]], weights[:, k] / 1.5, w13, w2)
         observed[:, k] = (y - teacher).square().sum(1)
     require(torch.isfinite(observed).all(), "nonfinite direct")
+    if per_token:
+        return ids, observed
     return coefficients(ids[:take], observed[:take]), result, coefficients(ids[:take], cross[:take])
 
 

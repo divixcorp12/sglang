@@ -48,7 +48,7 @@ def paired(records, a, b):
                 ("pass" if states == {"pass"} else "inconclusive"))
 
 
-def caching(rows, root):
+def caching(rows, root, layers=LAYERS):
     todo = [(r,c) for r,c in rows if not (root/r["id"]).exists()]
     if not todo:
         return
@@ -60,7 +60,7 @@ def caching(rows, root):
                 capture(proc,Path(scratch),c,[r],Path(temp))
                 keep = Path(temp)/"keep"
                 keep.mkdir()
-                for l in LAYERS:
+                for l in layers:
                     for p in (Path(temp)/r["id"]).glob(f"layer-{l:02}-*.pt"):
                         p.rename(keep/p.name)
                 atomic(keep/"sha.json",{p.name:digest(p) for p in keep.iterdir()})
