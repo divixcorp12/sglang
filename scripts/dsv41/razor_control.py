@@ -120,14 +120,14 @@ def analyze(out,root,rows):
     return reports
 
 
-def audit(root,reports,dev):
+def audit(root,reports,dev,cache=None):
     checks = {}
     for layer in AUDIT:
         masks = {name+k:v["mask"] for name,report in reports[layer].items() for k,v in report["sets"].items()}
         require(all(len(v)==int(k[-1]) for k,v in masks.items()),"abstention")
         path = root/f"direct-{layer}.json"
         if not path.exists():
-            atomic(path,replay(layer,dev,root/"dev",masks))
+            atomic(path,replay(layer,dev,cache or root/"dev",masks))
         result = read(path)
         require(result["masks"]==masks,"mask drift")
         comparisons = {}
