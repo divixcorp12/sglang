@@ -49,7 +49,7 @@ def check(messages,f,e,p):
             and "The file" in messages[e+1]["content"],"repair")
     for i in range(f+2,p,2):
         path = action(messages[i])[1].get("path","")
-        if path and path.split("/")[-1] in cmd:
+        if path and path.split("/")[-1] in re.findall(r"[\w.-]+\.py\b",cmd):
             require(action(messages[i])[1]["command"]=="view","modified test")
     return cmd,patch["path"]
 
