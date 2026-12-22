@@ -22,6 +22,20 @@ def test_scope():
     assert paths["swap7"]==CORE[:6]+[1]
     assert all(not set(v)&set(IDS) for v in paths.values())
 
+def test_screen_fails_closed():
+    from razor_quality_report import screen
+    plan = dict(layers={"1":dict(masks={"0":[],"1":[1]},stride=7)})
+    b = dict(valid=True,point=-1.,upper=-.1)
+    row = dict(stable=True,weak=[],domains={"code":dict(controls={"stage":dict(limits={"1":b})})})
+    details = {1:{"1":row}}
+    assert screen(plan,details,1,True)["size"]==7
+    row["weak"] = [1]
+    assert screen(plan,details,1,True)["size"]==0
+    row.update(weak=[],stable=False)
+    assert screen(plan,details,1,True)["size"]==0
+    assert screen(plan,details,1,False)["size"]==7
+
+
 def test_zero_and_boundary():
     import numpy as np
     from razor_quality_report import select, contrasts

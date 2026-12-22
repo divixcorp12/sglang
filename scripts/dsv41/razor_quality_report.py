@@ -16,6 +16,20 @@ def select(layer,spec,passed):
     ids = guard(layer,spec["masks"][key])
     return dict(key=key,ids=ids,rows=len(ids),size=len(ids)*spec["stride"])
 
+def screen(plan,details,limit,strict):
+    selected = {}
+    for l,table in details.items():
+        passed = {}
+        for key,row in table.items():
+            bounds = [item["limits"][str(limit)] for domain in row["domains"].values()
+                      for item in domain["controls"].values()]
+            passed[key] = bool(bounds) and all(b["valid"] and b["upper" if strict else "point"]<=0 for b in bounds)
+            if strict:
+                passed[key] &= row["stable"] and not row["weak"]
+        selected[l] = select(l,plan["layers"][str(l)],passed)
+    return dict(layers=selected,size=sum(s["size"] for s in selected.values()))
+
+
 
 def contrasts(loss,ref,energy,noise,draws,limit):
     denom = draws@energy
@@ -93,12 +107,13 @@ def main(out,root):
                 passed[key] = accepted
             selected[l] = select(l,plan["layers"][str(l)],passed)
         size = sum(x["size"] for x in selected.values())
-        frontier[str(limit)] = dict(layers=selected,size=size,fraction=size/total)
+        frontier[str(limit)] = dict(layers=selected,size=size,fraction=size/total,
+            observed=screen(plan,details,limit,False),supported_stable=screen(plan,details,limit,True))
         print(limit,[x["key"] for x in selected.values()],size,size/total)
     # This control has no end-to-end quality receipt. Fail closed even if local gates clear.
     result = dict(frontier=frontier,details=details,critical=critical,denominator=total,
                   strict_bytes=0,export=False,resume=False,plan=digest(root/"plan.json"))
-    atomic(root/"frontier.json",result)
+    atomic(root/"screened-frontier.json",result)
 
 
 if __name__=="__main__":
