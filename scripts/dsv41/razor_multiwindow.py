@@ -94,7 +94,7 @@ def design(out,root):
     return plan
 
 
-def collect(out,root,plan):
+def collect(out,root,plan,*,window_fn=None):
     todo = [r for r in plan["records"].values() if not (root/r["id"]).exists()]
     if not todo:
         return
@@ -110,7 +110,7 @@ def collect(out,root,plan):
                 result = capture(proc,Path(work),out/"bank2",[dict(r,split="multi")],path)[r["id"]]
                 cache = path/"cache"
                 cache.mkdir()
-                spans = windows(r["tokens"])
+                spans = windows(r["tokens"]) if window_fn is None else window_fn(r)
                 files = {}
                 for l in AUDIT:
                     parts = sorted((path/r["id"]).glob(f"layer-{l:02}-*.pt"))
