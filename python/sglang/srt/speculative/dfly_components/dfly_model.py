@@ -67,7 +67,8 @@ class DFlyFusion(nn.Module):
 
     def fuse(self, *, embed: torch.Tensor, target_hidden: torch.Tensor) -> torch.Tensor:
         """[batch, hidden] each -> slot 0's block input, [batch, hidden]."""
-        raise NotImplementedError("DFlyFusion.fuse")
+        joined = torch.cat((self.enorm(embed), self.hnorm(target_hidden)), dim=-1)
+        return embed + self.gate.to(embed.dtype) * self.eh_proj(joined)
 
 
 class DFlyHyperConnection(nn.Module):
@@ -95,11 +96,30 @@ class DFlyHyperConnection(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``streams`` [..., hc_mult, hidden] -> FP32 ``pre`` [..., hc_mult],
         ``post`` [..., hc_mult] and ``comb`` [..., hc_mult (to), hc_mult (from)]."""
-        raise NotImplementedError("DFlyHyperConnection.coefficients")
+        flat = streams.flatten(-2).float()
+        rms_scale = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.rms_eps)
+        mixes = nn.functional.linear(flat, self.fn.float()) * rms_scale
+        n = self.hc_mult
+        pre_mixes, post_mixes, comb_mixes = mixes.split((n, n, n * n), dim=-1)
+        pre_base, post_base, comb_base = self.base.float().split((n, n, n * n))
+        pre_scale, post_scale, comb_scale = self.scale.float().unbind()
+        pre = torch.sigmoid(pre_base + pre_mixes * pre_scale) + self.hc_eps
+        post = 2 * torch.sigmoid(post_base + post_mixes * post_scale)
+        comb_logits = comb_base + comb_mixes * comb_scale
+        return pre, post, self._sinkhorn(comb_logits.unflatten(-1, (n, n)))
+
+    def _sinkhorn(self, logits: torch.Tensor) -> torch.Tensor:
+        comb = torch.softmax(logits, dim=-1) + self.hc_eps
+        comb = comb / (comb.sum(-2, keepdim=True) + self.hc_eps)
+        for _ in range(self.sinkhorn_iters - 1):
+            comb = comb / (comb.sum(-1, keepdim=True) + self.hc_eps)
+            comb = comb / (comb.sum(-2, keepdim=True) + self.hc_eps)
+        return comb
 
     def collapse(self, *, streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
         """-> [..., hidden] in the dtype of ``streams``, summed in FP32."""
-        raise NotImplementedError("DFlyHyperConnection.collapse")
+        weighted = streams.float() * pre.float().unsqueeze(-1)
+        return weighted.sum(-2).to(streams.dtype)
 
     def expand(
         self,
@@ -111,7 +131,9 @@ class DFlyHyperConnection(nn.Module):
     ) -> torch.Tensor:
         """``out`` [..., hidden], ``residual`` [..., hc_mult, hidden] -> new streams
         in the dtype of ``residual``, mixed in FP32."""
-        raise NotImplementedError("DFlyHyperConnection.expand")
+        added = post.float().unsqueeze(-1) * out.float().unsqueeze(-2)
+        mixed = added + comb.float() @ residual.float()
+        return mixed.to(residual.dtype)
 
 
 class DFlyAttention(nn.Module):
