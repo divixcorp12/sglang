@@ -17,6 +17,7 @@ from unittest import mock
 import torch
 from torch import nn
 
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -127,7 +128,9 @@ class FakeTarget:
             ngram_embedding_manager=mock.Mock(),
             spec_algorithm=SimpleNamespace(),
             token_to_kv_pool=object(),
-            req_to_token_pool=SimpleNamespace(size=4),
+            req_to_token_pool=ReqToTokenPool(
+                size=4, max_context_len=8, device="cpu", enable_memory_saver=False
+            ),
             req_pool_size=4,
             capture_tail_hooks=[],
         )
@@ -408,6 +411,16 @@ class TestDecodeStateHandoff(WorkerTestCase):
         self.assertEqual(self.draft.seen[26], verify_marker(2, BLOCK_SIZE + 4))
         self.assertEqual(self.reader.picks[14], saved_picks(2, 2))
         self.assertEqual(self.reader.picks[26], saved_picks(2, BLOCK_SIZE + 4))
+
+    def test_a_request_on_the_pools_last_row_decodes(self):
+        worker = self.build_worker()
+        last_row = max(self.target.model_runner.req_to_token_pool.free_slots)
+
+        result = self.decode(
+            worker, [("a", last_row, 10, 5)], predictions(([], MASK_TOKEN_ID))
+        )
+
+        self.assertEqual(result.accept_lens.tolist(), [1])
 
     def assert_next_step_is_warm_up(self, worker, rid: str) -> None:
         result = self.decode(worker, [(rid, 1, 11, 60)], predictions((DRAFTS, 200)))
