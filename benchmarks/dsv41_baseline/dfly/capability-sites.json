@@ -1,7 +1,7 @@
 {
   "schema": "f220-capability-sites/1",
   "feature": "F220",
-  "status": "seeded_from_survey",
+  "status": "reconciled",
   "base_commit": "cd42e9b091",
   "identity": "An entry is (path, symbol, occurrence). occurrence counts matches of `expression` inside `symbol`, from 1. line_at_survey is a locator only.",
   "shared_predicate": "is_linear_chain_target_verify(): true only for DSPARK and DFLY",
@@ -22,9 +22,36 @@
     "specified_count": 50,
     "specified_list": "D5 gives a count only, with no per-site list, so differences cannot be attributed to particular entries.",
     "surveyed": "See `sites`: calls outside speculative/spec_info.py, calls inside spec_info.py, and derived reads of a stored answer (derived_from).",
-    "additions": [],
+    "method": "Text search of python/sglang for is_dspark(, is_dflash_family(, is_linear_chain_target_verify( and is_dfly( at delivery-report time, matched to `sites` by path and containing symbol. line_at_survey values were not refreshed.",
+    "count": {
+      "base_direct_calls_outside_spec_info": 51,
+      "base_direct_calls_inside_spec_info": 10,
+      "against_specified": "D5 says 50. The survey finds 51 outside spec_info.py; without a D5 list the extra one cannot be identified."
+    },
+    "replaced_by_shared_predicate": [
+      "layers/attention/graph_variants.py create_dsv41_candidate_graph_variants",
+      "layers/attention/deepseek_v4_backend.py DeepseekV4AttnBackend.shared_read_ends",
+      "layers/attention/deepseek_v4_backend.py DeepseekV4AttnBackend.__init__ (needs_cpu_seq_lens)",
+      "managers/scheduler.py Scheduler._copy_result_to_cpu"
+    ],
+    "additions": [
+      {"path": "python/sglang/srt/managers/scheduler.py", "symbol": "Scheduler.handle_generate_request", "expression": "is_dfly()", "condition": "DFLY request validation beside the unchanged DFlash-family branch (the split entry)", "covering_test": "test/registered/unit/spec/dfly/test_request_validation.py"},
+      {"path": "python/sglang/srt/model_executor/pool_configurator.py", "symbol": "DSV4PoolConfigurator.__init__", "expression": "not is_dfly()", "condition": "speculative_algorithm is not None reserved one draft KV row; DFLY reserves none", "covering_test": "test/registered/unit/model_executor/test_pool_configurator.py::TestSWAPoolFloor::test_dsv4_dfly_reserves_no_draft_kv"},
+      {"path": "python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py", "symbol": "DecodeCudaGraphRunner.get_spec_info", "expression": "is_dfly()", "condition": "return_final_hidden for the DFLY verify capture input", "covering_test": "test/registered/unit/spec/dfly/test_verify.py"},
+      {"path": "python/sglang/srt/arg_groups/boundary_reduction.py", "symbol": "resolve_boundary_reduction", "expression": "not in (None, \"DFLY\")", "condition": "the DFly2 drafter config is not read as an HF model config", "covering_test": "test/registered/unit/spec/dfly/test_launch.py"},
+      {"path": "python/sglang/srt/speculative/spec_info.py", "symbol": "SpeculativeAlgorithm", "expression": "is_dfly()", "condition": "new predicate, carries_draft_hidden_states, handler, verify width and worker dispatch", "covering_test": "test/registered/unit/spec/dfly/test_capabilities.py"}
+    ],
     "removals": [],
     "relocations": [],
+    "coverage_by_category": {
+      "shared_target_verification": "test_capabilities.py and test_launch.py, test_verify.py for the capture input",
+      "draft_only": "test_capabilities.py capability answers (is_dspark, is_dflash_family and has_draft_kv false for DFLY, existing answers unchanged); the sites themselves are not each executed",
+      "unrelated_algorithm": "test_capabilities.py unchanged existing answers and DFLY false answers; the sites themselves are not each executed",
+      "unsupported_platform": "test_launch.py refusals (CUDA only, HIP, PP, PD, DP, CP, LoRA, HiCache with sharded KV). No Triton, HIP-radix or NPU code is executed."
+    },
+    "coverage_gaps": [
+      "No test drives the unified-memory-pool DFLY refusal (kv_cache_hook.handle_unified_memory_pool)."
+    ],
     "final_reconciliation_owner": "T39"
   },
   "sites": [
