@@ -8,11 +8,17 @@ routing are always FP32.
 
 from __future__ import annotations
 
+import functools
 from typing import Callable, Protocol, Sequence
 
 import msgspec
 import torch
 from torch import nn
+
+from sglang.srt.layers.rotary_embedding.yarn import (
+    yarn_find_correction_range,
+    yarn_linear_ramp_mask,
+)
 
 
 class DFlyRopeConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -152,31 +158,76 @@ class DFlyAttention(nn.Module):
         self.wo_b = _linear(shape.o_groups * shape.o_lora_rank, shape.hidden_size)
         self.attn_sink = _fp32_parameter(shape.num_heads)
 
+    @staticmethod
+    @functools.cache
+    def _frequencies(
+        rope: DFlyRopeConfig, rope_dim: int, device: torch.device
+    ) -> torch.Tensor:
+        low, high = yarn_find_correction_range(
+            rope.beta_fast,  # pyright: ignore[reportArgumentType]
+            rope.beta_slow,  # pyright: ignore[reportArgumentType]
+            rope_dim,
+            rope.theta,
+            rope.original_seq_len,
+        )
+        ramp = yarn_linear_ramp_mask(low, high, rope_dim // 2, torch.float32, device)
+        exponent = torch.arange(0, rope_dim, 2, dtype=torch.float32, device=device)
+        freqs = rope.theta ** (-exponent / rope_dim)
+        return freqs * (1 - ramp) + freqs / rope.factor * ramp
+
     def rotate(
         self, *, x: torch.Tensor, positions: torch.Tensor, inverse: bool = False
     ) -> torch.Tensor:
         """RoPE on the last ``rope_dim`` channels of ``x``; ``positions``
         [batch, slots] matches the leading dims of ``x``, the rest broadcast."""
-        raise NotImplementedError("DFlyAttention.rotate")
+        rope_dim = self.shape.rope_dim
+        head, tail = x[..., :-rope_dim], x[..., -rope_dim:].float()
+        positions = positions.reshape(
+            positions.shape + (1,) * (x.dim() - positions.dim())
+        )
+        angle = positions.float() * self._frequencies(
+            self.shape.rope, rope_dim, x.device
+        )
+        cos, sin = angle.cos(), angle.sin()
+        if inverse:
+            sin = -sin
+        real, imag = tail[..., 0::2], tail[..., 1::2]
+        turned = torch.stack(
+            (real * cos - imag * sin, real * sin + imag * cos), dim=-1
+        ).flatten(-2)
+        return torch.cat((head, turned.to(x.dtype)), dim=-1)
 
     def query(self, *, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """[batch, slots, hidden] -> rotated [batch, slots, num_heads, head_dim]."""
-        raise NotImplementedError("DFlyAttention.query")
+        query = self.wq_b(self.q_norm(self.wq_a(x)))
+        query = query.unflatten(-1, (self.shape.num_heads, self.shape.head_dim))
+        return self.rotate(x=query, positions=positions)
 
     def block_keys(self, *, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """[batch, slots, hidden] -> rotated [batch, slots, head_dim]."""
-        raise NotImplementedError("DFlyAttention.block_keys")
+        return self.rotate(x=self.kv_norm(self.wkv(x)), positions=positions)
 
     def attend(
         self, *, query: torch.Tensor, keys: torch.Tensor, mask: torch.Tensor
     ) -> torch.Tensor:
         """``keys`` [batch, keys, head_dim] are key and value for every head;
         ``mask`` [batch, keys] is True where valid -> [batch, slots, num_heads, head_dim]."""
-        raise NotImplementedError("DFlyAttention.attend")
+        values = keys.float()
+        scores = torch.einsum("bshd,bkd->bshk", query.float(), values)
+        scores = scores * self.shape.head_dim**-0.5
+        scores = scores.masked_fill(~mask[:, None, None, :], float("-inf"))
+        # The sink's value is zero, so it only enlarges the softmax denominator.
+        sink = self.attn_sink.float()[:, None].expand(*scores.shape[:-1], 1)
+        probs = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
+        return torch.einsum("bshk,bkd->bshd", probs, values).to(query.dtype)
 
     def project_output(self, o: torch.Tensor) -> torch.Tensor:
         """[batch, slots, num_heads, head_dim] -> [batch, slots, hidden]."""
-        raise NotImplementedError("DFlyAttention.project_output")
+        groups = self.shape.o_groups
+        grouped = o.flatten(-2).unflatten(-1, (groups, -1))
+        weight = self.wo_a.weight.unflatten(0, (groups, self.shape.o_lora_rank))
+        latent = torch.einsum("bsgd,grd->bsgr", grouped, weight)
+        return self.wo_b(latent.flatten(-2))
 
     def forward(
         self,
@@ -188,7 +239,16 @@ class DFlyAttention(nn.Module):
     ) -> torch.Tensor:
         """Every slot attends all context keys and all block keys. ``context_keys``
         [batch, keys, head_dim] are already rotated."""
-        raise NotImplementedError("DFlyAttention.forward")
+        block_keys = self.block_keys(x=x, positions=positions)
+        keys = torch.cat((context_keys.to(block_keys.dtype), block_keys), dim=1)
+        mask = torch.cat(
+            (context_mask, context_mask.new_ones(block_keys.shape[:2])), dim=1
+        )
+        query = self.query(x=x, positions=positions)
+        o = self.attend(query=query, keys=keys, mask=mask)
+        return self.project_output(
+            self.rotate(x=o, positions=positions, inverse=True)
+        )
 
 
 class DFlyMoE(nn.Module):
