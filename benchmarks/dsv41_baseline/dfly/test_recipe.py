@@ -16,6 +16,7 @@ DSPARK_ONLY_ENV = (
     "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH",
 )
 HOT_CACHE_ENV = "SGLANG_EXPERT_STREAM_HOT_GPU_MB"
+VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
 
 
 def _without(argv, flags):
@@ -58,6 +59,12 @@ def test_the_dfly_env_drops_only_dspark_draft_settings_and_sets_its_own_hot_cach
         if not key.startswith("SGLANG_DSPARK_") and key not in DSPARK_ONLY_ENV
     }
     assert env == {**expected, HOT_CACHE_ENV: "5000"}
+
+
+def test_the_dfly_arm_keeps_production_victim_lanes_unless_told_fewer():
+    production = arm_env.prod_env()[VICTIM_LANES_ENV]
+    assert arm.dfly_recipe().env[VICTIM_LANES_ENV] == production
+    assert arm.dfly_recipe(victim_lanes="4").env[VICTIM_LANES_ENV] == "4"
 
 
 def test_the_dspark_arm_is_the_production_recipe_on_a_private_port():
