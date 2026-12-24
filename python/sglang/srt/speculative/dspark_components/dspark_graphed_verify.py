@@ -8,10 +8,45 @@ graph and the narrowed gather both off: the EXL3 eager MoE, the path DSpark veri
 from sglang.srt.environ import envs
 
 
-def forward_verify_with_reverify(model_runner, forward):
+def forward_verify_with_reverify(
+    model_runner, forward, *, attempt_capture=None, capture_rows=()
+):
     """Run a target verify; re-run it eagerly when its narrowed expert gather overflowed.
 
-    ``forward`` runs the verify and returns an object with ``can_run_cuda_graph``. The flag is read after every verify
+    ``forward`` runs the verify and returns an object with ``can_run_cuda_graph``. Returns that object.
+
+    With ``attempt_capture``, every forward is one capture attempt over ``capture_rows`` and the return is
+    ``(out, completion)``: the completion is that of the forward whose output is returned. A raise leaves no
+    attempt open.
+    """
+    if attempt_capture is None:
+        return _reverify_on_overflow(model_runner, forward)
+
+    generation = None
+
+    def captured_forward():
+        nonlocal generation
+        if generation is not None:
+            attempt_capture.invalidate_attempt(generation=generation)
+        generation = attempt_capture.begin_attempt(capture_rows=capture_rows)
+        return forward()
+
+    try:
+        out = _reverify_on_overflow(model_runner, captured_forward)
+        completion = attempt_capture.complete_attempt(
+            generation=generation, target_hidden=out.logits_output.hidden_states
+        )
+    except BaseException:
+        if generation is not None:
+            attempt_capture.invalidate_attempt(generation=generation)
+        raise
+    return out, completion
+
+
+def _reverify_on_overflow(model_runner, forward):
+    """The forward, or its eager replacement after an expert gather overflow.
+
+    The flag is read after every verify
     on a narrowed gather, graphed or not: the gather is chosen by route count, not by whether a graph runs, so a verify
     the runner declined to graph (replace_embeds, a refused attention key) overflows the same way. One host read,
     before anything reads the logits.

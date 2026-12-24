@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
@@ -53,6 +53,12 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dfly_components.dfly_context import (
+        DFlyTopkCapture,
+        DFlyVerifyCompletion,
+    )
+
 _is_hip = is_hip()
 _is_npu = is_npu()
 
@@ -81,6 +87,7 @@ def verify_logits_adjustments_are_noop(sampling_info) -> bool:
 class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
+    completion: Optional[DFlyVerifyCompletion] = None
 
 
 def candidate_request_length_bound(
@@ -286,6 +293,7 @@ class TargetVerifyExecutor:
         verify_ids_2d: torch.Tensor,
         verify_window: VerifyWindow,
         sampling_info,
+        attempt_capture: Optional[DFlyTopkCapture] = None,
     ) -> TargetVerifyResult:
         verify_w = self.verify_num_draft_tokens
         positions_2d = verify_window.positions_2d
@@ -299,8 +307,15 @@ class TargetVerifyExecutor:
             capture_hidden_mode=CaptureHiddenMode.FULL,
             live_seq_lens_cpu=batch.seq_lens_cpu,
             kv_loc_plan=verify_window.kv_loc_plan,
+            return_final_hidden=attempt_capture is not None,
         )
         batch.out_cache_loc = verify_cache_loc
+        capture_rows = ()
+        if attempt_capture is not None:
+            capture_rows = tuple(
+                tuple(range(start, start + verify_w))
+                for start in range(0, verify_ids_2d.numel(), verify_w)
+            )
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if not self._verify_backend_self_adds_seq_lens():
@@ -316,6 +331,8 @@ class TargetVerifyExecutor:
             verify_input=verify_input,
             seq_lens_cpu_backup=seq_lens_cpu_backup,
             seq_lens_sum_backup=seq_lens_sum_backup,
+            attempt_capture=attempt_capture,
+            capture_rows=capture_rows,
         )
 
         if sampling_info is not None:
@@ -334,6 +351,8 @@ class TargetVerifyExecutor:
         verify_input: DFlashVerifyInput,
         seq_lens_cpu_backup,
         seq_lens_sum_backup,
+        attempt_capture: Optional[DFlyTopkCapture] = None,
+        capture_rows: tuple[tuple[int, ...], ...] = (),
     ) -> TargetVerifyResult:
         if verify_input.live_seq_lens_cpu is None and self._target_is_dsv41:
             verify_input.candidate_max_seq_len_upper_bound = (
@@ -345,7 +364,8 @@ class TargetVerifyExecutor:
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
 
-        target_out = forward_verify_with_reverify(
+        # Any: the return is a pair only when a capture is passed.
+        forwarded: Any = forward_verify_with_reverify(
             self.target_worker.model_runner,
             lambda: self.target_worker.forward_batch_generation(
                 batch=None,
@@ -353,10 +373,16 @@ class TargetVerifyExecutor:
                 is_verify=True,
                 skip_attn_backend_init=True if not _is_npu else None,
             ),
+            attempt_capture=attempt_capture,
+            capture_rows=capture_rows,
+        )
+        target_out, completion = (
+            (forwarded, None) if attempt_capture is None else forwarded
         )
         return TargetVerifyResult(
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
+            completion=completion,
         )
 
     def commit_hidden(
