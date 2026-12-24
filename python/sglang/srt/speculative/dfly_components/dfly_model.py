@@ -15,6 +15,7 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.rotary_embedding.yarn import (
     yarn_find_correction_range,
     yarn_linear_ramp_mask,
@@ -313,14 +314,27 @@ class DFlyMoE(nn.Module):
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``x`` [tokens, hidden] -> ``expert_ids`` and FP32 ``weights``
         [tokens, top_k]."""
-        raise NotImplementedError("DFlyMoE.route")
+        logits = nn.functional.linear(x.float(), self.gate.weight.float())
+        scores = nn.functional.softplus(logits).sqrt()
+        biased = scores + self.gate.bias.float()
+        expert_ids = torch.topk(biased, self.top_k, dim=-1).indices
+        selected = scores.gather(-1, expert_ids)
+        normalized = selected / selected.sum(-1, keepdim=True)
+        return expert_ids, normalized * self.routed_scaling_factor
 
     def shared(self, x: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("DFlyMoE.shared")
+        up = self.shared_experts["w1"](x).float().clamp(max=self.swiglu_limit)
+        gate = self.shared_experts["w3"](x).float()
+        gate = gate.clamp(-self.swiglu_limit, self.swiglu_limit)
+        activated = nn.functional.silu(up) * gate
+        return self.shared_experts["w2"](activated.to(x.dtype))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """[..., hidden] -> shared plus routed experts, same shape."""
-        raise NotImplementedError("DFlyMoE.forward")
+        flat = x.reshape(-1, x.shape[-1])
+        expert_ids, weights = self.route(flat)
+        routed = self.routed_experts.apply(flat, expert_ids, weights)
+        return (self.shared(flat) + routed).reshape(x.shape)
 
 
 class DFlyLayer(nn.Module):
@@ -360,7 +374,20 @@ class DFlyLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One delayed-collapse layer: ``streams`` [batch, slots, hc_mult, hidden] and
         the carried ``pre_mix`` [batch, slots, hc_mult] -> both for the next layer."""
-        raise NotImplementedError("DFlyLayer.forward")
+        attn_pre, post, comb = self.hc_attn.coefficients(streams)
+        x = self.attn_norm(self.hc_attn.collapse(streams=streams, pre=pre_mix))
+        out = self.attn(
+            x=x,
+            positions=positions,
+            context_keys=context_keys,
+            context_mask=context_mask,
+        )
+        streams = self.hc_attn.expand(out=out, residual=streams, post=post, comb=comb)
+        ffn_pre, post, comb = self.hc_ffn.coefficients(streams)
+        x = self.ffn_norm(self.hc_ffn.collapse(streams=streams, pre=attn_pre))
+        out = self.ffn(x)
+        streams = self.hc_ffn.expand(out=out, residual=streams, post=post, comb=comb)
+        return streams, ffn_pre
 
 
 class DFlyAttentiveCorrection(nn.Module):
@@ -530,8 +557,11 @@ class DFlyDraftModel(nn.Module):
         routed_experts: Sequence[DFlyRoutedExperts],
     ):
         super().__init__()
+        self.hc_mult = hc_mult
         self.block_size = block_size
         self.mask_token_id = mask_token_id
+        # A tuple keeps the target's modules out of this module's parameters and state.
+        self._shared_modules: tuple[nn.Module, nn.Module] | None = None
         self.mtp_fusion = DFlyFusion(
             hidden_size=shape.hidden_size, rms_eps=shape.rms_eps
         )
@@ -564,7 +594,14 @@ class DFlyDraftModel(nn.Module):
         self, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         """Hold the target's embedding and LM head by reference."""
-        raise NotImplementedError("DFlyDraftModel.attach_shared_modules")
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            check_dspark_shared_lm_head_usable,
+        )
+
+        check_dspark_shared_lm_head_usable(lm_head)
+        if embed_tokens is None:
+            raise RuntimeError("DFLY requires the target model's `embed_tokens`.")
+        self._shared_modules = (embed_tokens, lm_head)
 
     def backbone(
         self,
@@ -576,7 +613,20 @@ class DFlyDraftModel(nn.Module):
         """``block_embeds`` [batch, block_size, hidden], ``positions``
         [batch, block_size], ``context_keys`` [batch, num_layers, keys, head_dim] and
         ``context_mask`` [batch, num_layers, keys] -> [batch, block_size, hidden]."""
-        raise NotImplementedError("DFlyDraftModel.backbone")
+        streams = block_embeds.unsqueeze(-2).repeat_interleave(self.hc_mult, dim=-2)
+        pre_mix = streams.new_zeros(streams.shape[:-1], dtype=torch.float32)
+        pre_mix[..., 0] = 1.0
+        for index, layer in enumerate(self.layers):
+            keys, mask = context_keys[:, index], context_mask[:, index]
+            streams, pre_mix = layer(
+                streams=streams,
+                pre_mix=pre_mix,
+                positions=positions,
+                context_keys=keys,
+                context_mask=mask,
+            )
+        collapse = self.layers[-1].hc_ffn.collapse
+        return self.final_norm(collapse(streams=streams, pre=pre_mix))
 
     def draft_block(
         self,
@@ -590,4 +640,86 @@ class DFlyDraftModel(nn.Module):
         """``sample_fn`` is a ``DFlySampleFn``. ``bonus_tokens`` and ``anchors`` [batch],
         ``target_hidden`` [batch, hidden] -> ``draft_tokens`` [batch, block_size - 1]
         and ``corrected_logits`` [batch, block_size - 1, vocab]."""
-        raise NotImplementedError("DFlyDraftModel.draft_block")
+        previous = self.embed_tokens(bonus_tokens)
+        block = self._block_input(previous=previous, target_hidden=target_hidden)
+        offsets = torch.arange(self.block_size, device=anchors.device)
+        positions = anchors[:, None] + offsets
+        hidden = self.backbone(block, positions, context_keys, context_mask)
+        return self._draft_slots(
+            hidden=hidden,
+            previous=previous,
+            positions=positions,
+            context_keys=context_keys[:, -1],
+            context_mask=context_mask[:, -1],
+            sample_fn=sample_fn,
+        )
+
+    @property
+    def embed_tokens(self) -> nn.Module:
+        return self._shared()[0]
+
+    @property
+    def lm_head(self) -> nn.Module:
+        return self._shared()[1]
+
+    def _shared(self) -> tuple[nn.Module, nn.Module]:
+        if self._shared_modules is None:
+            raise RuntimeError("call attach_shared_modules before drafting")
+        return self._shared_modules
+
+    def _block_input(
+        self, *, previous: torch.Tensor, target_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """Slot 0 is the fused bonus token, the other slots embed the mask token."""
+        fused = self.mtp_fusion.fuse(
+            embed=previous, target_hidden=target_hidden.to(previous.dtype)
+        )
+        mask_tokens = torch.full(
+            (previous.shape[0], self.block_size - 1),
+            self.mask_token_id,
+            device=previous.device,
+        )
+        masks = self.embed_tokens(mask_tokens)
+        return torch.cat((fused.unsqueeze(1), masks), dim=1)
+
+    def _project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        lm_head = self.lm_head
+        quant_method = getattr(lm_head, "quant_method", None)
+        if should_apply_lm_head_quant_method(lm_head, quant_method):
+            return quant_method.apply(lm_head, hidden, None)  # pyright: ignore
+        weight = lm_head.weight
+        return torch.matmul(hidden.to(weight.dtype), weight.T)
+
+    def _draft_slots(
+        self,
+        *,
+        hidden: torch.Tensor,
+        previous: torch.Tensor,
+        positions: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+        sample_fn: Callable[..., torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Correct and sample slot by slot; ``context_keys`` are the last layer's."""
+        head_dim = self.hidden_correction.attention.shape.head_dim
+        prefix_keys = hidden.new_zeros(hidden.shape[0], 0, head_dim)
+        tokens, logits = [], []
+        for slot in range(self.block_size):
+            corrected, prefix_keys = self.hidden_correction(
+                hidden=hidden[:, slot],
+                previous_embedding=previous,
+                positions=positions[:, slot],
+                prefix_keys=prefix_keys,
+                context_keys=context_keys,
+                context_mask=context_mask,
+            )
+            # Slot 0 holds the bonus token: it only contributes its block key.
+            if slot == 0:
+                continue
+            slot_logits = self._project_logits(corrected)
+            token = sample_fn(logits=slot_logits, slot=slot)
+            previous = self.embed_tokens(token)
+            tokens.append(token)
+            logits.append(slot_logits)
+        return torch.stack(tokens, dim=1), torch.stack(logits, dim=1)
+
