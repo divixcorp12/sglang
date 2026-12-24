@@ -5,7 +5,7 @@ from typing import Any, Optional, Sequence
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (  # noqa: F401
+from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_v41,
 )
 
@@ -117,4 +117,85 @@ def gather_dfly_context(
     bool ``mask`` over its first three dimensions. Padding, unmapped and
     out-of-range entries are masked and never read.
     """
-    raise NotImplementedError("gather_dfly_context")
+    num_layers, bs, topk_width = topk.shape
+    if bool(((topk_lens < 0) | (topk_lens > topk_width)).any()):
+        raise ValueError(
+            f"DFLY topk_lens must lie in [0, {topk_width}], got {topk_lens.tolist()}"
+        )
+
+    window_size = 128
+    device = topk.device
+    keys = torch.zeros(
+        (bs, num_layers, topk_width + window_size, 512),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    mask = torch.zeros(keys.shape[:3], dtype=torch.bool, device=device)
+
+    def read_latents(
+        *,
+        layer_index: int,
+        columns: slice,
+        locs: torch.Tensor,
+        valid: torch.Tensor,
+        buffer: torch.Tensor,
+        page_size: int,
+        layout: Any,
+    ) -> None:
+        valid = valid & (locs >= 0) & (locs < buffer.shape[0] * page_size)
+        latents = dequantize_k_cache_paged_v41(
+            buffer, locs[valid].int(), page_size, layout=layout
+        )
+        keys[:, layer_index, columns][valid] = latents[:, 0]
+        mask[:, layer_index, columns] = valid
+
+    columns = torch.arange(topk_width, device=device)
+    rows = req_pool_indices.to(device).long()[:, None]
+    window_offsets = torch.arange(-window_size, 0, device=device)
+    positions = anchors.to(device).long()[:, None] + window_offsets
+    in_window = positions >= 0
+
+    request_window = pool.request_window
+    if request_window is None:
+        req_to_token = backend.req_to_token
+        full_to_swa = pool.full_to_swa_index_mapping
+        max_positions = req_to_token.shape[1]
+        in_window &= positions < max_positions
+        tokens = req_to_token[rows, positions.clamp(0, max_positions - 1)].long()
+        in_window &= (tokens >= 0) & (tokens < full_to_swa.numel())
+        window_locs = full_to_swa[tokens.clamp(0, full_to_swa.numel() - 1)].long()
+    else:
+        capacity = request_window.capacity
+        window_locs = rows * capacity + positions % capacity
+
+    for layer_index, layer_id in enumerate(backend.dfly_topk_capture.paired_layer_ids):
+        read_latents(
+            layer_index=layer_index,
+            columns=slice(0, topk_width),
+            locs=topk[layer_index].long(),
+            valid=columns < topk_lens[layer_index][:, None],
+            buffer=pool.get_extra_key_buffer(layer_id),
+            page_size=pool.get_extra_key_page_size(layer_id),
+            layout=pool.get_extra_key_layout(layer_id),
+        )
+        if request_window is None:
+            valid = in_window
+            buffer = pool.get_swa_key_buffer_radix(layer_id)
+            layout = pool.get_swa_key_layout()
+        else:
+            # The ring's own rows: get_swa_key_buffer_radix would hand back the
+            # staging buffer of whichever forward ran last.
+            local_id = pool._swa_local_layer_id(layer_id)
+            valid = in_window & (request_window.tags[local_id][window_locs] == positions)
+            buffer = request_window.state.kv_buffer[local_id]
+            layout = request_window.state.kv_layout
+        read_latents(
+            layer_index=layer_index,
+            columns=slice(topk_width, None),
+            locs=window_locs,
+            valid=valid,
+            buffer=buffer,
+            page_size=pool.get_swa_key_page_size(),
+            layout=layout,
+        )
+    return keys, mask
