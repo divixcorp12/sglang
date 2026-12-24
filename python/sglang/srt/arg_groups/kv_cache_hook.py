@@ -165,6 +165,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
         if uses_sm100_trtllm_nvfp4 and speculative_algorithm in (
             "DFLASH",
             "DSPARK",
+            "DFLY",
         ):
             # These workers commit only a prefix of a dense candidate block
             # through set_kv_buffer_prefix_valid(). That specialized writer
