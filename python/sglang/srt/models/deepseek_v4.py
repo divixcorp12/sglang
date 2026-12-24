@@ -4638,6 +4638,10 @@ class DeepseekV4ForCausalLM(nn.Module):
             logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
             logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
 
+        # A verify input may ask for the final-norm rows, which the pre-HC head would otherwise replace.
+        return_final_hidden = getattr(
+            forward_batch.spec_info, "return_final_hidden", False
+        )
         output = self.logits_processor(
             input_ids,
             hidden_states,
@@ -4645,7 +4649,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             logits_metadata,
             aux_hidden_states,
             hidden_states_before_norm=(
-                None if aux_hidden_states is not None else pre_hc_head
+                None
+                if aux_hidden_states is not None or return_final_hidden
+                else pre_hc_head
             ),
         )
         if tail is not None:

@@ -52,7 +52,7 @@ class TestVerifyCandidateGraph(CustomTestCase):
             model_config=SimpleNamespace(hf_text_config=config),
             device="cuda",
             gpu_id=0,
-            spec_algorithm=SimpleNamespace(is_dspark=lambda: True),
+            spec_algorithm=SimpleNamespace(is_linear_chain_target_verify=lambda: True),
             is_draft_worker=False,
         )
         with (
