@@ -11,15 +11,13 @@ Records: [evidence manifest](evidence-manifest.json),
 
 ## Blockers
 
-1. `measure.py` and `arm.py` in this directory hold declarations only: every
-   function raises `NotImplementedError`. The arm, the accounting helpers and
-   the `smoke`, `acceptance` and `gsm8k` modes are not written, so the served
-   proofs cannot be run yet. `test_measurement.py` and `test_recipe.py` are
-   their tests.
-2. No hx check receipt id is linked. Test results and existing-test count
-   comparisons are to be cited from F220's hx final-gate receipts; until then
-   every manifest entry stays `pending`.
-3. The DFly2 section in `DeepSeek-V4_1.mdx` (C8) is not written.
+- No hx check receipt id is linked. Test results and existing-test count
+  comparisons are to be cited from F220's hx final-gate receipts; until then
+  every manifest entry stays `pending`.
+
+The served proofs have not been run; they are owner-started. The
+[README](README.md) in this directory has the commands. The DFly2 section of
+`DeepSeek-V4_1.mdx` (section 3.7, C8) exists and records the result as pending.
 
 ## Results
 
@@ -28,9 +26,9 @@ Records: [evidence manifest](evidence-manifest.json),
 | Component tests (CPU) | C2, C3 | pending receipt |
 | Context parity, graph capture, real load, finite step (GPU) | C1, C3, C4 | pending receipt |
 | Existing tests, branch against `cd42e9b091` | C7 | pending receipt |
-| Launch and smoke, greedy and temperature 0.6 / top-p 0.95 | C1 | pending, blocked by 1 |
-| Accept length, DFLY and DSPARK | C5 | pending, blocked by 1 |
-| gsm8k, 200 examples | S§2 | pending, blocked by 1 |
+| Launch and smoke, greedy and temperature 0.6 / top-p 0.95 | C1 | pending: not yet run (owner-started), see [README](README.md) |
+| Accept length, DFLY and DSPARK | C5 | pending: not yet run (owner-started), see [README](README.md) |
+| gsm8k, 200 examples | S§2 | pending: not yet run (owner-started), see [README](README.md) |
 | Served A/B against `-prod` | C6 | pending, not admitted until the accept-length gate passes |
 | Unchanged production | C7 | static search only; diff and checkout check pending |
 
