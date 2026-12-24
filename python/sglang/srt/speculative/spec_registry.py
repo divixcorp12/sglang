@@ -84,6 +84,12 @@ class CustomSpecAlgo:
     def is_uno(self) -> bool:
         return False
 
+    def is_dfly(self) -> bool:
+        return False
+
+    def is_linear_chain_target_verify(self) -> bool:
+        return False
+
     def is_dspark(self) -> bool:
         return False
 

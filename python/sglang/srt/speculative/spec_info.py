@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 from abc import ABC
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
@@ -45,6 +47,7 @@ class SpeculativeAlgorithm(Enum):
     STANDALONE = auto()
     NGRAM = auto()
     NONE = auto()
+    DFLY = auto()
 
     @classmethod
     def from_string(
@@ -120,6 +123,13 @@ class SpeculativeAlgorithm(Enum):
     def is_uno(self) -> bool:
         return self == SpeculativeAlgorithm.UNO
 
+    def is_dfly(self) -> bool:
+        return self == SpeculativeAlgorithm.DFLY
+
+    def is_linear_chain_target_verify(self) -> bool:
+        """Whether the target runs DSPARK's linear-chain block verify."""
+        return self.is_dspark() or self.is_dfly()
+
     def is_dspark(self) -> bool:
         return self == SpeculativeAlgorithm.DSPARK
 
@@ -172,9 +182,10 @@ class SpeculativeAlgorithm(Enum):
 
     def has_draft_kv(self) -> bool:
         """Whether the draft phase writes KV chains. NGRAM does not (its tree
-        lives only in the verify mask), so per-decode KV sizing needs no
-        per-topk page rounding; see get_alloc_len_per_decode."""
-        return not self.is_ngram()
+        lives only in the verify mask) and neither does DFLY (its drafter keeps
+        no cache), so per-decode KV sizing needs no per-topk page rounding; see
+        get_alloc_len_per_decode."""
+        return not (self.is_ngram() or self.is_dfly())
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
@@ -257,6 +268,10 @@ class SpeculativeAlgorithm(Enum):
             _handle_uno(server_args)
         elif self.is_dspark():
             _handle_dspark(server_args)
+        elif self.is_dfly():
+            from sglang.srt.arg_groups.speculative_hook import _handle_dfly
+
+            _handle_dfly(server_args)
         elif self.is_frozen_kv_mtp():
             _handle_frozen_kv_mtp(server_args)
         elif self.is_eagle() or self.is_standalone():
@@ -271,6 +286,9 @@ class SpeculativeAlgorithm(Enum):
         from sglang.srt.arg_groups.overrides import resolving_view
 
         cfg = resolving_view(server_args)
+        if self.is_dfly():
+            # The drafter fixes the width, so no flag has to have set it yet.
+            return _read_dfly_block_size(cfg.speculative_draft_model_path)
         if cfg.speculative_num_draft_tokens is None:
             return None
         if not cfg.speculative_adaptive:
@@ -327,6 +345,11 @@ class SpeculativeAlgorithm(Enum):
 
             return DSparkWorkerV2
 
+        if self.is_dfly():
+            from sglang.srt.speculative.dfly_components.dfly_worker import DFlyWorker
+
+            return DFlyWorker
+
         if self.is_frozen_kv_mtp():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
             # synchronously when overlap is disabled), same as EAGLE.
@@ -359,6 +382,14 @@ class SpeculativeAlgorithm(Enum):
             return NGRAMWorker
 
         raise ValueError("Unreachable code path in create_worker.")
+
+
+def _read_dfly_block_size(draft_model_path: str) -> int:
+    from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
+
+    config_path = os.path.join(draft_model_path, "config.json")
+    with open(config_path, encoding="utf-8") as stream:
+        return DFlySpec.from_config(json.load(stream)).block_size
 
 
 class SpecInputType(IntEnum):
@@ -513,7 +544,10 @@ def create_dummy_verify_input(
                 seq_lens_sum=None,
                 seq_lens_cpu=None,
             )
-    elif spec_algorithm.is_dflash_family():
+    elif (
+        spec_algorithm.is_dflash_family()
+        or spec_algorithm.is_linear_chain_target_verify()
+    ):
         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
         # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
