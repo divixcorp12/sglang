@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -231,6 +232,10 @@ class WorkerTestCase(CustomTestCase):
         with open(os.path.join(directory.name, "config.json"), "w") as config:
             json.dump({}, config)
         self.server_args = SimpleNamespace(speculative_draft_model_path=directory.name)
+        # A launched process has its rank written; a unit test has to state it.
+        rank = get_parallel().override(tp_rank=0)
+        rank.__enter__()
+        self.addCleanup(rank.__exit__, None, None, None)
         self.spec = SimpleNamespace(
             block_size=BLOCK_SIZE,
             mask_token_id=MASK_TOKEN_ID,
