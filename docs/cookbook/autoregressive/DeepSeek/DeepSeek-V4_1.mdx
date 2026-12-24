@@ -330,3 +330,26 @@ sglang serve \
 ```
 
 Front the server with `sglang_router --policy cache_aware --dp-aware`, so a multi-turn session lands on the DP rank already holding its prefix.
+
+### 3.7 DFly2 Speculative Decoding (Experimental)
+
+To try the DFly2 drafter in place of DSpark, opt in with two flags:
+
+```bash Flags
+--speculative-algorithm DFLY \
+--speculative-draft-model-path /mnt/nvme0/dsv41-1214/dfly2-b6
+```
+
+DFly2 is outside the verified matrix, and the Deploy panel and Playground do not emit it. Keep DSpark for low-latency serving.
+
+**Scope.** The experiment targets one setup:
+
+- **Target:** the DeepSeek-V4.1 Flash 1214 checkpoint, EXL3 at 2.9 bpw, on the expert engine.
+- **Hardware:** one RTX 5090.
+- **Drafter:** [`AngelSlim/DS-V4.1-Flash-DFly2-B6`](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6). Point `--speculative-draft-model-path` at your local copy.
+
+Start from your existing launch for that setup and remove every `--speculative-dspark-*` flag. The drafter's config sets the draft-token count. Its experts stay in GPU memory, which leaves less room for the target's hot-expert cache.
+
+DFly2 requires CUDA. It does not support HIP (ROCm), DP attention, tensor, pipeline or context parallelism, PD disaggregation, LoRA, HiSparse or grammar-constrained requests.
+
+**Measured result: pending.** No served measurement exists yet. Launch and smoke tests, accept length against DSpark, GSM8K accuracy and timing are all unmeasured, so there is no ship or no-ship recommendation. `benchmarks/dsv41_baseline/dfly/report.md` tracks their status.
