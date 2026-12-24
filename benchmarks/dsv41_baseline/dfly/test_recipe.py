@@ -64,7 +64,7 @@ def test_the_dspark_arm_is_the_production_recipe_on_a_private_port():
     recipe = arm.dspark_recipe()
     production = arm_env.ServerArgs.prod().argv()
     assert recipe.env == arm_env.prod_env()
-    assert _without(recipe.argv, ("--host", "--port")) == _without_address(production)
+    assert _without_address(recipe.argv) == _without_address(production)
     assert _value(list(recipe.argv), "--port") != str(arm_env.PROD_PORT)
 
 
