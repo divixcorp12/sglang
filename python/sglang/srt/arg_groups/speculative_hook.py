@@ -862,6 +862,9 @@ def _check_dfly_launch(cfg: Any) -> None:
         )
     if not cfg.device.startswith("cuda"):
         raise ValueError(f"DFLY speculative decoding requires CUDA, got {cfg.device!r}.")
+    # ROCm takes the "cuda" device string too.
+    if get_platform().is_hip:
+        raise ValueError("DFLY speculative decoding does not support HIP (ROCm).")
 
     unsupported = (
         ("DP attention", attn_dp_enabled_of(cfg) or cfg.attn_dp_size > 1),
@@ -952,7 +955,6 @@ def _handle_dfly(server_args: ServerArgs) -> None:
         logger.warning(
             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
-
 
 
 def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:

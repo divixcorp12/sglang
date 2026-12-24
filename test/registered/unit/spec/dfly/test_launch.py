@@ -11,13 +11,20 @@ from unittest import mock
 from sglang.srt.arg_groups import (
     deepseek_v4_hook,
     expert_stream_requirements_exl3,
+    kv_cache_hook,
+    speculative_hook,
 )
+from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 from sglang.srt.arg_groups.expert_stream_requirements import (
     expert_stream_requirements_for,
 )
 from sglang.srt.arg_groups.hicache_hook import resolve_hicache_dcp_compatibility
 from sglang.srt.arg_groups.lora_hook import check_lora_speculative_compatibility
-from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.overrides import (
+    resolution_result,
+    resolved_view,
+    run_post_process_pass,
+)
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.environ import envs
 from sglang.srt.layer_major.gate import launch_refusal
@@ -252,6 +259,21 @@ class TestDflyLaunch(DraftDirTestCase):
         write_config(self.draft_path, config)
         self.assert_refused(self.launch_args(), r"hidden_size")
 
+    def test_refuses_hip_behind_the_cuda_device_string(self):
+        platform = SimpleNamespace(is_hip=True)
+        with mock.patch.object(speculative_hook, "get_platform", lambda: platform):
+            self.assert_refused(self.launch_args(), "HIP")
+
+    def test_boundary_reduction_does_not_read_the_drafter_as_an_hf_config(self):
+        # A non-dummy target path: the dummy one never reads the draft config.
+        args = self.launch_args(model_path="/models/dsv41-target")
+        handle_speculative_decoding(args)
+        run_post_process_pass(args, resolve_boundary_reduction)
+        view = resolved_view(args)
+        self.assertEqual(
+            view.speculative_boundary_reduction, view.boundary_reduction
+        )
+
 
 class TestDflyTargetAdmission(CustomTestCase):
     def test_dsv41_feature_gate_admits_dfly(self):
@@ -403,6 +425,28 @@ class TestDflyUnsupportedStores(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "DFLY"):
                 check_lora_speculative_compatibility(cfg)
+
+    def test_sm100_native_nvfp4_kv_is_refused(self):
+        cfg = SimpleNamespace(
+            kv_cache_dtype="nvfp4",
+            enable_unified_memory=False,
+            speculative_algorithm="DFLY",
+        )
+        view = SimpleNamespace(attention_backend="trtllm_mha")
+        platform = SimpleNamespace(is_cuda=True, is_sm100=True, is_sm120=False)
+        with (
+            mock.patch.object(kv_cache_hook, "resolving_view", lambda _: cfg),
+            mock.patch.object(kv_cache_hook, "resolved_view", lambda _: view),
+            mock.patch.object(kv_cache_hook, "use_mla_backend", lambda _: True),
+            mock.patch.object(
+                kv_cache_hook,
+                "attention_backends_of",
+                lambda _: ("trtllm_mha", "trtllm_mha"),
+            ),
+            mock.patch.object(kv_cache_hook, "get_platform", lambda: platform),
+        ):
+            with self.assertRaisesRegex(ValueError, "not yet support DFLY"):
+                kv_cache_hook.handle_kv4_compatibility(cfg)
 
     def test_hicache_with_sharded_kv_is_refused(self):
         cfg = SimpleNamespace(
