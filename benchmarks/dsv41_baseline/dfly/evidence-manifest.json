@@ -5,10 +5,8 @@
   "report": "benchmarks/dsv41_baseline/dfly/report.md",
   "delivery_complete": false,
   "blockers": [
-    "benchmarks/dsv41_baseline/dfly/measure.py and arm.py raise NotImplementedError, so no served mode can run.",
     "No served proof exists (launch_smoke, accept_length, gsm8k).",
-    "No hx check receipt id is linked to any entry.",
-    "The DFly2 section of DeepSeek-V4_1.mdx is absent."
+    "No hx check receipt id is linked to any entry."
   ],
   "base_commit": "cd42e9b091",
   "regression_selection": "benchmarks/dsv41_baseline/dfly/regression-selection.json",
