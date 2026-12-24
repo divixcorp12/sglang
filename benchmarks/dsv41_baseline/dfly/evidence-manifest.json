@@ -1,0 +1,65 @@
+{
+  "schema": "f220-evidence-manifest/1",
+  "feature": "F220",
+  "status": "template",
+  "base_commit": "cd42e9b091",
+  "regression_selection": "benchmarks/dsv41_baseline/dfly/regression-selection.json",
+  "capability_sites": "benchmarks/dsv41_baseline/dfly/capability-sites.json",
+  "entry_status_values": ["pending", "passed", "failed", "not_admitted"],
+  "receipt_schema": {
+    "hx_receipt_id": "hx check receipt or artifact id; counts are read from it and not copied into documents",
+    "commit": "commit under test",
+    "worktree": "private divix01 worktree path",
+    "invocation": "exact command",
+    "selection": "file list or node ids, or a lane name in regression_selection",
+    "interpreter": "interpreter path",
+    "sglang_path": "printed sglang.__file__",
+    "environment": "relevant environment variables, including CUDA_VISIBLE_DEVICES and OMP_NUM_THREADS",
+    "affinity": "taskset core list",
+    "exit_status": "pytest or command exit status (PIPESTATUS when piped)",
+    "counts": {"passed": null, "failed": null, "skipped": null, "errors": null},
+    "artifacts": ["artifact ids or on-disk paths"]
+  },
+  "red_receipt_rule": "A red receipt has successful collection and fails in a behavior assertion or a declared unimplemented method. Name the missing behavior. Import, collection and environment failures are not red evidence. Failed runs are kept.",
+  "sections": {
+    "component": {
+      "note": "CPU. A CPU pass satisfies no GPU or served criterion.",
+      "entries": [
+        {"id": "config_loader", "criteria": ["C3"], "tests": ["test/registered/unit/spec/dfly/test_config.py", "test/registered/unit/spec/dfly/test_loader.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "fp4_expert_bank", "criteria": ["C2"], "tests": [], "tolerances": null, "max_errors": null, "red": [], "green": [], "status": "pending"},
+        {"id": "model_reference", "criteria": ["C2"], "tests": ["test/registered/unit/spec/dfly/test_model_components.py", "test/registered/unit/spec/dfly/test_draft_block.py"], "tolerances": null, "max_errors": null, "red": [], "green": [], "status": "pending"},
+        {"id": "request_state", "criteria": ["C1"], "tests": ["test/registered/unit/spec/dfly/test_state.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "capability_launch_verify", "criteria": ["C1", "C7"], "tests": ["test/registered/unit/spec/dfly/test_capabilities.py", "test/registered/unit/spec/dfly/test_launch.py", "test/registered/unit/spec/dfly/test_verify.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "proposer_worker", "criteria": ["C1"], "tests": ["test/registered/unit/spec/dfly/test_proposer.py", "test/registered/unit/spec/dfly/test_worker.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "measurement_recipe", "criteria": ["C5", "C7"], "tests": ["benchmarks/dsv41_baseline/dfly/test_measurement.py", "benchmarks/dsv41_baseline/dfly/test_recipe.py"], "red": [], "green": [], "status": "pending"}
+      ]
+    },
+    "integration_gpu": {
+      "entries": [
+        {"id": "context_parity", "criteria": ["C4"], "tests": ["test/manual/dsv41/test_dfly_context_gpu.py"], "tolerances": null, "max_errors": null, "red": [], "green": [], "status": "pending"},
+        {"id": "graph_capture", "criteria": ["C4"], "tests": ["test/manual/dsv41/test_dfly_capture_gpu.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "real_load", "criteria": ["C3"], "tests": ["test/manual/dsv41/test_dfly_load_gpu.py"], "checkpoint_identity": null, "tensor_ledger": null, "draft_allocation_bytes": null, "red": [], "green": [], "status": "pending"},
+        {"id": "finite_step", "criteria": ["C1"], "tests": ["test/manual/dsv41/test_dfly_step_gpu.py"], "finite_logits": null, "red": [], "green": [], "status": "pending"}
+      ]
+    },
+    "existing_regression": {
+      "entries": [
+        {"id": "cpu", "criteria": ["C7"], "lane": "cpu", "base": [], "branch": [], "status": "pending"},
+        {"id": "gpu", "criteria": ["C7"], "lane": "gpu", "base": [], "branch": [], "status": "pending"},
+        {"id": "predicate_fake_consumers", "criteria": ["C7"], "lane": "predicate_fake_consumers", "base": [], "branch": [], "status": "pending"},
+        {"id": "production_unchanged", "criteria": ["C7"], "paths": ["launch_prod.sh", "prod_env()", "ServerArgs.prod()", "dsv41-direct-prod"], "evidence": [], "status": "pending"}
+      ]
+    },
+    "served": {
+      "note": "Owner-started final checks, never batch pytest checks. A final receipt is complete, reproducible, protocol compliant and taken at delivery_commit. Proposed commands, incomplete runs and runs that fail launch or evidence gates are not verdicts.",
+      "delivery_commit": null,
+      "entries": [
+        {"id": "launch_smoke", "criteria": ["C1"], "resolved_expert_format": null, "kv_pool_tokens": null, "hot_cache_mb": null, "free_vram_steady": null, "greedy": [], "sampled": [], "status": "pending"},
+        {"id": "accept_length", "criteria": ["C5"], "prompts": null, "dfly": {"greedy": [], "sampled": []}, "dspark": {"greedy": [], "sampled": []}, "gate_dfly_at_least_dspark_at_production_sampling": null, "status": "pending"},
+        {"id": "gsm8k", "criteria": ["S§2"], "examples": 200, "harness": null, "sampling": null, "dspark_score": null, "dfly_score": null, "difference_points": null, "status": "pending"},
+        {"id": "served_ab", "criteria": ["C6"], "decode_seconds": 420, "window_seconds": [60, 360], "dfly": [], "prod": [], "ms_per_token": null, "ms_per_verify": null, "recommendation": null, "status": "pending"}
+      ]
+    }
+  },
+  "failed_attempts": []
+}
