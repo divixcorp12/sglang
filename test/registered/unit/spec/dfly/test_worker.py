@@ -202,6 +202,7 @@ def decode_batch(entries):
         spec_info=draft_input,
         reqs=[SimpleNamespace(rid=rid) for rid in rids],
         req_pool_indices=torch.tensor(rows),
+        req_pool_indices_cpu=torch.tensor(rows),
         seq_lens=torch.tensor(anchors),
         seq_lens_cpu=torch.tensor(anchors),
         seq_lens_sum=sum(anchors),
@@ -307,6 +308,15 @@ class TestInit(WorkerTestCase):
             worker = self.build_worker()
 
         self.assertEqual(worker.speculative_num_draft_tokens, BLOCK_SIZE)
+
+    def test_draft_weights_are_not_reported_as_preloaded(self):
+        # The scheduler adds preloaded bytes to the free memory read before the
+        # draft loaded, so counting them would reserve them twice.
+        self.draft.register_buffer("experts", torch.zeros(1024))
+
+        worker = self.build_worker()
+
+        self.assertEqual(worker.preloaded_weights_bytes, 0)
 
     def test_there_is_no_draft_runner_pool_or_attention_backend(self):
         worker = self.build_worker()

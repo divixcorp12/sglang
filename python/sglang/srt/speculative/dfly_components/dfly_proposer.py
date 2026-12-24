@@ -67,12 +67,14 @@ class DFlyBlockProposer:
         block_size = self._draft_model.block_size
         mask_token_id = self._draft_model.mask_token_id
         rows = batch.req_pool_indices.long()
+        # The host copy: reading the device one would wait for the last step.
+        rows_cpu = batch.req_pool_indices_cpu.tolist()
         anchors = batch.seq_lens.long()
         anchors_cpu = (
             batch.seq_lens_cpu if batch.seq_lens_cpu is not None else batch.seq_lens
         ).tolist()
         live = self._state.claim(
-            rows=rows.tolist(),
+            rows=rows_cpu,
             request_ids=[req.rid for req in batch.reqs],
             anchors=anchors_cpu,
         )

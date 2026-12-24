@@ -120,6 +120,7 @@ class ProposerTestCase(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[SimpleNamespace(rid=rid) for rid in rids],
             req_pool_indices=torch.tensor(rows),
+            req_pool_indices_cpu=torch.tensor(rows),
             seq_lens=torch.tensor(anchors),
             seq_lens_cpu=torch.tensor(anchors),
         )

@@ -98,7 +98,9 @@ class DFlyWorker(BaseSpecWorker):
         self._draft_model = load_dfly_draft(draft_path, self._spec, self.device)
         self._weight_load_time = time.perf_counter() - load_start
         # Before the shared modules attach: the target accounts for those itself.
-        self._draft_weight_bytes = sum(
+        # For the log only: the draft loads after the memory baseline is sampled,
+        # so its bytes are not ``preloaded_weights_bytes``.
+        draft_weight_bytes = sum(
             tensor.numel() * tensor.element_size()
             for tensor in itertools.chain(
                 self._draft_model.parameters(), self._draft_model.buffers()
@@ -143,7 +145,7 @@ class DFlyWorker(BaseSpecWorker):
             "Initialized DFLY draft: block_size=%d, paired_layers=%s, weights=%.2f GB",
             verify_width,
             self._spec.target_kv_layers,
-            self._draft_weight_bytes / (1 << 30),
+            draft_weight_bytes / (1 << 30),
         )
 
     def forward_batch_generation(
@@ -222,10 +224,6 @@ class DFlyWorker(BaseSpecWorker):
 
     def init_attention_backends(self) -> None:
         self._attach_capture()
-
-    @property
-    def preloaded_weights_bytes(self) -> int:
-        return self._draft_weight_bytes
 
     @property
     def weight_load_time(self) -> float:
