@@ -1,0 +1,435 @@
+"""DFly2 draft model for DeepSeek V4.1.
+
+Parameter names follow the released checkpoint without its ``model.`` prefix, except
+``hc_{attn,ffn}_*``, which are the ``fn``/``base``/``scale`` of ``hc_attn``/``hc_ffn``.
+Computations follow the dtype of the weights and inputs; hyper-connection mixing and
+routing are always FP32.
+"""
+
+from __future__ import annotations
+
+from typing import Callable, Protocol, Sequence
+
+import msgspec
+import torch
+from torch import nn
+
+
+class DFlyRopeConfig(msgspec.Struct, frozen=True, kw_only=True):
+    theta: float
+    original_seq_len: int
+    factor: float
+    beta_fast: float
+    beta_slow: float
+
+
+class DFlyAttentionShape(msgspec.Struct, frozen=True, kw_only=True):
+    hidden_size: int
+    num_heads: int
+    head_dim: int
+    rope_dim: int
+    q_lora_rank: int
+    o_groups: int
+    o_lora_rank: int
+    rms_eps: float
+    rope: DFlyRopeConfig
+
+
+class DFlyRoutedExperts(Protocol):
+    def apply(
+        self, x: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor
+    ) -> torch.Tensor:
+        """``x`` [tokens, hidden], ``expert_ids``/``weights`` [tokens, top_k] ->
+        the weighted sum of the selected experts, [tokens, hidden]."""
+
+
+class DFlySampleFn(Protocol):
+    def __call__(self, *, logits: torch.Tensor, slot: int) -> torch.Tensor:
+        """``logits`` [batch, vocab] of block slot ``slot`` (1..block_size-1) ->
+        the draft tokens [batch]."""
+
+
+def _linear(in_features: int, out_features: int) -> nn.Linear:
+    return nn.Linear(in_features, out_features, bias=False)
+
+
+def _fp32_parameter(*shape: int) -> nn.Parameter:
+    return nn.Parameter(torch.empty(shape, dtype=torch.float32), requires_grad=False)
+
+
+class DFlyFusion(nn.Module):
+    def __init__(self, *, hidden_size: int, rms_eps: float):
+        super().__init__()
+        self.enorm = nn.RMSNorm(hidden_size, eps=rms_eps)
+        self.hnorm = nn.RMSNorm(hidden_size, eps=rms_eps)
+        self.gate = nn.Parameter(torch.empty(hidden_size), requires_grad=False)
+        self.eh_proj = _linear(2 * hidden_size, hidden_size)
+
+    def fuse(self, *, embed: torch.Tensor, target_hidden: torch.Tensor) -> torch.Tensor:
+        """[batch, hidden] each -> slot 0's block input, [batch, hidden]."""
+        raise NotImplementedError("DFlyFusion.fuse")
+
+
+class DFlyHyperConnection(nn.Module):
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        hc_mult: int,
+        sinkhorn_iters: int,
+        rms_eps: float,
+        hc_eps: float,
+    ):
+        super().__init__()
+        self.hc_mult = hc_mult
+        self.sinkhorn_iters = sinkhorn_iters
+        self.rms_eps = rms_eps
+        self.hc_eps = hc_eps
+        num_mixes = hc_mult * (2 + hc_mult)
+        self.fn = _fp32_parameter(num_mixes, hc_mult * hidden_size)
+        self.base = _fp32_parameter(num_mixes)
+        self.scale = _fp32_parameter(3)
+
+    def coefficients(
+        self, streams: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``streams`` [..., hc_mult, hidden] -> FP32 ``pre`` [..., hc_mult],
+        ``post`` [..., hc_mult] and ``comb`` [..., hc_mult (to), hc_mult (from)]."""
+        raise NotImplementedError("DFlyHyperConnection.coefficients")
+
+    def collapse(self, *, streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+        """-> [..., hidden] in the dtype of ``streams``, summed in FP32."""
+        raise NotImplementedError("DFlyHyperConnection.collapse")
+
+    def expand(
+        self,
+        *,
+        out: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        """``out`` [..., hidden], ``residual`` [..., hc_mult, hidden] -> new streams
+        in the dtype of ``residual``, mixed in FP32."""
+        raise NotImplementedError("DFlyHyperConnection.expand")
+
+
+class DFlyAttention(nn.Module):
+    def __init__(self, *, shape: DFlyAttentionShape):
+        super().__init__()
+        self.shape = shape
+        query_dim = shape.num_heads * shape.head_dim
+        self.wq_a = _linear(shape.hidden_size, shape.q_lora_rank)
+        self.q_norm = nn.RMSNorm(shape.q_lora_rank, eps=shape.rms_eps)
+        self.wq_b = _linear(shape.q_lora_rank, query_dim)
+        self.wkv = _linear(shape.hidden_size, shape.head_dim)
+        self.kv_norm = nn.RMSNorm(shape.head_dim, eps=shape.rms_eps)
+        self.wo_a = _linear(
+            query_dim // shape.o_groups, shape.o_groups * shape.o_lora_rank
+        )
+        self.wo_b = _linear(shape.o_groups * shape.o_lora_rank, shape.hidden_size)
+        self.attn_sink = _fp32_parameter(shape.num_heads)
+
+    def rotate(
+        self, *, x: torch.Tensor, positions: torch.Tensor, inverse: bool = False
+    ) -> torch.Tensor:
+        """RoPE on the last ``rope_dim`` channels of ``x``; ``positions``
+        [batch, slots] matches the leading dims of ``x``, the rest broadcast."""
+        raise NotImplementedError("DFlyAttention.rotate")
+
+    def query(self, *, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """[batch, slots, hidden] -> rotated [batch, slots, num_heads, head_dim]."""
+        raise NotImplementedError("DFlyAttention.query")
+
+    def block_keys(self, *, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """[batch, slots, hidden] -> rotated [batch, slots, head_dim]."""
+        raise NotImplementedError("DFlyAttention.block_keys")
+
+    def attend(
+        self, *, query: torch.Tensor, keys: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        """``keys`` [batch, keys, head_dim] are key and value for every head;
+        ``mask`` [batch, keys] is True where valid -> [batch, slots, num_heads, head_dim]."""
+        raise NotImplementedError("DFlyAttention.attend")
+
+    def project_output(self, o: torch.Tensor) -> torch.Tensor:
+        """[batch, slots, num_heads, head_dim] -> [batch, slots, hidden]."""
+        raise NotImplementedError("DFlyAttention.project_output")
+
+    def forward(
+        self,
+        *,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Every slot attends all context keys and all block keys. ``context_keys``
+        [batch, keys, head_dim] are already rotated."""
+        raise NotImplementedError("DFlyAttention.forward")
+
+
+class DFlyMoE(nn.Module):
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        num_experts: int,
+        top_k: int,
+        intermediate_size: int,
+        routed_scaling_factor: float,
+        swiglu_limit: float,
+        routed_experts: DFlyRoutedExperts,
+    ):
+        super().__init__()
+        self.top_k = top_k
+        self.routed_scaling_factor = routed_scaling_factor
+        self.swiglu_limit = swiglu_limit
+        self.routed_experts = routed_experts
+        # gate.bias is a selection bias: it ranks experts and never enters the weights.
+        self.gate = nn.Linear(hidden_size, num_experts, bias=True)
+        self.shared_experts = nn.ModuleDict(
+            {
+                "w1": _linear(hidden_size, intermediate_size),
+                "w3": _linear(hidden_size, intermediate_size),
+                "w2": _linear(intermediate_size, hidden_size),
+            }
+        )
+
+    def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``x`` [tokens, hidden] -> ``expert_ids`` and FP32 ``weights``
+        [tokens, top_k]."""
+        raise NotImplementedError("DFlyMoE.route")
+
+    def shared(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("DFlyMoE.shared")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """[..., hidden] -> shared plus routed experts, same shape."""
+        raise NotImplementedError("DFlyMoE.forward")
+
+
+class DFlyLayer(nn.Module):
+    def __init__(
+        self,
+        *,
+        shape: DFlyAttentionShape,
+        hc_mult: int,
+        sinkhorn_iters: int,
+        hc_eps: float,
+        moe: DFlyMoE,
+    ):
+        super().__init__()
+        self.attn = DFlyAttention(shape=shape)
+        self.attn_norm = nn.RMSNorm(shape.hidden_size, eps=shape.rms_eps)
+        self.ffn_norm = nn.RMSNorm(shape.hidden_size, eps=shape.rms_eps)
+        self.hc_attn, self.hc_ffn = (
+            DFlyHyperConnection(
+                hidden_size=shape.hidden_size,
+                hc_mult=hc_mult,
+                sinkhorn_iters=sinkhorn_iters,
+                rms_eps=shape.rms_eps,
+                hc_eps=hc_eps,
+            )
+            for _ in range(2)
+        )
+        self.ffn = moe
+
+    def forward(
+        self,
+        *,
+        streams: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One delayed-collapse layer: ``streams`` [batch, slots, hc_mult, hidden] and
+        the carried ``pre_mix`` [batch, slots, hc_mult] -> both for the next layer."""
+        raise NotImplementedError("DFlyLayer.forward")
+
+
+class DFlyAttentiveCorrection(nn.Module):
+    def __init__(self, *, shape: DFlyAttentionShape, max_block_slots: int):
+        super().__init__()
+        self.shape = shape
+        query_dim = shape.num_heads * shape.head_dim
+        self.q_in = _linear(2 * shape.hidden_size, shape.q_lora_rank)
+        self.q_norm = nn.RMSNorm(shape.q_lora_rank, eps=shape.rms_eps)
+        self.wq_b = _linear(shape.q_lora_rank, query_dim)
+        self.kv_in = _linear(2 * shape.hidden_size, shape.head_dim)
+        self.kv_norm = nn.RMSNorm(shape.head_dim, eps=shape.rms_eps)
+        self.wo_a = _linear(
+            query_dim // shape.o_groups, shape.o_groups * shape.o_lora_rank
+        )
+        self.wo_b = _linear(shape.o_groups * shape.o_lora_rank, shape.hidden_size)
+        self.attn_sink = _fp32_parameter(shape.num_heads)
+        self.block_sink = _fp32_parameter(shape.num_heads)
+        self.block_rel_bias = _fp32_parameter(shape.num_heads, max_block_slots)
+        self.block_gate_bias = _fp32_parameter(shape.num_heads, max_block_slots)
+        self.block_gate = _linear(2 * shape.hidden_size, shape.num_heads)
+
+    def query(self, *, inputs: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """[batch, 2 * hidden] at ``positions`` [batch] -> rotated
+        [batch, num_heads, head_dim]."""
+        raise NotImplementedError("DFlyAttentiveCorrection.query")
+
+    def block_key(
+        self, *, inputs: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """[batch, 2 * hidden] -> rotated [batch, head_dim]."""
+        raise NotImplementedError("DFlyAttentiveCorrection.block_key")
+
+    def context_read(
+        self,
+        *,
+        query: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """-> [batch, num_heads, head_dim], still rotated."""
+        raise NotImplementedError("DFlyAttentiveCorrection.context_read")
+
+    def block_read(
+        self, *, query: torch.Tensor, prefix_keys: torch.Tensor, inputs: torch.Tensor
+    ) -> torch.Tensor:
+        """Gated read of ``prefix_keys`` [batch, s + 1, head_dim], the keys of slots
+        0..s where s is the slot being corrected -> [batch, num_heads, head_dim]."""
+        raise NotImplementedError("DFlyAttentiveCorrection.block_read")
+
+    def forward(
+        self,
+        *,
+        inputs: torch.Tensor,
+        positions: torch.Tensor,
+        prefix_keys: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Attentive delta [batch, hidden] of slot ``prefix_keys.shape[1] - 1``."""
+        raise NotImplementedError("DFlyAttentiveCorrection.forward")
+
+
+class DFlyHiddenCorrection(nn.Module):
+    def __init__(
+        self,
+        *,
+        shape: DFlyAttentionShape,
+        intermediate_size: int,
+        max_block_slots: int,
+    ):
+        super().__init__()
+        self.hidden_norm = nn.RMSNorm(shape.hidden_size, eps=shape.rms_eps)
+        self.embed_norm = nn.RMSNorm(shape.hidden_size, eps=shape.rms_eps)
+        self.gate_proj = _linear(2 * shape.hidden_size, intermediate_size)
+        self.up_proj = _linear(2 * shape.hidden_size, intermediate_size)
+        self.down_proj = _linear(intermediate_size, shape.hidden_size)
+        self.attention = DFlyAttentiveCorrection(
+            shape=shape, max_block_slots=max_block_slots
+        )
+
+    def correction_inputs(
+        self, *, hidden: torch.Tensor, previous_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        """[batch, hidden] each -> [batch, 2 * hidden]."""
+        raise NotImplementedError("DFlyHiddenCorrection.correction_inputs")
+
+    def mlp(self, inputs: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("DFlyHiddenCorrection.mlp")
+
+    def forward(
+        self,
+        *,
+        hidden: torch.Tensor,
+        previous_embedding: torch.Tensor,
+        positions: torch.Tensor,
+        prefix_keys: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Correct one slot. ``prefix_keys`` [batch, s, head_dim] are the earlier
+        slots' keys -> (corrected [batch, hidden], prefix keys [batch, s + 1, head_dim])."""
+        raise NotImplementedError("DFlyHiddenCorrection.forward")
+
+
+class DFlyDraftModel(nn.Module):
+    def __init__(
+        self,
+        *,
+        shape: DFlyAttentionShape,
+        hc_mult: int,
+        sinkhorn_iters: int,
+        hc_eps: float,
+        num_experts: int,
+        expert_top_k: int,
+        expert_intermediate_size: int,
+        routed_scaling_factor: float,
+        swiglu_limit: float,
+        correction_intermediate_size: int,
+        max_block_slots: int,
+        block_size: int,
+        mask_token_id: int,
+        routed_experts: Sequence[DFlyRoutedExperts],
+    ):
+        super().__init__()
+        self.block_size = block_size
+        self.mask_token_id = mask_token_id
+        self.mtp_fusion = DFlyFusion(
+            hidden_size=shape.hidden_size, rms_eps=shape.rms_eps
+        )
+        self.layers = nn.ModuleList(
+            DFlyLayer(
+                shape=shape,
+                hc_mult=hc_mult,
+                sinkhorn_iters=sinkhorn_iters,
+                hc_eps=hc_eps,
+                moe=DFlyMoE(
+                    hidden_size=shape.hidden_size,
+                    num_experts=num_experts,
+                    top_k=expert_top_k,
+                    intermediate_size=expert_intermediate_size,
+                    routed_scaling_factor=routed_scaling_factor,
+                    swiglu_limit=swiglu_limit,
+                    routed_experts=experts,
+                ),
+            )
+            for experts in routed_experts
+        )
+        self.final_norm = nn.RMSNorm(shape.hidden_size, eps=shape.rms_eps)
+        self.hidden_correction = DFlyHiddenCorrection(
+            shape=shape,
+            intermediate_size=correction_intermediate_size,
+            max_block_slots=max_block_slots,
+        )
+
+    def attach_shared_modules(
+        self, embed_tokens: nn.Module, lm_head: nn.Module
+    ) -> None:
+        """Hold the target's embedding and LM head by reference."""
+        raise NotImplementedError("DFlyDraftModel.attach_shared_modules")
+
+    def backbone(
+        self,
+        block_embeds: torch.Tensor,
+        positions: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """``block_embeds`` [batch, block_size, hidden], ``positions``
+        [batch, block_size], ``context_keys`` [batch, num_layers, keys, head_dim] and
+        ``context_mask`` [batch, num_layers, keys] -> [batch, block_size, hidden]."""
+        raise NotImplementedError("DFlyDraftModel.backbone")
+
+    def draft_block(
+        self,
+        bonus_tokens: torch.Tensor,
+        target_hidden: torch.Tensor,
+        anchors: torch.Tensor,
+        context_keys: torch.Tensor,
+        context_mask: torch.Tensor,
+        sample_fn: Callable[..., torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``sample_fn`` is a ``DFlySampleFn``. ``bonus_tokens`` and ``anchors`` [batch],
+        ``target_hidden`` [batch, hidden] -> ``draft_tokens`` [batch, block_size - 1]
+        and ``corrected_logits`` [batch, block_size - 1, vocab]."""
+        raise NotImplementedError("DFlyDraftModel.draft_block")
