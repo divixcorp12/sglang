@@ -2,7 +2,7 @@
 
 BaseRunner._dummy_run cannot do this: a speculative runner forces TARGET_VERIFY, and the runners that own it exist only
 after graph capture. This builds the one-sequence EXTEND ForwardBatch the way _dummy_run's extend branch does, but with
-the real DSpark prefill's capture mode (CaptureHiddenMode.FULL) and no speculative input, single rank only (no DP/PP
+the real prefill's capture mode (CaptureHiddenMode.FULL for DSpark, none for DFLY) and no speculative input, single rank only (no DP/PP
 gather, no LoRA). Token ids are a fixed in-vocabulary sequence, positions run 0..N-1, and out_cache_loc and
 req_pool_indices are 0: the KV writes land in the reserved slot 0, as graph capture's dummy forwards do. It calls
 model.forward directly, so neither the expert-distribution recorder nor the forward-pass counter runs.
@@ -66,6 +66,9 @@ def dummy_extend_forward(model_runner, tokens: int) -> Callable[[int], None]:
         extend_prefix_lens = torch.zeros(1, dtype=torch.int32)
         extend_start_loc = torch.zeros(1, dtype=torch.int32)
     seq_lens_cpu = seq_lens.cpu()
+    # DFLY's prefill is a plain target forward. A full capture there is refused under decoder SWA bounded replay.
+    is_dfly = mr.spec_algorithm is not None and mr.spec_algorithm.is_dfly()
+    capture_hidden_mode = CaptureHiddenMode.NULL if is_dfly else CaptureHiddenMode.FULL
 
     def run(n: int = tokens) -> None:
         if not 0 < n <= tokens:
@@ -94,7 +97,7 @@ def dummy_extend_forward(model_runner, tokens: int) -> Callable[[int], None]:
             dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
             spec_algorithm=mr.spec_algorithm,
             spec_info=None,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
+            capture_hidden_mode=capture_hidden_mode,
             global_forward_mode=ForwardMode.EXTEND,
         )
         forward_batch = mr.prepare_dummy_forward_batch(forward_batch)
