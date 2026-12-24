@@ -142,6 +142,62 @@ class DFlyHyperConnection(nn.Module):
         return mixed.to(residual.dtype)
 
 
+def _rotate(
+    *,
+    shape: DFlyAttentionShape,
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    inverse: bool,
+) -> torch.Tensor:
+    rope_dim = shape.rope_dim
+    head, tail = x[..., :-rope_dim], x[..., -rope_dim:].float()
+    positions = positions.reshape(positions.shape + (1,) * (x.dim() - positions.dim()))
+    angle = positions.float() * DFlyAttention._frequencies(
+        shape.rope, rope_dim, x.device
+    )
+    cos, sin = angle.cos(), angle.sin()
+    if inverse:
+        sin = -sin
+    real, imag = tail[..., 0::2], tail[..., 1::2]
+    turned = torch.stack(
+        (real * cos - imag * sin, real * sin + imag * cos), dim=-1
+    ).flatten(-2)
+    return torch.cat((head, turned.to(x.dtype)), dim=-1)
+
+
+def _sunk_softmax(scores: torch.Tensor, sink: torch.Tensor) -> torch.Tensor:
+    """``sink`` [num_heads] matches the second-to-last dim of ``scores``."""
+    # The sink's value is zero, so it only enlarges the softmax denominator.
+    column = sink.float()[:, None].expand(*scores.shape[:-1], 1)
+    return torch.softmax(torch.cat((scores, column), dim=-1), dim=-1)[..., :-1]
+
+
+def _context_read(
+    *,
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    mask: torch.Tensor,
+    sink: torch.Tensor,
+) -> torch.Tensor:
+    """``query`` [batch, slots, num_heads, head_dim]; see ``DFlyAttention.attend``."""
+    values = keys.float()
+    scores = torch.einsum("bshd,bkd->bshk", query.float(), values)
+    scores = scores * query.shape[-1] ** -0.5
+    scores = scores.masked_fill(~mask[:, None, None, :], float("-inf"))
+    probs = _sunk_softmax(scores, sink)
+    return torch.einsum("bshk,bkd->bshd", probs, values).to(query.dtype)
+
+
+def _project_grouped(
+    *, o: torch.Tensor, wo_a: nn.Linear, wo_b: nn.Linear, groups: int
+) -> torch.Tensor:
+    """[batch, slots, num_heads, head_dim] -> [batch, slots, hidden]."""
+    grouped = o.flatten(-2).unflatten(-1, (groups, -1))
+    weight = wo_a.weight.unflatten(0, (groups, -1))
+    latent = torch.einsum("bsgd,grd->bsgr", grouped, weight)
+    return wo_b(latent.flatten(-2))
+
+
 class DFlyAttention(nn.Module):
     def __init__(self, *, shape: DFlyAttentionShape):
         super().__init__()
@@ -180,22 +236,7 @@ class DFlyAttention(nn.Module):
     ) -> torch.Tensor:
         """RoPE on the last ``rope_dim`` channels of ``x``; ``positions``
         [batch, slots] matches the leading dims of ``x``, the rest broadcast."""
-        rope_dim = self.shape.rope_dim
-        head, tail = x[..., :-rope_dim], x[..., -rope_dim:].float()
-        positions = positions.reshape(
-            positions.shape + (1,) * (x.dim() - positions.dim())
-        )
-        angle = positions.float() * self._frequencies(
-            self.shape.rope, rope_dim, x.device
-        )
-        cos, sin = angle.cos(), angle.sin()
-        if inverse:
-            sin = -sin
-        real, imag = tail[..., 0::2], tail[..., 1::2]
-        turned = torch.stack(
-            (real * cos - imag * sin, real * sin + imag * cos), dim=-1
-        ).flatten(-2)
-        return torch.cat((head, turned.to(x.dtype)), dim=-1)
+        return _rotate(shape=self.shape, x=x, positions=positions, inverse=inverse)
 
     def query(self, *, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """[batch, slots, hidden] -> rotated [batch, slots, num_heads, head_dim]."""
@@ -212,22 +253,13 @@ class DFlyAttention(nn.Module):
     ) -> torch.Tensor:
         """``keys`` [batch, keys, head_dim] are key and value for every head;
         ``mask`` [batch, keys] is True where valid -> [batch, slots, num_heads, head_dim]."""
-        values = keys.float()
-        scores = torch.einsum("bshd,bkd->bshk", query.float(), values)
-        scores = scores * self.shape.head_dim**-0.5
-        scores = scores.masked_fill(~mask[:, None, None, :], float("-inf"))
-        # The sink's value is zero, so it only enlarges the softmax denominator.
-        sink = self.attn_sink.float()[:, None].expand(*scores.shape[:-1], 1)
-        probs = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
-        return torch.einsum("bshk,bkd->bshd", probs, values).to(query.dtype)
+        return _context_read(query=query, keys=keys, mask=mask, sink=self.attn_sink)
 
     def project_output(self, o: torch.Tensor) -> torch.Tensor:
         """[batch, slots, num_heads, head_dim] -> [batch, slots, hidden]."""
-        groups = self.shape.o_groups
-        grouped = o.flatten(-2).unflatten(-1, (groups, -1))
-        weight = self.wo_a.weight.unflatten(0, (groups, self.shape.o_lora_rank))
-        latent = torch.einsum("bsgd,grd->bsgr", grouped, weight)
-        return self.wo_b(latent.flatten(-2))
+        return _project_grouped(
+            o=o, wo_a=self.wo_a, wo_b=self.wo_b, groups=self.shape.o_groups
+        )
 
     def forward(
         self,
@@ -354,13 +386,16 @@ class DFlyAttentiveCorrection(nn.Module):
     def query(self, *, inputs: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """[batch, 2 * hidden] at ``positions`` [batch] -> rotated
         [batch, num_heads, head_dim]."""
-        raise NotImplementedError("DFlyAttentiveCorrection.query")
+        query = self.wq_b(self.q_norm(self.q_in(inputs)))
+        query = query.unflatten(-1, (self.shape.num_heads, self.shape.head_dim))
+        return _rotate(shape=self.shape, x=query, positions=positions, inverse=False)
 
     def block_key(
         self, *, inputs: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         """[batch, 2 * hidden] -> rotated [batch, head_dim]."""
-        raise NotImplementedError("DFlyAttentiveCorrection.block_key")
+        key = self.kv_norm(self.kv_in(inputs))
+        return _rotate(shape=self.shape, x=key, positions=positions, inverse=False)
 
     def context_read(
         self,
@@ -370,14 +405,30 @@ class DFlyAttentiveCorrection(nn.Module):
         context_mask: torch.Tensor,
     ) -> torch.Tensor:
         """-> [batch, num_heads, head_dim], still rotated."""
-        raise NotImplementedError("DFlyAttentiveCorrection.context_read")
+        return _context_read(
+            query=query.unsqueeze(1),
+            keys=context_keys,
+            mask=context_mask,
+            sink=self.attn_sink,
+        ).squeeze(1)
 
     def block_read(
         self, *, query: torch.Tensor, prefix_keys: torch.Tensor, inputs: torch.Tensor
     ) -> torch.Tensor:
         """Gated read of ``prefix_keys`` [batch, s + 1, head_dim], the keys of slots
         0..s where s is the slot being corrected -> [batch, num_heads, head_dim]."""
-        raise NotImplementedError("DFlyAttentiveCorrection.block_read")
+        keys = prefix_keys.float()
+        slot = keys.shape[1] - 1
+        scores = torch.einsum("bhd,btd->bht", query.float(), keys)
+        distance = slot - torch.arange(slot + 1, device=keys.device)
+        scores = scores * self.shape.head_dim**-0.5
+        scores = scores + self.block_rel_bias.float()[:, distance]
+        probs = _sunk_softmax(scores, self.block_sink)
+        read = torch.einsum("bht,btd->bhd", probs, keys)
+        gate = torch.tanh(
+            self.block_gate(inputs).float() + self.block_gate_bias.float()[:, slot]
+        )
+        return (read * gate.unsqueeze(-1)).to(query.dtype)
 
     def forward(
         self,
@@ -389,7 +440,17 @@ class DFlyAttentiveCorrection(nn.Module):
         context_mask: torch.Tensor,
     ) -> torch.Tensor:
         """Attentive delta [batch, hidden] of slot ``prefix_keys.shape[1] - 1``."""
-        raise NotImplementedError("DFlyAttentiveCorrection.forward")
+        query = self.query(inputs=inputs, positions=positions)
+        o = self.context_read(
+            query=query, context_keys=context_keys, context_mask=context_mask
+        ) + self.block_read(query=query, prefix_keys=prefix_keys, inputs=inputs)
+        o = _rotate(shape=self.shape, x=o, positions=positions, inverse=True)
+        return _project_grouped(
+            o=o.unsqueeze(1),
+            wo_a=self.wo_a,
+            wo_b=self.wo_b,
+            groups=self.shape.o_groups,
+        ).squeeze(1)
 
 
 class DFlyHiddenCorrection(nn.Module):
@@ -414,10 +475,13 @@ class DFlyHiddenCorrection(nn.Module):
         self, *, hidden: torch.Tensor, previous_embedding: torch.Tensor
     ) -> torch.Tensor:
         """[batch, hidden] each -> [batch, 2 * hidden]."""
-        raise NotImplementedError("DFlyHiddenCorrection.correction_inputs")
+        return torch.cat(
+            (self.hidden_norm(hidden), self.embed_norm(previous_embedding)), dim=-1
+        )
 
     def mlp(self, inputs: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError("DFlyHiddenCorrection.mlp")
+        gate = nn.functional.silu(self.gate_proj(inputs))
+        return self.down_proj(gate * self.up_proj(inputs))
 
     def forward(
         self,
@@ -431,7 +495,19 @@ class DFlyHiddenCorrection(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Correct one slot. ``prefix_keys`` [batch, s, head_dim] are the earlier
         slots' keys -> (corrected [batch, hidden], prefix keys [batch, s + 1, head_dim])."""
-        raise NotImplementedError("DFlyHiddenCorrection.forward")
+        inputs = self.correction_inputs(
+            hidden=hidden, previous_embedding=previous_embedding
+        )
+        key = self.attention.block_key(inputs=inputs, positions=positions)
+        prefix_keys = torch.cat((prefix_keys, key.unsqueeze(1)), dim=1)
+        delta = self.mlp(inputs) + self.attention(
+            inputs=inputs,
+            positions=positions,
+            prefix_keys=prefix_keys,
+            context_keys=context_keys,
+            context_mask=context_mask,
+        )
+        return hidden + delta, prefix_keys
 
 
 class DFlyDraftModel(nn.Module):
