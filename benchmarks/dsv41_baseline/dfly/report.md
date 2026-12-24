@@ -55,6 +55,11 @@ commits. One difference is expected: the `predicate_fake_consumers` lane holds
 the new DFLY coverage, not as an existing test.
 `test_dsv41_candidate_graph_variants.py` in the same lane changed its fake only.
 
+The registration lint (`scripts/lint/check_registered_tests.py`) fails on
+`hx/F220` as it does on `cd42e9b091`, with identical output. The owner accepted
+this as a base failure for F220. The manifest's `registration_lint` entry lists
+the files.
+
 New DFLY tests are under `test/registered/unit/spec/dfly/` and
 `test/manual/dsv41/test_dfly_*_gpu.py`, outside the existing lanes.
 
