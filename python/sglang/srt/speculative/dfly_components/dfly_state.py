@@ -34,10 +34,10 @@ class DFlyRequestState:
         self.topk_lens = torch.zeros(
             (num_paired_layers, num_rows), dtype=torch.int32, device=device
         )
-        self.anchor = torch.full(
-            (num_rows,), _NO_ANCHOR, dtype=torch.int64, device=device
-        )
+        # On the host: every claim reads it, and a device read would stall decode.
+        self.anchor = torch.full((num_rows,), _NO_ANCHOR, dtype=torch.int64)
         self.request_ids: list[Optional[str]] = [None] * num_rows
+        self._claimed_anchors: list[Optional[int]] = [None] * num_rows
 
     def claim(
         self,
@@ -50,7 +50,17 @@ class DFlyRequestState:
 
         A row that is not live loses its saved state.
         """
-        raise NotImplementedError
+        live = []
+        for row, request_id, anchor in zip(rows, request_ids, anchors, strict=True):
+            is_live = (
+                self.request_ids[row] == request_id and int(self.anchor[row]) == anchor
+            )
+            if not is_live:
+                self.request_ids[row] = request_id
+                self.anchor[row] = _NO_ANCHOR
+            self._claimed_anchors[row] = anchor
+            live.append(is_live)
+        return live
 
     def publish(
         self,
@@ -73,8 +83,37 @@ class DFlyRequestState:
         their verify rows. An entry whose row was since finished, reassigned or
         already published for this step is dropped.
         """
-        raise NotImplementedError
+        published = []
+        kept_rows, kept_anchors, kept_capture_rows = [], [], []
+        for row, request_id, anchor, new_anchor, capture_row in zip(
+            rows, request_ids, anchors, new_anchors, capture_rows, strict=True
+        ):
+            is_current = (
+                self.request_ids[row] == request_id
+                and self._claimed_anchors[row] == anchor
+            )
+            published.append(is_current)
+            if is_current:
+                self._claimed_anchors[row] = None
+                kept_rows.append(row)
+                kept_anchors.append(new_anchor)
+                kept_capture_rows.append(capture_row)
+
+        if kept_rows:
+            device = self.target_hidden.device
+            table_rows = torch.tensor(kept_rows, device=device)
+            verify_rows = torch.tensor(kept_capture_rows, device=device)
+            # Indexed assignment copies, so the verify may reuse its buffers.
+            self.target_hidden[table_rows] = target_hidden[verify_rows]
+            self.topk[:, table_rows] = topk[:, verify_rows]
+            self.topk_lens[:, table_rows] = topk_lens[:, verify_rows]
+            self.anchor[kept_rows] = torch.tensor(kept_anchors, dtype=torch.int64)
+        return published
 
     def note_request_finished(self, *, request_id: str) -> None:
         """Clear the row the request still owns, on finish and on abort."""
-        raise NotImplementedError
+        for row, owner in enumerate(self.request_ids):
+            if owner == request_id:
+                self.request_ids[row] = None
+                self.anchor[row] = _NO_ANCHOR
+                self._claimed_anchors[row] = None
