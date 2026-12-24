@@ -54,7 +54,7 @@ def _make_target(capture: DFlyTopkCapture | None) -> SimpleNamespace:
     lengths = torch.zeros(ROWS, device="cuda", dtype=torch.int32)
     sources = _make_picks(0)
     backend = object.__new__(DeepseekV4AttnBackend)
-    backend.low_ratio_prefill_graph = False
+    backend.low_ratios = ()  # no low_ratio_prefill_graph
     backend.dfly_topk_capture = capture
     backend.forward_metadata = SimpleNamespace(
         low_ratio_req_indices=torch.zeros(ROWS, device="cuda", dtype=torch.int64),

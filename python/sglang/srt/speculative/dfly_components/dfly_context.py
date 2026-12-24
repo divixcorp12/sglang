@@ -6,7 +6,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
-    dequantize_k_cache_paged_v41,
+    dequantize_k_cache_paged,
 )
 
 
@@ -143,7 +143,7 @@ def gather_dfly_context(
         layout: Any,
     ) -> None:
         valid = valid & (locs >= 0) & (locs < buffer.shape[0] * page_size)
-        latents = dequantize_k_cache_paged_v41(
+        latents = dequantize_k_cache_paged(
             buffer, locs[valid].int(), page_size, layout=layout
         )
         keys[:, layer_index, columns][valid] = latents[:, 0]
