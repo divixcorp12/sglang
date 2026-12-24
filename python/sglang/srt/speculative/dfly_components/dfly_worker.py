@@ -189,7 +189,8 @@ class DFlyWorker(BaseSpecWorker):
             device=self.device,
         )
         self._state = DFlyRequestState(
-            num_rows=num_rows,
+            # Request rows run 1..size; row 0 is the pool's padding row.
+            num_rows=req_to_token_pool.req_to_token.shape[0],
             hidden_size=self._spec.hidden_size,
             num_paired_layers=len(self._spec.target_kv_layers),
             topk_width=self._spec.index_topk,
