@@ -1,0 +1,220 @@
+"""One DFLY draft step with the real drafter and the real target's shared modules.
+
+The embedding and the EXL3 LM head are the serving module types, loaded from the
+target checkpoint; no server or target backbone runs. The hidden state and the
+context latents are random, so this proves a finite step, not acceptance.
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import torch
+from safetensors import safe_open
+
+import sglang
+from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
+from sglang.srt.speculative.dfly_components.dfly_loader import load_dfly_draft
+from sglang.test.test_utils import CustomTestCase
+
+REPO = Path(__file__).resolve().parents[3]
+CHECKPOINT = Path("/mnt/nvme0/dsv41-1214/dfly2-b6")
+
+# Anchors (committed lengths) of a long context and of one shorter than the window.
+ANCHORS = (700, 5)
+BONUS_TOKENS = (1000, 2000)
+
+
+def _recipe():
+    """The serving recipe, for the target path and the EXL3 build settings."""
+    path = REPO / "benchmarks/dsv41_baseline/arm_env.py"
+    spec = importlib.util.spec_from_file_location("dsv41_arm_env", path)
+    assert spec is not None and spec.loader is not None, f"cannot import {path}"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _target_tensors(target: Path) -> dict:
+    """The target's embedding and LM head tensors, under the model's names."""
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+    tensors = {}
+    for shard in sorted(target.glob("*.safetensors")):
+        with safe_open(shard, framework="pt", device="cpu") as f:
+            for key in f.keys():
+                name = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format(key)
+                if name == "model.embed_tokens.weight" or name.startswith("lm_head."):
+                    tensors[name] = f.get_tensor(key)
+    return tensors
+
+
+def _load_shared_modules(target: Path):
+    from sglang.srt.layers.quantization.exl3 import Exl3Config
+    from sglang.srt.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+
+    config = json.loads((target / "config.json").read_text())
+    quant_config = Exl3Config.from_config(config["quantization_config"])
+    sizes = (config["vocab_size"], config["hidden_size"])
+    with torch.device("cuda"):
+        embed_tokens = VocabParallelEmbedding(
+            *sizes,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.embed_tokens",
+        )
+        lm_head = ParallelLMHead(
+            *sizes,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="lm_head",
+        )
+
+    tensors = _target_tensors(target)
+    weight = tensors.pop("model.embed_tokens.weight")
+    embed_tokens.weight.weight_loader(embed_tokens.weight, weight.cuda())
+    for name, tensor in tensors.items():
+        param = lm_head.get_parameter(name.removeprefix("lm_head."))
+        param.weight_loader(param, tensor.cuda())
+    for module in (embed_tokens, lm_head):
+        module.quant_method.process_weights_after_loading(module)
+    return embed_tokens, lm_head
+
+
+def _run_identity() -> dict:
+    commit = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return {
+        "commit": commit,
+        "worktree": str(REPO),
+        "argv": sys.argv,
+        "interpreter": sys.executable,
+        "sglang_path": sglang.__file__,
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
+        "affinity": sorted(os.sched_getaffinity(0)),
+    }
+
+
+def _emit(name: str, record: dict) -> None:
+    path = Path(tempfile.mkdtemp(prefix="f220-dfly-")) / name
+    path.write_text(json.dumps({**_run_identity(), **record}, indent=1))
+    print(path.read_text())
+    print(f"F220_ARTIFACT {path}")
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestDFlyRealDraftStep(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.test.layer_ut_utils import init_single_process_dist
+
+        recipe = _recipe()
+        target = Path(recipe.MODEL_PATH)
+        assert CHECKPOINT.is_dir(), f"{CHECKPOINT} is not available"
+        assert target.is_dir(), f"{target} is not available"
+        environment = mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_EXL3_SRC": os.environ.get("SGLANG_EXL3_SRC", recipe.EXL3_SRC),
+                "SGLANG_EXL3_BUILD_DIR": os.environ.get(
+                    "SGLANG_EXL3_BUILD_DIR", recipe.EXL3_BUILD_DIR
+                ),
+                "CXX": os.environ.get("CXX", recipe.EXL3_CPU_CXX),
+            },
+        )
+        environment.start()
+        cls.addClassCleanup(environment.stop)
+        init_single_process_dist()
+
+        cls.spec = DFlySpec.from_config(
+            json.loads((CHECKPOINT / "config.json").read_text())
+        )
+        cls.embed_tokens, cls.lm_head = _load_shared_modules(target)
+        cls.model = load_dfly_draft(str(CHECKPOINT), cls.spec, torch.device("cuda"))
+        cls.model.attach_shared_modules(cls.embed_tokens, cls.lm_head)
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.model, cls.embed_tokens, cls.lm_head
+        torch.cuda.empty_cache()
+
+    def test_draft_block_produces_finite_logits_through_the_target_head(self):
+        spec = self.spec
+        batch = len(ANCHORS)
+        generator = torch.Generator(device="cuda").manual_seed(0)
+
+        def randn(*shape):
+            values = torch.randn(shape, generator=generator, device="cuda")
+            return values.bfloat16()
+
+        num_keys = spec.window_size + spec.index_topk
+        context_keys = randn(batch, spec.num_layers, num_keys, spec.head_dim)
+        context_mask = torch.zeros(
+            batch, spec.num_layers, num_keys, dtype=torch.bool, device="cuda"
+        )
+        context_mask[0] = True
+        context_mask[1, :, : ANCHORS[1]] = True
+        slots, slot_logits = [], []
+
+        def sample_fn(*, logits, slot):
+            slots.append(slot)
+            slot_logits.append(logits.detach().float().clone())
+            return logits.argmax(dim=-1)
+
+        self.assertIs(self.model.embed_tokens, self.embed_tokens)
+        self.assertIs(self.model.lm_head, self.lm_head)
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+
+        with torch.inference_mode():
+            draft_tokens, corrected_logits = self.model.draft_block(
+                torch.tensor(BONUS_TOKENS, device="cuda"),
+                randn(batch, spec.hidden_size),
+                torch.tensor(ANCHORS, device="cuda"),
+                context_keys,
+                context_mask,
+                sample_fn,
+            )
+
+        num_drafts = spec.block_size - 1
+        finite = bool(torch.isfinite(corrected_logits).all())
+        _emit(
+            "finite_step.json",
+            {
+                "finite_logits": finite,
+                "max_abs_logit": float(corrected_logits.float().abs().max()),
+                "draft_tokens": draft_tokens.tolist(),
+                "step_peak_bytes": torch.cuda.max_memory_allocated() - before,
+            },
+        )
+        self.assertEqual(slots, list(range(1, spec.block_size)))
+        self.assertEqual(tuple(draft_tokens.shape), (batch, num_drafts))
+        self.assertEqual(
+            tuple(corrected_logits.shape), (batch, num_drafts, spec.vocab_size)
+        )
+        self.assertTrue(finite)
+        for logits in slot_logits:
+            self.assertTrue(bool(torch.isfinite(logits).all()))
+            # An unloaded or zeroed head gives one value for the whole vocabulary.
+            self.assertTrue(bool((logits.std(dim=-1) > 0).all()))
+        self.assertTrue(
+            bool(((draft_tokens >= 0) & (draft_tokens < spec.vocab_size)).all())
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
