@@ -177,6 +177,22 @@ class Evidence(msgspec.Struct, frozen=True, kw_only=True):
     free_vram_mib: int
 
 
+class Gsm8kRecord(msgspec.Struct, frozen=True, kw_only=True):
+    launch: arm.LaunchRecord
+    command: tuple[str, ...]
+    exit_status: int
+    log: str
+    evidence: Evidence
+
+
+class Gsm8kVerdict(msgspec.Struct, frozen=True, kw_only=True):
+    dfly: Gsm8kRecord
+    dspark: Gsm8kRecord
+    dfly_score: float
+    dspark_score: float
+    outcome: Gsm8kOutcome
+
+
 class RunReport(msgspec.Struct, frozen=True, kw_only=True):
     mode: str
     status: str
@@ -261,13 +277,40 @@ def _read_report(path: Path) -> RunReport:
     return msgspec.json.decode(path.read_bytes(), type=RunReport)
 
 
+def _differing_identity(launch: arm.LaunchRecord, other: arm.LaunchRecord) -> list[str]:
+    identity = ("commit", "model_path", "model_config_sha256")
+    return [name for name in identity if getattr(launch, name) != getattr(other, name)]
+
+
+def gsm8k_verdict(
+    *, dfly: Gsm8kRecord, dspark: Gsm8kRecord, dfly_score: float, dspark_score: float
+) -> Gsm8kVerdict:
+    """The verdict on two finished eval records of one commit, model and eval settings."""
+    if (dfly.launch.algorithm, dspark.launch.algorithm) != ("DFLY", "DSPARK"):
+        raise ValueError("the verdict takes one DFLY record and one DSPARK record")
+    if dfly.exit_status or dspark.exit_status:
+        raise ValueError(f"sgl-eval failed: exit {dfly.exit_status} (DFLY), {dspark.exit_status} (DSPARK)")
+    differing = _differing_identity(dfly.launch, dspark.launch)
+    # The first word is each run's own sgl-eval path.
+    if dfly.command[1:] != dspark.command[1:]:
+        differing.append("settings")
+    if differing:
+        raise ValueError(f"the records are not paired: they differ in {differing}")
+    return Gsm8kVerdict(
+        dfly=dfly,
+        dspark=dspark,
+        dfly_score=dfly_score,
+        dspark_score=dspark_score,
+        outcome=gsm8k_outcome(dfly_score=dfly_score, dspark_score=dspark_score),
+    )
+
+
 def _gate_against(*, baseline: RunReport, launch: arm.LaunchRecord, records: Sequence[VerifyRecord]) -> GateOutcome:
     if baseline.mode != "acceptance" or baseline.status != "passed":
         raise ValueError(f"the baseline is a {baseline.status} {baseline.mode} report, not a passed acceptance one")
     if {baseline.launch.algorithm, launch.algorithm} != {"DFLY", "DSPARK"}:
         raise ValueError("the gate compares one DFLY run with one DSPARK run")
-    identity = ("commit", "model_path", "model_config_sha256")
-    differing = [name for name in identity if getattr(launch, name) != getattr(baseline.launch, name)]
+    differing = _differing_identity(launch, baseline.launch)
     if differing:
         raise ValueError(f"the runs are not paired: they differ in {differing}")
     arms = {baseline.launch.algorithm: baseline.records, launch.algorithm: records}
@@ -278,6 +321,32 @@ def _require_passed_smoke(*, run_dir: Path, launch: arm.LaunchRecord) -> None:
     reports = [_read_report(path) for path in run_dir.glob("smoke-*.json")]
     if not any(report.status == "passed" and report.launch == launch for report in reports):
         raise ValueError(f"{run_dir} has no passed smoke report for this launch")
+
+
+def check_served(*, server_info: dict, launch: arm.LaunchRecord) -> None:
+    """Refuse a server that is not running the launch record's drafter, so its counts are not filed under it."""
+    served = (server_info.get("speculative_algorithm"), server_info.get("speculative_draft_model_path"))
+    recorded = (launch.algorithm, launch.draft_path)
+    if served != recorded:
+        raise ValueError(f"the server answering runs {served}, not the recorded launch's {recorded}")
+
+
+def _server_info(base_url: str) -> dict:
+    with urllib.request.urlopen(f"{base_url}/server_info", timeout=REQUEST_TIMEOUT_S) as response:
+        return msgspec.json.decode(response.read())
+
+
+def _evidence(*, run_dir: Path, launch: arm.LaunchRecord) -> Evidence:
+    """The launch's format and KV pin, refused when off them, with its hot cache and the free VRAM now."""
+    expert_format = _resolved_expert_format(launch.model_path)
+    server_log = (run_dir / "server.log").read_text(errors="replace")
+    return Evidence(
+        expert_format=expert_format,
+        kv_pool_tokens=check_launch(expert_format=expert_format, server_log=server_log),
+        hot_cache_budget_mb=launch.hot_gpu_mb,
+        hot_cache_log=tuple(line for line in server_log.splitlines() if "hot cache calibration" in line),
+        free_vram_mib=_free_vram_mib(),
+    )
 
 
 def _serve_requests(
@@ -295,23 +364,13 @@ def _serve_requests(
     try:
         if mode == "acceptance":
             _require_passed_smoke(run_dir=run_dir, launch=launch)
-        expert_format = _resolved_expert_format(launch.model_path)
-        log_path = run_dir / "server.log"
-        kv_pool_tokens = check_launch(expert_format=expert_format, server_log=log_path.read_text(errors="replace"))
+        check_served(server_info=_server_info(_base_url(launch)), launch=launch)
         texts = {prompt.prompt_id: prompt.text for prompt in prompts}
         for paired in paired_inputs(prompts=prompts, max_tokens=max_tokens, repeats=repeats):
             body = request_body(paired=paired, text=texts[paired.prompt_id])
             meta_info = _complete(base_url=_base_url(launch), body=body)
             records.append(verify_record(algorithm=launch.algorithm, paired=paired, meta_info=meta_info))
-        evidence = Evidence(
-            expert_format=expert_format,
-            kv_pool_tokens=kv_pool_tokens,
-            hot_cache_budget_mb=launch.hot_gpu_mb,
-            hot_cache_log=tuple(
-                line for line in log_path.read_text(errors="replace").splitlines() if "hot cache calibration" in line
-            ),
-            free_vram_mib=_free_vram_mib(),
-        )
+        evidence = _evidence(run_dir=run_dir, launch=launch)
         gate = None
         if mode == "acceptance":
             gate = GateOutcome(status="pending")
@@ -343,20 +402,35 @@ def _serve_requests(
 
 
 def _gsm8k(*, run_dir: Path, sgl_eval: str) -> int:
+    """Run sgl-eval at the model's recommended generation settings, on a launch that passed smoke."""
     launch = msgspec.json.decode((run_dir / "launch.json").read_bytes(), type=arm.LaunchRecord)
+    _require_passed_smoke(run_dir=run_dir, launch=launch)
+    check_served(server_info=_server_info(_base_url(launch)), launch=launch)
     command = (
         sgl_eval, "run", "gsm8k",
         "--base-url", f"{_base_url(launch)}/v1",
         "--num-examples", "200",
-        "--temperature", "0.6",
+        "--temperature", "1.0",
         "--top-p", "0.95",
         "--thinking",
+        "--chat-template-kwarg", "reasoning_effort=max",
         "--max-tokens", "16384",
     )  # fmt: skip
-    log_path = run_dir / f"gsm8k-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = run_dir / f"gsm8k-{stamp}.log"
     with open(log_path, "xb") as log:
         exit_status = subprocess.call(command, stdout=log, stderr=subprocess.STDOUT)
-    print(f"gsm8k: exit {exit_status}, score in {log_path}: {' '.join(command)}", flush=True)
+    record = Gsm8kRecord(
+        launch=launch,
+        command=command,
+        exit_status=exit_status,
+        log=str(log_path),
+        evidence=_evidence(run_dir=run_dir, launch=launch),
+    )
+    record_path = run_dir / f"gsm8k-{stamp}.json"
+    with open(record_path, "xb") as stream:
+        stream.write(msgspec.json.format(msgspec.json.encode(record)))
+    print(f"gsm8k: exit {exit_status}, score in {log_path}, record in {record_path}", flush=True)
     return exit_status
 
 
@@ -374,7 +448,9 @@ def main() -> int:
     )
     gsm8k = modes.choices["gsm8k"]
     gsm8k.add_argument("--sgl-eval", help="the sgl-eval CLI of its own virtualenv; runs the eval")
-    gsm8k.add_argument("--dfly-score", type=float, help="with --dspark-score, records the verdict instead")
+    gsm8k.add_argument("--dfly-record", type=Path, help="the verdict: both arms' records and their scores")
+    gsm8k.add_argument("--dspark-record", type=Path)
+    gsm8k.add_argument("--dfly-score", type=float)
     gsm8k.add_argument("--dspark-score", type=float)
     args = parser.parse_args()
     if args.mode == "smoke":
@@ -389,15 +465,20 @@ def main() -> int:
             repeats=args.repeats,
             baseline=args.baseline,
         )
-    if args.dfly_score is not None and args.dspark_score is not None:
-        outcome = gsm8k_outcome(dfly_score=args.dfly_score, dspark_score=args.dspark_score)
-        record = {"dfly_score": args.dfly_score, "dspark_score": args.dspark_score, "outcome": outcome}
+    verdict_args = (args.dfly_record, args.dspark_record, args.dfly_score, args.dspark_score)
+    if all(value is not None for value in verdict_args):
+        verdict = gsm8k_verdict(
+            dfly=msgspec.json.decode(args.dfly_record.read_bytes(), type=Gsm8kRecord),
+            dspark=msgspec.json.decode(args.dspark_record.read_bytes(), type=Gsm8kRecord),
+            dfly_score=args.dfly_score,
+            dspark_score=args.dspark_score,
+        )
         with open(args.run_dir / f"gsm8k-verdict-{time.strftime('%Y%m%d-%H%M%S')}.json", "xb") as stream:
-            stream.write(msgspec.json.encode(record))
-        print(f"gsm8k: {outcome.status}, {outcome.difference_points:+.2f} points", flush=True)
-        return 0 if outcome.status == "passed" else 1
-    if args.sgl_eval is None:
-        parser.error("gsm8k takes --sgl-eval, or both --dfly-score and --dspark-score")
+            stream.write(msgspec.json.format(msgspec.json.encode(verdict)))
+        print(f"gsm8k: {verdict.outcome.status}, {verdict.outcome.difference_points:+.2f} points", flush=True)
+        return 0 if verdict.outcome.status == "passed" else 1
+    if args.sgl_eval is None or any(value is not None for value in verdict_args):
+        parser.error("gsm8k takes --sgl-eval, or both --dfly-record/--dspark-record and both scores")
     return _gsm8k(run_dir=args.run_dir, sgl_eval=args.sgl_eval)
 
 

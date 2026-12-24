@@ -150,3 +150,58 @@ def test_gsm8k_allows_three_points_below_dspark(dfly_score, status, points):
     outcome = measure.gsm8k_outcome(dfly_score=dfly_score, dspark_score=0.95)
     assert outcome.status == status
     assert outcome.difference_points == pytest.approx(points)
+
+
+def _launch(algorithm, *, commit="abc"):
+    return measure.arm.LaunchRecord(
+        algorithm=algorithm,
+        commit=commit,
+        command=("serve", "--port", "30061"),
+        env={},
+        model_path="/model",
+        model_config_sha256="m",
+        draft_path=f"/draft/{algorithm}",
+        draft_config_sha256="d",
+        hot_gpu_mb="6144",
+    )
+
+
+def _eval_record(algorithm, *, commit="abc", effort="max", exit_status=0):
+    return measure.Gsm8kRecord(
+        launch=_launch(algorithm, commit=commit),
+        command=(f"/venv/{algorithm}/sgl-eval", "run", "gsm8k", "--chat-template-kwarg", f"reasoning_effort={effort}"),
+        exit_status=exit_status,
+        log=f"/out/{algorithm}.log",
+        evidence=measure.Evidence(
+            expert_format="EXL3", kv_pool_tokens=409600, hot_cache_budget_mb="6144", hot_cache_log=(), free_vram_mib=1
+        ),
+    )
+
+
+def test_the_gsm8k_verdict_names_both_runs_it_compared():
+    dfly, dspark = _eval_record("DFLY"), _eval_record("DSPARK")
+    verdict = measure.gsm8k_verdict(dfly=dfly, dspark=dspark, dfly_score=0.95, dspark_score=0.95)
+    assert (verdict.dfly, verdict.dspark, verdict.outcome.status) == (dfly, dspark, "passed")
+
+
+@pytest.mark.parametrize(
+    ("changed", "cause"),
+    [({"commit": "def"}, "commit"), ({"effort": "high"}, "settings"), ({"exit_status": 1}, "sgl-eval failed")],
+)
+def test_the_gsm8k_verdict_refuses_unpaired_or_failed_runs(changed, cause):
+    with pytest.raises(ValueError, match=cause):
+        measure.gsm8k_verdict(
+            dfly=_eval_record("DFLY", **changed), dspark=_eval_record("DSPARK"), dfly_score=0.95, dspark_score=0.95
+        )
+
+
+def test_a_server_running_another_drafter_is_not_measured():
+    launch = _launch("DFLY")
+    measure.check_served(
+        server_info={"speculative_algorithm": "DFLY", "speculative_draft_model_path": "/draft/DFLY"}, launch=launch
+    )
+    with pytest.raises(ValueError, match="DSPARK"):
+        measure.check_served(
+            server_info={"speculative_algorithm": "DSPARK", "speculative_draft_model_path": "/draft/DSPARK"},
+            launch=launch,
+        )
