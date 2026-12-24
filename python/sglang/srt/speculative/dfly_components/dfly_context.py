@@ -1,6 +1,6 @@
 """The draft's read of the target: captured indexer picks and cached latents."""
 
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 import msgspec
 import torch
@@ -38,11 +38,27 @@ class DFlyTopkCapture:
         topk_width: int,
         device: torch.device,
     ) -> None:
-        raise NotImplementedError("DFlyTopkCapture")
+        self.paired_layer_ids = tuple(paired_layer_ids)
+        num_layers = len(self.paired_layer_ids)
+        self.topk = torch.zeros(
+            (num_layers, max_rows, topk_width), dtype=torch.int32, device=device
+        )
+        self.topk_lens = torch.zeros(
+            (num_layers, max_rows), dtype=torch.int32, device=device
+        )
+        self._generation = 0
+        self._open_generation: Optional[int] = None
+        self._open_capture_rows: tuple[tuple[int, ...], ...] = ()
 
     def begin_attempt(self, *, capture_rows: Sequence[Sequence[int]]) -> int:
         """Supersede any earlier attempt, zero the lengths, return a new generation."""
-        raise NotImplementedError("DFlyTopkCapture.begin_attempt")
+        self._generation += 1
+        self._open_generation = self._generation
+        self._open_capture_rows = tuple(
+            tuple(int(row) for row in rows) for rows in capture_rows
+        )
+        self.topk_lens.zero_()
+        return self._generation
 
     def record(
         self, *, layer_id: int, page_indices: torch.Tensor, topk_lens: torch.Tensor
@@ -52,17 +68,33 @@ class DFlyTopkCapture:
         Tensor copies only, whatever the attempt state: a graph replay runs the
         copies without running any Python.
         """
-        raise NotImplementedError("DFlyTopkCapture.record")
+        if layer_id not in self.paired_layer_ids:
+            return
+        layer_index = self.paired_layer_ids.index(layer_id)
+        num_rows = page_indices.shape[0]
+        width = min(page_indices.shape[1], self.topk.shape[2])
+        self.topk[layer_index, :num_rows, :width].copy_(page_indices[:, :width])
+        self.topk_lens[layer_index, :num_rows].copy_(topk_lens)
 
     def invalidate_attempt(self, *, generation: int) -> None:
         """Abandon ``generation`` if it is still open; otherwise do nothing."""
-        raise NotImplementedError("DFlyTopkCapture.invalidate_attempt")
+        if generation == self._open_generation:
+            self._open_generation = None
 
     def complete_attempt(
         self, *, generation: int, target_hidden: torch.Tensor
     ) -> DFlyVerifyCompletion:
         """Close the open attempt; raise ``RuntimeError`` for any other generation."""
-        raise NotImplementedError("DFlyTopkCapture.complete_attempt")
+        if generation != self._open_generation:
+            raise RuntimeError(
+                f"DFLY capture attempt {generation} is not the open attempt"
+            )
+        self._open_generation = None
+        return DFlyVerifyCompletion(
+            generation=generation,
+            capture_rows=self._open_capture_rows,
+            target_hidden=target_hidden,
+        )
 
 
 def gather_dfly_context(
