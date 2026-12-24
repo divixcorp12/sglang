@@ -42,6 +42,9 @@ class DFlashVerifyInput(SpecInput):
     # Semantics follow SGLang speculative conventions: True means the (q, k) pair is allowed.
     custom_mask: torch.Tensor | None = None
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.FULL
+    # The target's own final-norm hidden states, one per verify row. Not the
+    # draft's auxiliary hidden capture, which capture_hidden_mode selects.
+    return_final_hidden: bool = False
 
     # Shape info for padding (e.g., DP attention / CUDA graph).
     num_tokens_per_req: int = -1
