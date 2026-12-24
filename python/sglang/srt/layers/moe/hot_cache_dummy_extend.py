@@ -2,8 +2,8 @@
 
 BaseRunner._dummy_run cannot do this: a speculative runner forces TARGET_VERIFY, and the runners that own it exist only
 after graph capture. This builds the one-sequence EXTEND ForwardBatch the way _dummy_run's extend branch does, but with
-the real prefill's capture mode (CaptureHiddenMode.FULL for DSpark, none for DFLY) and no speculative input, single rank only (no DP/PP
-gather, no LoRA). Token ids are a fixed in-vocabulary sequence, positions run 0..N-1, and out_cache_loc and
+the real prefill's capture mode (CaptureHiddenMode.FULL for DSpark, none for DFLY) and no speculative input, single
+rank only (no DP/PP gather, no LoRA). Token ids are a fixed in-vocabulary sequence, positions run 0..N-1, and out_cache_loc and
 req_pool_indices are 0: the KV writes land in the reserved slot 0, as graph capture's dummy forwards do. It calls
 model.forward directly, so neither the expert-distribution recorder nor the forward-pass counter runs.
 """
