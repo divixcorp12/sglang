@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING, Optional
+import os
+from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.arg_groups.choices import DRAFT_ATTENTION_BACKEND_CHOICES
 from sglang.srt.arg_groups.overrides import (
@@ -86,7 +87,8 @@ def _resolve_speculative_algorithm_alias(
     """Resolve CLI speculative algorithm; NEXTN/EAGLE may become FROZEN_KV_MTP for Gemma4 assistant drafts."""
 
     is_gemma4_draft = False
-    if speculative_draft_model_path:
+    # A DFly drafter's config has no HF model_type, and no alias applies to it.
+    if speculative_draft_model_path and speculative_algorithm != "DFLY":
         from sglang.srt.utils.hf_transformers_utils import get_config
 
         cfg = get_config(
@@ -850,6 +852,107 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "scheduler, which is off under SGLANG_RAGGED_VERIFY_MODE=static; it "
             "will be a no-op."
         )
+
+
+def _check_dfly_launch(cfg: Any) -> None:
+    """Refuse a launch DFLY cannot serve, naming the cause."""
+    if cfg.speculative_draft_model_path is None:
+        raise ValueError(
+            "DFLY speculative decoding requires setting --speculative-draft-model-path."
+        )
+    if not cfg.device.startswith("cuda"):
+        raise ValueError(f"DFLY speculative decoding requires CUDA, got {cfg.device!r}.")
+
+    unsupported = (
+        ("DP attention", attn_dp_enabled_of(cfg) or cfg.attn_dp_size > 1),
+        ("tensor parallelism (tp_size > 1)", cfg.tp_size > 1),
+        ("pipeline parallelism (pp_size > 1)", cfg.pp_size > 1),
+        (
+            "context parallelism",
+            cfg.attn_cp_size > 1 or cfg.dcp_size > 1 or cfg.enable_prefill_cp,
+        ),
+        ("PD disaggregation", cfg.disaggregation_mode != "null"),
+        ("LoRA", cfg.enable_lora or cfg.lora_paths),
+        ("HiSparse", cfg.enable_hisparse),
+        (
+            "the DSpark-only --speculative-dspark-* flags",
+            cfg.speculative_dspark_block_size is not None
+            or cfg.speculative_dspark_sps_table_path is not None
+            or cfg.speculative_dspark_confidence_sts_path is not None
+            or cfg.speculative_dspark_align_verify_tokens_to_graph_tier,
+        ),
+        (
+            "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS",
+            envs.SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS.get(),
+        ),
+    )
+    for feature, enabled in unsupported:
+        if enabled:
+            raise ValueError(f"DFLY speculative decoding does not support {feature}.")
+
+
+def _check_dfly_drafter(server_args: ServerArgs) -> int:
+    """Check that the drafter fits the DSV4.1 target and return its block size."""
+    from sglang.srt.speculative.dfly_components.dfly_config import (
+        DFlySpec,
+        check_against_target,
+    )
+
+    target = model_config_of(server_args)
+    model_type = target.hf_config.model_type
+    if model_type != "deepseek_v41":
+        raise ValueError(
+            f"DFLY speculative decoding requires a DeepSeek-V4.1 target, got {model_type!r}."
+        )
+
+    draft_path = resolving_view(server_args).speculative_draft_model_path
+    config_path = os.path.join(draft_path, "config.json")
+    try:
+        with open(config_path, encoding="utf-8") as stream:
+            spec = DFlySpec.from_config(json.load(stream))
+    except OSError as error:
+        raise ValueError(
+            f"DFLY cannot read --speculative-draft-model-path config {config_path}: {error}"
+        ) from error
+    check_against_target(spec, target.hf_text_config)
+    return spec.block_size
+
+
+def _handle_dfly(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    _check_dfly_launch(cfg)
+    block_size = _check_dfly_drafter(server_args)
+
+    if (
+        cfg.speculative_num_draft_tokens is not None
+        and int(cfg.speculative_num_draft_tokens) != block_size
+    ):
+        raise ValueError(
+            f"DFLY speculative_num_draft_tokens must equal the drafter's block_size "
+            f"(= {block_size}), got {cfg.speculative_num_draft_tokens}."
+        )
+    for field in ("speculative_num_steps", "speculative_eagle_topk"):
+        value = getattr(cfg, field)
+        if value is not None and int(value) != 1:
+            logger.warning("DFLY only supports %s == 1; overriding %s to 1.", field, value)
+    declare_resolution(
+        server_args,
+        "_handle_dfly",
+        speculative_num_draft_tokens=block_size,
+        speculative_num_steps=1,
+        speculative_eagle_topk=1,
+    )
+
+    if cfg.max_running_requests is None:
+        declare_resolution(
+            server_args,
+            "_handle_dfly",
+            max_running_requests=48,
+        )
+        logger.warning(
+            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
+        )
+
 
 
 def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
