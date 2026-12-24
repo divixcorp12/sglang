@@ -220,7 +220,7 @@ class TestGatherDFlyContext(CustomTestCase):
     def setUp(self):
         self.dequantizer = FakeDequantizer()
         patcher = mock.patch.object(
-            dfly_context, "dequantize_k_cache_paged_v41", self.dequantizer
+            dfly_context, "dequantize_k_cache_paged", self.dequantizer
         )
         patcher.start()
         self.addCleanup(patcher.stop)

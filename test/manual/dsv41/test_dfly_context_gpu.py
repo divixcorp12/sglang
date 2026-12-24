@@ -1,24 +1,22 @@
-"""gather_dfly_context against the SM120 target attention kernel on a tiny DSV4.1 pool.
+"""gather_dfly_context on a tiny DSV4.1 pool, against the SM120 attention kernels.
 
-The kernel reads the pool through its own index lists; the draft reads the same
-pool through gather_dfly_context and attends densely. Same query, same key set,
-so the two outputs must agree. Each case first checks the kernel against a dense
-reference over directly dequantized rows, so a failure past that point is the
-gather's.
+Every case compares dense attention over the gathered keys with dense attention
+over directly dequantized rows: same torch math over the same keys, so a gap is a
+wrong key. SM120 targets use V4 pools, and there the kernel reads the pool through
+its own index lists; V4.1 pools have no SM120 kernel.
 """
 
 import json
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention import flash_mla_sm120
 from sglang.kernels.ops.attention.dsv4.attn import fused_store_cache
-from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
-    dequantize_k_cache_paged_v41,
-)
+from sglang.kernels.ops.attention.dsv4.dequant_k_cache import dequantize_k_cache_paged
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-from sglang.kernels.ops.attention.flash_mla_sm120 import flash_mla_with_kvcache_sm120
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindow
@@ -52,12 +50,18 @@ ANCHORS = (40, 300, 129)
 TOPK_LENGTHS = ((512, 37, 200), (100, 512, 1), (5, 64, 512))
 STALE_TAIL = 8
 
-# Largest |draft - target| over the largest |reference| of a request. Fixed before
+# Largest |actual - expected| over the largest |expected| of a request. Fixed before
 # the gather existed: the kernel emits bf16 (2^-8 per value).
 MAX_RELATIVE_ERROR = 2e-2
+# FlashInfer quantizes the query to fp8; 0.026-0.041 against directly dequantized rows.
+MAX_FLASHINFER_RELATIVE_ERROR = 5e-2
+# The gather and the reference run the same torch math over the same keys.
+MAX_GATHER_RELATIVE_ERROR = 1e-6
 
 
-def _make_pool(compressed_layout: str) -> DeepSeekV4TokenToKVPool:
+def _make_pool(
+    *, kv_layout: KVLayout, compressed_layout: str
+) -> DeepSeekV4TokenToKVPool:
     pool = DeepSeekV4TokenToKVPool(
         max_num_reqs=NUM_SLOTS,
         swa_size=FULL_SIZE,
@@ -79,7 +83,7 @@ def _make_pool(compressed_layout: str) -> DeepSeekV4TokenToKVPool:
         compression_ratios=RATIOS,
         kv_source_layers=KV_SOURCE_LAYERS,
         full_size=FULL_SIZE,
-        kv_layout=KVLayout.V41,
+        kv_layout=kv_layout,
         compressed_kv_layout=compressed_layout,
     )
     return pool
@@ -95,7 +99,7 @@ def _attach_request_window(pool: DeepSeekV4TokenToKVPool) -> RequestWindow:
             device="cuda",
             enable_memory_saver=False,
             global_page_size=SWA_PAGE,
-            kv_layout=KVLayout.V41,
+            kv_layout=pool.kv_layout,
         )
 
     pool.request_window = RequestWindow(
@@ -145,9 +149,11 @@ def _pool_views(pool: DeepSeekV4TokenToKVPool, layer_id: int):
     )
 
 
-def _build_fixture(*, compressed_layout: str, request_window: bool) -> SimpleNamespace:
+def _build_fixture(
+    *, kv_layout: KVLayout, compressed_layout: str, request_window: bool
+) -> SimpleNamespace:
     generator = torch.Generator(device="cuda").manual_seed(20261224)
-    pool = _make_pool(compressed_layout)
+    pool = _make_pool(kv_layout=kv_layout, compressed_layout=compressed_layout)
 
     mapping = torch.randperm(FULL_SIZE, generator=generator, device="cuda")
     pool.register_mapping(mapping)
@@ -184,7 +190,7 @@ def _build_fixture(*, compressed_layout: str, request_window: bool) -> SimpleNam
                     indices=locs.to(torch.int32),
                     page_size=SWA_PAGE,
                     type="flashmla",
-                    layout=KVLayout.V41,
+                    layout=pool.kv_layout,
                 )
                 window.tags[local, locs] = positions
             # An older occupant of the same ring row: not this position's latent.
@@ -231,9 +237,6 @@ def _build_fixture(*, compressed_layout: str, request_window: bool) -> SimpleNam
     return SimpleNamespace(
         pool=pool,
         backend=_make_backend(pool, req_to_token),
-        compressed_layout=KVLayout.V41_FP4
-        if compressed_layout == "fp4"
-        else KVLayout.V41,
         window_locs=window_locs,
         topk=topk,
         kernel_topk=kernel_topk,
@@ -245,7 +248,7 @@ def _build_fixture(*, compressed_layout: str, request_window: bool) -> SimpleNam
     )
 
 
-def _target_attention(fixture, layer_index: int) -> torch.Tensor:
+def _target_attention(fixture, layer_index: int, *, backend: str) -> torch.Tensor:
     """[bs, heads, 512] from the target's kernel over its own index lists."""
     swa, extra = _pool_views(fixture.pool, PAIRED_LAYERS[layer_index])
     bs = len(ANCHORS)
@@ -254,18 +257,19 @@ def _target_attention(fixture, layer_index: int) -> torch.Tensor:
     for batch, locs in enumerate(fixture.window_locs):
         swa_indices[batch, 0, : locs.numel()] = locs
         swa_lengths[batch] = locs.numel()
-    out = flash_mla_with_kvcache_sm120(
-        q=fixture.query.clone(),
-        k_cache=swa,
-        head_dim_v=KEY_DIM,
-        softmax_scale=SOFTMAX_SCALE,
-        indices=swa_indices,
-        topk_length=swa_lengths,
-        attn_sink=fixture.attn_sink,
-        extra_k_cache=extra,
-        extra_indices_in_kvcache=fixture.kernel_topk[layer_index].unsqueeze(1),
-        extra_topk_length=fixture.topk_lens[layer_index],
-    )[0]
+    with mock.patch.object(flash_mla_sm120, "_sm120_default_backend", backend):
+        out = flash_mla_sm120.flash_mla_with_kvcache_sm120(
+            q=fixture.query.clone(),
+            k_cache=swa,
+            head_dim_v=KEY_DIM,
+            softmax_scale=SOFTMAX_SCALE,
+            indices=swa_indices,
+            topk_length=swa_lengths,
+            attn_sink=fixture.attn_sink,
+            extra_k_cache=extra,
+            extra_indices_in_kvcache=fixture.kernel_topk[layer_index].unsqueeze(1),
+            extra_topk_length=fixture.topk_lens[layer_index],
+        )[0]
     return out.squeeze(1).float()
 
 
@@ -280,17 +284,17 @@ def _dense_attention(query, keys, attn_sink) -> torch.Tensor:
 def _direct_keys(fixture, layer_index: int, batch: int) -> torch.Tensor:
     swa, extra = _pool_views(fixture.pool, PAIRED_LAYERS[layer_index])
     length = TOPK_LENGTHS[layer_index][batch]
-    latents = dequantize_k_cache_paged_v41(
+    latents = dequantize_k_cache_paged(
         extra.reshape(extra.shape[0], -1).contiguous(),
         fixture.kernel_topk[layer_index, batch, :length],
         extra.shape[1],
-        layout=fixture.compressed_layout,
+        layout=fixture.pool.get_extra_key_layout(PAIRED_LAYERS[layer_index]),
     )
-    window = dequantize_k_cache_paged_v41(
+    window = dequantize_k_cache_paged(
         swa.reshape(swa.shape[0], -1).contiguous(),
         fixture.window_locs[batch],
         swa.shape[1],
-        layout=KVLayout.V41,
+        layout=fixture.pool.get_swa_key_layout(),
     )
     return torch.cat([latents, window]).squeeze(1).float()
 
@@ -311,26 +315,21 @@ class TestDFlyContextParityGPU(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_parity(self, *, compressed_layout: str, request_window: bool):
+    def _check_parity(
+        self,
+        *,
+        kv_layout: KVLayout,
+        compressed_layout: str,
+        request_window: bool,
+        kernel: str | None = None,
+        tolerance: float = MAX_RELATIVE_ERROR,
+    ):
         fixture = _build_fixture(
-            compressed_layout=compressed_layout, request_window=request_window
+            kv_layout=kv_layout,
+            compressed_layout=compressed_layout,
+            request_window=request_window,
         )
         bs = len(ANCHORS)
-        target = [_target_attention(fixture, i) for i in range(len(PAIRED_LAYERS))]
-        oracle_error = 0.0
-        for layer_index in range(len(PAIRED_LAYERS)):
-            for batch in range(bs):
-                reference = _dense_attention(
-                    fixture.query[batch, 0],
-                    _direct_keys(fixture, layer_index, batch),
-                    fixture.attn_sink,
-                )
-                oracle_error = max(
-                    oracle_error,
-                    _relative_error(target[layer_index][batch], reference),
-                )
-        self.assertLessEqual(oracle_error, MAX_RELATIVE_ERROR)
-
         buffers = [
             buffer
             for layer_id in PAIRED_LAYERS
@@ -365,46 +364,101 @@ class TestDFlyContextParityGPU(CustomTestCase):
         ]
         self.assertEqual(mask.sum(dim=-1).tolist(), expected_counts)
 
-        max_error = 0.0
+        errors = {"gather_vs_reference": 0.0}
+        if kernel is not None:
+            errors |= {"kernel_vs_reference": 0.0, "gather_vs_kernel": 0.0}
         for layer_index in range(len(PAIRED_LAYERS)):
+            if kernel is not None:
+                target = _target_attention(fixture, layer_index, backend=kernel)
             for batch in range(bs):
+                query = fixture.query[batch, 0]
+                reference = _dense_attention(
+                    query,
+                    _direct_keys(fixture, layer_index, batch),
+                    fixture.attn_sink,
+                )
                 draft = _dense_attention(
-                    fixture.query[batch, 0],
+                    query,
                     keys[batch, layer_index][mask[batch, layer_index]],
                     fixture.attn_sink,
                 )
-                max_error = max(
-                    max_error, _relative_error(draft, target[layer_index][batch])
-                )
+                measured = {"gather_vs_reference": _relative_error(draft, reference)}
+                if kernel is not None:
+                    measured["kernel_vs_reference"] = _relative_error(
+                        target[batch], reference
+                    )
+                    measured["gather_vs_kernel"] = _relative_error(draft, target[batch])
+                errors = {name: max(errors[name], measured[name]) for name in errors}
         print(
             json.dumps(
                 {
                     "dfly_context_parity": {
+                        "kv_layout": kv_layout.value,
                         "compressed_layout": compressed_layout,
                         "request_window": request_window,
-                        "max_relative_error": max_error,
-                        "kernel_vs_dense_relative_error": oracle_error,
-                        "tolerance": MAX_RELATIVE_ERROR,
+                        "kernel": kernel,
+                        "kernel_tolerance": None if kernel is None else tolerance,
+                        "gather_tolerance": MAX_GATHER_RELATIVE_ERROR,
+                        **errors,
                     }
                 }
             )
         )
-        self.assertLessEqual(max_error, MAX_RELATIVE_ERROR)
+        self.assertLessEqual(errors["gather_vs_reference"], MAX_GATHER_RELATIVE_ERROR)
+        if kernel is not None:
+            self.assertLessEqual(errors["kernel_vs_reference"], tolerance)
+            self.assertLessEqual(errors["gather_vs_kernel"], tolerance)
 
     def test_paged_window_fp8_latents(self):
-        self._check_parity(compressed_layout="fp8", request_window=False)
+        self._check_parity(
+            kv_layout=KVLayout.V41, compressed_layout="fp8", request_window=False
+        )
 
     def test_paged_window_fp4_latents(self):
-        self._check_parity(compressed_layout="fp4", request_window=False)
+        self._check_parity(
+            kv_layout=KVLayout.V41, compressed_layout="fp4", request_window=False
+        )
 
     def test_request_rings_fp8_latents(self):
-        self._check_parity(compressed_layout="fp8", request_window=True)
+        self._check_parity(
+            kv_layout=KVLayout.V41, compressed_layout="fp8", request_window=True
+        )
 
     def test_request_rings_fp4_latents(self):
-        self._check_parity(compressed_layout="fp4", request_window=True)
+        self._check_parity(
+            kv_layout=KVLayout.V41, compressed_layout="fp4", request_window=True
+        )
+
+    def test_paged_window_v4_pool_matches_triton_kernel(self):
+        self._check_parity(
+            kv_layout=KVLayout.V4,
+            compressed_layout="fp8",
+            request_window=False,
+            kernel="triton",
+        )
+
+    def test_request_rings_v4_pool_matches_triton_kernel(self):
+        self._check_parity(
+            kv_layout=KVLayout.V4,
+            compressed_layout="fp8",
+            request_window=True,
+            kernel="triton",
+        )
+
+    def test_request_rings_v4_pool_matches_flashinfer_kernel(self):
+        self._check_parity(
+            kv_layout=KVLayout.V4,
+            compressed_layout="fp8",
+            request_window=True,
+            kernel="flashinfer",
+            tolerance=MAX_FLASHINFER_RELATIVE_ERROR,
+        )
+
 
     def test_empty_and_invalid_entries_are_masked(self):
-        fixture = _build_fixture(compressed_layout="fp4", request_window=False)
+        fixture = _build_fixture(
+            kv_layout=KVLayout.V41, compressed_layout="fp4", request_window=False
+        )
         topk = torch.full_like(fixture.topk, -1)
         topk_lens = torch.zeros_like(fixture.topk_lens)
         # One real pick, one padding value and one location no pool holds.
