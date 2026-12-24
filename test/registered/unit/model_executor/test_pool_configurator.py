@@ -1615,6 +1615,35 @@ class TestSWAPoolFloor(CustomTestCase):
         self.assertEqual(planner.kv_bytes, 512)
         self.assertEqual(planner.bytes_per_swa_token, 512)
 
+    def test_dsv4_dfly_reserves_no_draft_kv(self):
+        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        def token_bytes(algorithm):
+            name = None if algorithm.is_none() else algorithm.name
+            kvc = _make_model_runner(
+                self,
+                num_layers=1,
+                page_size=256,
+                speculative_algorithm=name,
+                speculative_num_draft_tokens=None if name is None else 6,
+            )
+            _publish_config(self, dsv4_attn_backend="trtllm", page_size=256)
+            kvc.spec_algorithm = algorithm
+            kvc.kv_cache_dtype_str = "fp8_e4m3"
+            cfg = kvc.model_config
+            cfg.qk_nope_head_dim = 448
+            cfg.index_head_dim = 128
+            cfg.compress_ratios = [0]
+            cfg.window_size = 128
+            cfg.hf_config.kv_source_layer_ids = []
+            planner = DSV4PoolConfigurator(kvc)
+            return planner.bytes_per_full_token, planner.bytes_per_swa_token
+
+        plain = token_bytes(SpeculativeAlgorithm.NONE)
+        self.assertEqual(token_bytes(SpeculativeAlgorithm.DFLY), plain)
+        self.assertGreater(token_bytes(SpeculativeAlgorithm.DSPARK)[1], plain[1])
+
     def test_dsv4_unified_c4_state_not_token_scaled(self):
         # Unified-KV sizes the c4 state ring from max_running_requests in
         # finalize_with_max_running_requests, so it must not scale here.
