@@ -125,7 +125,7 @@ def test_regret_is_relative_to_current_picks_with_an_upper_bound():
     result = regret([folds,folds],MIX,7,draws=200,alpha=.0125)
     assert result["cap"]["mean"]==pytest.approx(.05) and result["cap"]["upper"]==pytest.approx(.05)
     assert result["shrink"]["mean"]==0 and result["both"]["upper"]==pytest.approx(-.1)
-    noisy = [table(base=[1,1,1,1,1,1],cap=[0,0,0,0,0,7])]*3
+    noisy = [table(base=one,cap=[0,0,0,0,0,7],shrink=one,both=one)]*3
     wide = regret([noisy],MIX,7,draws=500,alpha=.0125)["cap"]
     assert wide["upper"]>wide["mean"]>0
 

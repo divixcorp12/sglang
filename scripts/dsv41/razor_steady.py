@@ -48,7 +48,8 @@ def fit(cost,energy,tokens,method):
     energy = np.asarray(energy,float)
     weight = np.minimum(1,CAP*np.median(energy)/energy) if method in ("cap","both") else np.ones(len(energy))
     cost,tokens,energy = cost*weight[:,None],tokens*weight[:,None],energy*weight
-    total,norm = np.sum(cost,axis=0),sum(energy)
+    # A list of Python floats keeps the compensated sum razor_confidence.choose gets from its tuples.
+    total,norm = np.sum(cost,axis=0),sum(energy.tolist())
     if method in ("base","cap"):
         return total/norm,weight,None
     lam = shrinkage(cost,tokens)
@@ -129,7 +130,7 @@ def select(rows,stats,mix,seed,method="base",*,excluded=()):
             pair_families.ravel()[list(edge)] += 1
         b[i][(pair_counts<100)|(pair_families<30)] = 0
         cost,energy,tokens = u["cost"]*weight[:,None],u["energy"]*weight,u["tokens"]*weight[:,None]
-        b[i] /= sum(energy)
+        b[i] /= sum(energy.tolist())
         draws = rng.multinomial(len(cost),np.full(len(cost),1/len(cost)),size=1000)
         boot = (draws@cost)/(draws@energy)[:,None] if lam is None else \
             blend(draws@cost,draws@tokens,(draws@energy)[:,None],lam)
