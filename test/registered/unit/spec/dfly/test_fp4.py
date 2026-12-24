@@ -205,6 +205,10 @@ class TestDFlyExpertBank(CustomTestCase):
                 self.assertEqual(out.dtype, dtype)
                 self.assertEqual(out.shape, expected.shape)
                 error = (out.double() - expected).abs().max() / expected.abs().max()
+                print(
+                    f"dfly_fp4 apply {dtype}: max relative error {error.item():.3e},"
+                    f" tolerance {tolerance:.0e}"
+                )
                 self.assertLessEqual(error.item(), tolerance)
 
     def test_swiglu_clamps_gate_above_and_value_on_both_sides(self):
