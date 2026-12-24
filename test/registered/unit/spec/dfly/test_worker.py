@@ -134,7 +134,8 @@ class FakeTarget:
         self.random_seed = 7
 
     def forward_batch_generation(self, batch, **kwargs):
-        if batch.forward_mode.is_extend():
+        # The verify executor forwards a prepared batch, with ``batch=None``.
+        if batch is not None and batch.forward_mode.is_extend():
             self.prefill_kwargs = kwargs
             return SimpleNamespace(
                 logits_output=SimpleNamespace(
