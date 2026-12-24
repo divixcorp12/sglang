@@ -64,7 +64,8 @@ def _load_shared_modules(target: Path):
 
     config = json.loads((target / "config.json").read_text())
     quant_config = Exl3Config.from_config(config["quantization_config"])
-    sizes = (config["vocab_size"], config["hidden_size"])
+    text_config = config["text_config"]
+    sizes = (text_config["vocab_size"], text_config["hidden_size"])
     with torch.device("cuda"):
         embed_tokens = VocabParallelEmbedding(
             *sizes,
