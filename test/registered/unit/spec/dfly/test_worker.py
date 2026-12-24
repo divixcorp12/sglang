@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -201,6 +202,7 @@ def decode_batch(entries):
         spec_info=draft_input,
         reqs=[SimpleNamespace(rid=rid) for rid in rids],
         req_pool_indices=torch.tensor(rows),
+        req_pool_indices_cpu=torch.tensor(rows),
         seq_lens=torch.tensor(anchors),
         seq_lens_cpu=torch.tensor(anchors),
         seq_lens_sum=sum(anchors),
@@ -231,6 +233,10 @@ class WorkerTestCase(CustomTestCase):
         with open(os.path.join(directory.name, "config.json"), "w") as config:
             json.dump({}, config)
         self.server_args = SimpleNamespace(speculative_draft_model_path=directory.name)
+        # A launched process has its rank written; a unit test has to state it.
+        rank = get_parallel().override(tp_rank=0)
+        rank.__enter__()
+        self.addCleanup(rank.__exit__, None, None, None)
         self.spec = SimpleNamespace(
             block_size=BLOCK_SIZE,
             mask_token_id=MASK_TOKEN_ID,
@@ -302,6 +308,15 @@ class TestInit(WorkerTestCase):
             worker = self.build_worker()
 
         self.assertEqual(worker.speculative_num_draft_tokens, BLOCK_SIZE)
+
+    def test_draft_weights_are_not_reported_as_preloaded(self):
+        # The scheduler adds preloaded bytes to the free memory read before the
+        # draft loaded, so counting them would reserve them twice.
+        self.draft.register_buffer("experts", torch.zeros(1024))
+
+        worker = self.build_worker()
+
+        self.assertEqual(worker.preloaded_weights_bytes, 0)
 
     def test_there_is_no_draft_runner_pool_or_attention_backend(self):
         worker = self.build_worker()
