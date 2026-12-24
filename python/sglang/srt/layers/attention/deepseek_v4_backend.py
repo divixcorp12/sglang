@@ -13,6 +13,7 @@ from typing import (
     Tuple,
     TypeVar,
     Union,
+    cast,
 )
 
 import msgspec
@@ -130,6 +131,7 @@ if TYPE_CHECKING:
 
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dfly_components.dfly_context import DFlyTopkCapture
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 _is_cuda = is_cuda()
@@ -1119,10 +1121,10 @@ class DeepseekV4AttnBackend(
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Breakable-graph verify rereads shared state across segments.
-        # DSPARK verify replays one full (non-breakable) graph that honors the
-        # out-graph/in-graph init contract, so the base IN_REPLAY bound holds.
+        # DSPARK and DFLY verify replay one full (non-breakable) graph that honors
+        # the out-graph/in-graph init contract, so the base IN_REPLAY bound holds.
         if fm.is_target_verify():
-            if self.model_runner.spec_algorithm.is_dspark():
+            if self.model_runner.spec_algorithm.is_linear_chain_target_verify():
                 return SharedReadEnds.IN_REPLAY
             return SharedReadEnds.POST_REPLAY
         metadata = self.forward_metadata
@@ -1252,7 +1254,7 @@ class DeepseekV4AttnBackend(
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_workspace = SparsePrefillWorkspace(self.device)
         spec_alg = model_runner.spec_algorithm
-        self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
+        self.needs_cpu_seq_lens = not spec_alg.is_linear_chain_target_verify() and (
             not _is_cuda or self.online_c128_mtp.enabled()
         )
 
@@ -1260,6 +1262,7 @@ class DeepseekV4AttnBackend(
         self.is_draft_runner = model_runner.is_draft_worker
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
+        self.dfly_topk_capture: Optional[DFlyTopkCapture] = None
 
     def _move_to_device(self, x: List[int]) -> torch.Tensor:
         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
@@ -3082,6 +3085,21 @@ class DeepseekV4AttnBackend(
             self._low_ratio_compress(layer, x, req, pos, forward_batch)
         if run_indexer and layer.indexer is not None:
             self._low_ratio_index_topk(layer, x, q_lora, req, pos, forward_batch)
+            capture = self.dfly_topk_capture
+            if capture is not None and forward_batch.forward_mode.is_target_verify():
+                self._record_dfly_picks(capture, layer, num_rows=x.shape[0])
+
+    def _record_dfly_picks(
+        self, capture: DFlyTopkCapture, layer, *, num_rows: int
+    ) -> None:
+        # The next ratio-1 layer overwrites these buffers, so copy them now.
+        core = cast("DSV4Metadata", self.forward_metadata).core_attn_metadata
+        num_rows = min(num_rows, capture.topk.shape[1])
+        capture.record(
+            layer_id=layer.layer_id,
+            page_indices=core.sparse_page_indices(layer.compress_ratio)[:num_rows],
+            topk_lens=core.sparse_topk_lengths(layer.compress_ratio)[:num_rows],
+        )
 
     def _forward_low_ratio_sources_cp(
         self, *, layer, x, q_lora, positions, forward_batch, run_compressor, run_indexer
