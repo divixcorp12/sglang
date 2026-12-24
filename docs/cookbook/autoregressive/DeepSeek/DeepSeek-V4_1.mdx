@@ -348,7 +348,7 @@ DFly2 is outside the verified matrix, and the Deploy panel and Playground do not
 - **Hardware:** one RTX 5090.
 - **Drafter:** [`AngelSlim/DS-V4.1-Flash-DFly2-B6`](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6). Point `--speculative-draft-model-path` at your local copy.
 
-Start from your existing launch for that setup and remove every `--speculative-dspark-*` flag. The drafter's config sets the draft-token count. Its experts stay in GPU memory, which leaves less room for the target's hot-expert cache.
+Start from your existing launch for that setup and remove every `--speculative-dspark-*` flag. Unset `SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS`; DFly2 refuses to launch with it. The drafter's config sets the draft-token count. Its experts stay in GPU memory, which leaves less room for the target's hot-expert cache.
 
 DFly2 requires CUDA. It does not support HIP (ROCm), DP attention, tensor, pipeline or context parallelism, PD disaggregation, LoRA, HiSparse or grammar-constrained requests.
 

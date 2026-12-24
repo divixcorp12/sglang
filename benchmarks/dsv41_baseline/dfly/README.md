@@ -35,7 +35,7 @@ $PY $DFLY/arm.py DSPARK --run-dir $OUT/dspark
 In a second shell:
 
 ```bash
-taskset -c 18-21 $PY $DFLY/measure.py smoke --run-dir $OUT/dspark
+taskset -c 22-25 $PY $DFLY/measure.py smoke --run-dir $OUT/dspark
 ```
 
 Smoke sends the memo prompt greedy and at temperature 0.6 / top-p 0.95. The launch fails unless the gate resolves
@@ -47,11 +47,11 @@ Run this on the arm that passed smoke. Measure DSPARK first, stop it, then serve
 the baseline:
 
 ```bash
-taskset -c 18-21 $PY $DFLY/measure.py acceptance --run-dir $OUT/dspark
+taskset -c 22-25 $PY $DFLY/measure.py acceptance --run-dir $OUT/dspark
 # Stop the DSPARK server.
 $PY $DFLY/arm.py DFLY --run-dir $OUT/dfly
-taskset -c 18-21 $PY $DFLY/measure.py smoke --run-dir $OUT/dfly
-taskset -c 18-21 $PY $DFLY/measure.py acceptance --run-dir $OUT/dfly \
+taskset -c 22-25 $PY $DFLY/measure.py smoke --run-dir $OUT/dfly
+taskset -c 22-25 $PY $DFLY/measure.py acceptance --run-dir $OUT/dfly \
   --baseline $OUT/dspark/acceptance-<stamp>.json
 ```
 
@@ -68,17 +68,22 @@ requests.
 ## gsm8k
 
 Run sgl-eval from its own virtualenv, at the version pinned in the `test` extra of `python/pyproject.toml`, once per
-serving arm:
+serving arm that passed smoke, with the same sgl-eval version:
 
 ```bash
-taskset -c 18-21 $PY $DFLY/measure.py gsm8k --run-dir $OUT/dfly --sgl-eval <sgl-eval venv>/bin/sgl-eval
+taskset -c 22-25 $PY $DFLY/measure.py gsm8k --run-dir $OUT/dfly --sgl-eval <sgl-eval venv>/bin/sgl-eval
 ```
 
-The command writes sgl-eval's output to `gsm8k-<stamp>.log` in the run directory. Read both scores from the logs,
-then record the verdict (DFLY within 3 points of DSPARK):
+Both arms use the model's recommended generation settings: temperature 1.0, top-p 0.95, thinking on, reasoning
+effort `max`. The command writes sgl-eval's output to `gsm8k-<stamp>.log` and the run's record (launch, command,
+exit status, KV pool, hot cache, free VRAM) to `gsm8k-<stamp>.json` in the run directory. Read both scores from the
+logs, then record the verdict (DFLY within 3 points of DSPARK). It refuses records that differ in commit, model
+config or eval settings:
 
 ```bash
-$PY $DFLY/measure.py gsm8k --run-dir $OUT/dfly --dfly-score <score> --dspark-score <score>
+$PY $DFLY/measure.py gsm8k --run-dir $OUT/dfly \
+  --dfly-record $OUT/dfly/gsm8k-<stamp>.json --dfly-score <score> \
+  --dspark-record $OUT/dspark/gsm8k-<stamp>.json --dspark-score <score>
 ```
 
 ## Timed A/B arm: deferred
