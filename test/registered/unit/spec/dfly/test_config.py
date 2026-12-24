@@ -39,7 +39,7 @@ TARGET_TEXT_CONFIG = {
     "n_routed_experts": 384,
     "num_experts_per_tok": 6,
     "routed_scaling_factor": 1.5,
-    "window_size": 128,
+    "sliding_window": 128,
     "index_topk": 512,
     "compress_ratios": [1] * NUM_TARGET_LAYERS,
     "kv_source_layer_ids": [20],

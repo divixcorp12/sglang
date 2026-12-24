@@ -33,7 +33,7 @@ _SHARED_GEOMETRY = (
     ("hc_mult", "hc_mult"),
     ("vocab_size", "vocab_size"),
     ("moe_intermediate_size", "moe_intermediate_size"),
-    ("window_size", "window_size"),
+    ("window_size", "sliding_window"),
     ("index_topk", "index_topk"),
 )
 
@@ -112,7 +112,7 @@ class DFlySpec:
             target_kv_layers=tuple(draft("target_kv_layers")),
             target_index_layers=tuple(draft("target_index_layers")),
             index_topk=draft("index_topk"),
-            window_size=geometry("window_size"),
+            window_size=geometry("sliding_window"),
             mask_token_id=draft("mask_token_id"),
             rope_theta=rope_entry("theta"),
             rope_original_seq_len=rope_entry("original_seq_len"),
