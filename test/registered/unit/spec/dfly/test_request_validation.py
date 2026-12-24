@@ -16,7 +16,7 @@ GRAMMAR_FIELDS = ("json_schema", "regex", "ebnf", "structural_tag")
 
 
 def _request(*, grammar=None, capture=False, **sampling):
-    params = {field: None for field in GRAMMAR_FIELDS} | sampling
+    params = {field: None for field in GRAMMAR_FIELDS} | {"min_p": 0.0} | sampling
     return SimpleNamespace(
         grammar=grammar,
         sampling_params=SimpleNamespace(**params),
@@ -34,6 +34,9 @@ class TestDFlyRequestValidation(CustomTestCase):
         for name, req in requests.items():
             with self.subTest(name):
                 self.assertIn("grammar", validate_dfly_request(req))
+
+    def test_min_p_is_refused(self):
+        self.assertIn("min_p", validate_dfly_request(_request(min_p=0.05)))
 
     def test_hidden_state_return_is_refused(self):
         self.assertIn(
