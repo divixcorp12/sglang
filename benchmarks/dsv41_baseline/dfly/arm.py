@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,7 +14,16 @@ import msgspec
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import arm_env  # noqa: E402
+import run_locks  # noqa: E402
 
+REPO = Path(__file__).resolve().parents[3]
+DISK_LOCK = "/data/models/slang/nvfp4-work/rowimg-disk.lock"
+HOT_CACHE_ENV = "SGLANG_EXPERT_STREAM_HOT_GPU_MB"
+DSPARK_DRAFT_ENV = (
+    "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS",
+    "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH",
+)
+SPECULATIVE_FLAGS = ("--speculative-algorithm", "--speculative-draft-model-path")
 PORT = 30061
 DRAFT = "/mnt/nvme0/dsv41-1214/dfly2-b6"
 # The starting size only, not yet measured: the startup calibration (on in prod_env) grows or trims from it once the
@@ -24,9 +37,117 @@ class Recipe(msgspec.Struct, frozen=True, kw_only=True):
     argv: tuple[str, ...]
 
 
+class LaunchRecord(msgspec.Struct, frozen=True, kw_only=True):
+    algorithm: str
+    commit: str
+    command: tuple[str, ...]
+    env: dict[str, str]
+    model_path: str
+    model_config_sha256: str
+    draft_path: str
+    draft_config_sha256: str
+    hot_gpu_mb: str
+
+
 def dfly_recipe(*, port: int = PORT, hot_gpu_mb: str = HOT_GPU_MB) -> Recipe:
-    raise NotImplementedError
+    """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed."""
+    argv = _without_speculative(_private_argv(port=port))
+    env = {
+        key: value
+        for key, value in arm_env.prod_env().items()
+        if not key.startswith("SGLANG_DSPARK_") and key not in DSPARK_DRAFT_ENV
+    }
+    env[HOT_CACHE_ENV] = hot_gpu_mb
+    return Recipe(
+        algorithm="DFLY",
+        env=env,
+        argv=(*argv, "--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT),
+    )
 
 
 def dspark_recipe(*, port: int = PORT) -> Recipe:
-    raise NotImplementedError
+    return Recipe(algorithm="DSPARK", env=arm_env.prod_env(), argv=tuple(_private_argv(port=port)))
+
+
+def _private_argv(*, port: int) -> list[str]:
+    if port == arm_env.PROD_PORT:
+        raise ValueError(f"port {port} is production's; an experimental arm takes a private one")
+    return msgspec.structs.replace(arm_env.ServerArgs.prod(), port=port, host="127.0.0.1").argv()
+
+
+def _without_speculative(argv: list[str]) -> list[str]:
+    kept: list[str] = []
+    words = iter(argv)
+    for word in words:
+        if word in SPECULATIVE_FLAGS or word.startswith("--speculative-dspark-"):
+            next(words)
+        else:
+            kept.append(word)
+    return kept
+
+
+def _config_sha256(model_dir: str) -> str:
+    return hashlib.sha256((Path(model_dir) / "config.json").read_bytes()).hexdigest()
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def launch_record(*, recipe: Recipe) -> LaunchRecord:
+    dirty = _git("status", "--porcelain", "--untracked-files=no")
+    if dirty:
+        raise SystemExit(f"REFUSE: tracked changes in {REPO}:\n{dirty}")
+    draft = recipe.argv[recipe.argv.index("--speculative-draft-model-path") + 1]
+    return LaunchRecord(
+        algorithm=recipe.algorithm,
+        commit=_git("rev-parse", "HEAD"),
+        command=("taskset", "-c", arm_env.SERVER_CORES, *recipe.argv),
+        env=recipe.env,
+        model_path=arm_env.MODEL_PATH,
+        model_config_sha256=_config_sha256(arm_env.MODEL_PATH),
+        draft_path=draft,
+        draft_config_sha256=_config_sha256(draft),
+        hot_gpu_mb=recipe.env[HOT_CACHE_ENV],
+    )
+
+
+def serve(*, recipe: Recipe, run_dir: Path) -> int:
+    """Run the arm's server in the foreground, holding both run locks for as long as it lives."""
+    disk_lock = run_locks.take(DISK_LOCK)
+    gpu_lock = run_locks.take(arm_env.GPU_LOCK)
+    busy = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if busy:
+        raise SystemExit(f"REFUSE: the GPU has compute processes: {busy}")
+    record = launch_record(recipe=recipe)
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "launch.json").write_bytes(msgspec.json.encode(record))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SGLANG_")}
+    env.update(recipe.env, PYTHONPATH=str(REPO / "python"))
+    with disk_lock, gpu_lock, open(run_dir / "server.log", "wb") as log:
+        return subprocess.call(record.command, env=env, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Serve one isolated arm (owner-started).")
+    parser.add_argument("algorithm", choices=("DFLY", "DSPARK"))
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--hot-gpu-mb", default=HOT_GPU_MB, help="DFLY only; DSPARK keeps production's")
+    args = parser.parse_args()
+    if args.algorithm == "DFLY":
+        recipe = dfly_recipe(port=args.port, hot_gpu_mb=args.hot_gpu_mb)
+    else:
+        recipe = dspark_recipe(port=args.port)
+    return serve(recipe=recipe, run_dir=args.run_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
