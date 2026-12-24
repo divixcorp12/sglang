@@ -55,7 +55,7 @@
       "delivery_commit": null,
       "entries": [
         {"id": "launch_smoke", "criteria": ["C1"], "resolved_expert_format": null, "kv_pool_tokens": null, "hot_cache_mb": null, "free_vram_steady": null, "greedy": [], "sampled": [], "status": "pending"},
-        {"id": "accept_length", "criteria": ["C5"], "prompts": null, "dfly": {"greedy": [], "sampled": []}, "dspark": {"greedy": [], "sampled": []}, "gate_dfly_at_least_dspark_at_production_sampling": null, "status": "pending"},
+        {"id": "accept_length", "criteria": ["C5"], "prompts": null, "dfly": {"greedy": [], "sampled": []}, "dspark": {"greedy": [], "sampled": []}, "gate_dfly_at_least_dspark_at_production_sampling": null, "gated_tasks": {"T34": "pending", "T35": "pending"}, "gated_tasks_note": "Packed-expert GPU oracle and native application are unwritten until this gate passes; a failed gate makes both not_admitted. No parity or speed claim.", "status": "pending"},
         {"id": "gsm8k", "criteria": ["S§2"], "examples": 200, "harness": null, "sampling": null, "dspark_score": null, "dfly_score": null, "difference_points": null, "status": "pending"},
         {"id": "served_ab", "criteria": ["C6"], "decode_seconds": 420, "window_seconds": [60, 360], "dfly": [], "prod": [], "ms_per_token": null, "ms_per_verify": null, "recommendation": null, "status": "pending"}
       ]
