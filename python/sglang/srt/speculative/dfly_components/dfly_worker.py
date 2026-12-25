@@ -11,8 +11,10 @@ import torch
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers.moe.expert_engine.config import stream_config
 from sglang.srt.managers.scheduler import GenerationBatchResult
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dfly_components.dfly_config import (
@@ -44,6 +46,7 @@ from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
+from sglang.srt.utils.common import get_available_gpu_memory
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,7 @@ class DFlyWorker(BaseSpecWorker):
     ) -> None:
         super().__init__()
         self.server_args = server_args
+        self._gpu_id = gpu_id
         self._target_worker = target_worker
         self._draft_worker = None
         self.model_runner = target_worker.model_runner
@@ -225,6 +229,33 @@ class DFlyWorker(BaseSpecWorker):
 
     def init_attention_backends(self) -> None:
         self._attach_capture()
+
+    def init_cuda_graphs(self) -> None:
+        """Capture the draft block for the decode batch sizes. The startup hot-cache
+        calibration also calls this, for a trial capture it releases."""
+        if self._proposer is None or self.device.type != "cuda":
+            return
+        decode = get_exec().graph.cuda_graph_config.decode
+        available_gb = get_available_gpu_memory(self.device.type, self._gpu_id)
+        if decode.backend == Backend.DISABLED:
+            eager_reason = "decode graphs are disabled"
+        elif stream_config().draft.disable_graph:
+            eager_reason = "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH is set"
+        elif available_gb < 1.0:
+            eager_reason = f"only {available_gb:.2f} GB of GPU memory is available"
+        else:
+            captured = self._proposer.capture_graphs(decode.bs)
+            logger.info(
+                "DFLY draft graphs captured for batch sizes %s of %s",
+                list(captured),
+                list(decode.bs),
+            )
+            return
+        logger.info("DFLY draft runs eagerly: %s", eager_reason)
+
+    def release_cuda_graphs(self) -> None:
+        if self._proposer is not None:
+            self._proposer.release_graphs()
 
     @property
     def weight_load_time(self) -> float:

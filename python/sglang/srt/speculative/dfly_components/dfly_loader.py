@@ -76,25 +76,38 @@ class _BufferedExperts(msgspec.Struct, frozen=True, kw_only=True):
     # Not an nn.Module itself: Module.apply would collide with the bank's apply.
     buffers: nn.Module
     swiglu_limit: float
+    packed_kernel: bool
 
     def apply(
         self, x: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor
     ) -> torch.Tensor:
-        bank = DFlyExpertBank(
-            swiglu_limit=self.swiglu_limit, **dict(self.buffers.named_buffers())
+        return self._bank().apply(x, expert_ids, weights)
+
+    def can_capture(self, x: torch.Tensor, *, num_selected: int) -> bool:
+        return self._bank().can_capture(x, num_selected=num_selected)
+
+    def _bank(self) -> DFlyExpertBank:
+        return DFlyExpertBank(
+            swiglu_limit=self.swiglu_limit,
+            packed_kernel=self.packed_kernel,
+            **dict(self.buffers.named_buffers()),
         )
-        return bank.apply(x, expert_ids, weights)
 
 
-def load_dfly_draft(path: str, spec: DFlySpec, device: torch.device) -> DFlyDraftModel:
+def load_dfly_draft(
+    path: str, spec: DFlySpec, device: torch.device, *, packed_kernel: bool = True
+) -> DFlyDraftModel:
     """Load the draft model from the safetensors shards under ``path``.
 
     Every source tensor is reconciled by name, shape and stored dtype before
     anything is allocated on ``device``. The returned model lists the disposition
     of each in ``load_ledger``; its shared modules are not yet attached.
+
+    ``packed_kernel=False`` keeps the experts on the eager torch reference, which
+    also keeps the draft block out of CUDA graphs.
     """
     _check_loadable(spec)
-    model = _build_empty_model(spec)
+    model = _build_empty_model(spec, packed_kernel=packed_kernel)
     expected = _expected_tensors(spec, model)
     sources = _read_sources(path)
     _reconcile(expected=expected, sources=sources)
@@ -147,7 +160,7 @@ def _expert_buffers(spec: DFlySpec) -> nn.Module:
     return module
 
 
-def _build_empty_model(spec: DFlySpec) -> DFlyDraftModel:
+def _build_empty_model(spec: DFlySpec, *, packed_kernel: bool) -> DFlyDraftModel:
     """The draft model on the meta device, packed expert banks included."""
     shape = DFlyAttentionShape(
         hidden_size=spec.hidden_size,
@@ -183,7 +196,11 @@ def _build_empty_model(spec: DFlySpec) -> DFlyDraftModel:
             block_size=spec.block_size,
             mask_token_id=spec.mask_token_id,
             routed_experts=[
-                _BufferedExperts(buffers=module, swiglu_limit=spec.swiglu_limit)
+                _BufferedExperts(
+                    buffers=module,
+                    swiglu_limit=spec.swiglu_limit,
+                    packed_kernel=packed_kernel,
+                )
                 for module in buffers
             ],
         )

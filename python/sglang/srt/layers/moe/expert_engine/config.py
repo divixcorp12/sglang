@@ -517,7 +517,7 @@ class DraftConfig(_Config):
     cores: str = ""
     threads: int = 0
     resident_path: str = ""
-    # True keeps an EXL3 draft eager (no decode graph); A/B only.
+    # True keeps an EXL3 or DFLY draft eager (no draft graph); A/B only.
     disable_graph: bool = False
 
 
