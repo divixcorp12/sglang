@@ -107,8 +107,62 @@ records the measured result.
 | Unchanged production | C7 | static search only; diff and checkout check pending |
 
 The accept-length gate is **negative**. The packed FP4 kernel, the draft CUDA
-graph and the timed arm were gated on it and were never written: no parity or
-speed claim is made.
+graph and the timed arm were gated on it and were not part of F220. The kernel
+and the graph were written afterwards on `dfly2-opt`; "Draft step, offline"
+below has their offline timing. The served measurement above ran without them,
+and no served run has been made with them.
+
+## Draft step, offline, 2026-12-25
+
+One `draft_block` (six tokens per sequence) of the released drafter with the
+target's embedding and EXL3 LM head, at commit `75060b69a7` on divix01's
+RTX 5090. No server and no target backbone ran.
+
+```bash
+cd /data/models/slang/nvfp4-work/wt-dfly2-opt
+export PYTHONPATH=$PWD/python OMP_NUM_THREADS=8
+flock /data/models/slang/nvfp4-work/cc-gpu.lock taskset -c 0-27,56-83 \
+  /data/models/slang/.venv-upstream/bin/python benchmarks/dsv41_baseline/dfly/draft_step.py \
+  --out /data/models/slang/nvfp4-work/dfly-opt/draft-step-20261225-5.json
+```
+
+Median ms over 200 steps after 20 warm-up steps, as run 5 / run 6 (the same
+command, `-6.json`):
+
+| Batch, routing | Eager torch experts | Packed kernel, no graph | Packed kernel in the graph |
+|---|---|---|---|
+| 1, router | 54.74 / 62.67 | 28.27 / 32.72 | **7.66 / 7.73** |
+| 1, spread | 54.48 / 63.44 | 27.70 / 33.48 | **7.66 / 7.73** |
+| 8, router | 136.45 / 143.94 | 28.61 / 31.19 | **9.97 / 10.01** |
+| 8, spread | 140.36 / 136.64 | 31.52 / 29.17 | **10.01 / 9.97** |
+
+- "router" is the drafter's own choice of experts for random inputs; "spread"
+  renumbers its experts at every step. The spread runs read all 384 resident
+  experts (6.72 GiB), the router runs 297 (batch 1) and 347 (batch 8). A step
+  reads about 26 and 107 distinct experts, 0.49 and 2.0 GB, against 96 MiB of L2.
+- The two eager arms are host-bound: the host time is within 0.1 ms of the
+  total. They differ by up to 21% between the runs, for a reason not found. The
+  graph launches in 0.12-0.19 ms and differs by under 1%.
+- The three expert layers alone take 0.40 ms (batch 1) and 1.85 ms (batch 8).
+  Counting each distinct expert once, that is 1.24 and 1.10 TB/s, 69% and 61% of
+  the card's 1.79 TB/s; an expert with more than four tokens is read again, so
+  the true rate is higher. No figure exceeds the card.
+- What is left in the graph is mostly not experts. Without the EXL3 head the
+  batch-1 block is about 1.7 ms shorter, without the experts about 0.3 ms; the
+  rest is spread over some 1,800 GPU operations, matrix products first (ad-hoc
+  ablation and profile, one input).
+- Replays equal the ungraphed block bit for bit on every compared step (16 per
+  row). Against the torch experts, the first slot's logits differ by at most
+  1.4% of the largest logit at batch 1 and 10% at batch 8, and 70-76 of 80 and
+  605-627 of 640 tokens agree. On the batch-8 router inputs, experts computed in
+  FP64 differ from the torch path by the same 11% at worst and from the kernel by
+  1.3%, so the outlier is on the torch path's side. On the same layer inputs both
+  paths match FP64 within 5e-7; bf16 rounding is the likely cause, not shown.
+- Not in these times: the context gather, which stays eager and syncs with the
+  host, the verify and the accept. This is not a served speed.
+- Runs 1 and 2 (`2dd63bce74`) used a "spread" routing that sent every token to
+  the same three experts; their spread rows are not used. Their router rows agree
+  with run 5.
 
 ## Test selections on `82d55beadf`, 2026-12-24
 
@@ -133,7 +187,14 @@ The branch changes no file under `test/registered/unit/kernels` or
 `python/sglang/kernels`. It is recorded as load-sensitive, not as a regression.
 
 The two checks for `test_dfly_fp4_kernel_gpu.py` and
-`test_dfly_draft_graph_gpu.py` ran nothing: those files were never written.
+`test_dfly_draft_graph_gpu.py` ran nothing: those files did not exist yet. On
+`75060b69a7` (`dfly2-opt`), through the same wrapper:
+
+| Selection | Result |
+|---|---|
+| `unit/spec/dfly`, `test_recipe.py`, `test_measurement.py`, `unit/mem_cache/test_hot_cache_{trial_capture,retire,calibration}.py` (CPU) | 227 passed |
+| `test/manual/dsv41/test_dfly_*_gpu.py` (GPU) | 31 passed |
+| `test/registered/spec/dspark/test_dspark_draft_graph.py` (GPU) | 3 passed |
 
 ## Red receipts
 
