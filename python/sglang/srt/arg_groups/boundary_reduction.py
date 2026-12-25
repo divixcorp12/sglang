@@ -67,9 +67,11 @@ def resolve_boundary_reduction(view):
             else model_boundary_reduction(model_config_of(view).hf_config)
         )
         draft_path = view.speculative_draft_model_path
+        # A DFly drafter's config is not an HF model config, and DFLY builds no
+        # draft model from one.
         if (
             not dummy
-            and view.speculative_algorithm is not None
+            and view.speculative_algorithm not in (None, "DFLY")
             and draft_path is not None
             and draft_path != view.model_path
         ):

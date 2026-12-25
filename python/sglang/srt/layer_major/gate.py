@@ -40,13 +40,13 @@ def launch_refusal(
             "SGLANG_LAYER_MAJOR_PREFILL_MIN_TOKENS requires --max-running-requests 1 or SGLANG_ENABLE_REQUEST_TURNS=1"
         )
     # The scheduler passes str(SpeculativeAlgorithm.DSPARK), the launch hook the raw "DSPARK".
-    dspark_allowed = (
+    linear_chain_allowed = (
         speculative_algorithm is not None
-        and str(speculative_algorithm).rsplit(".", 1)[-1].upper() == "DSPARK"
+        and str(speculative_algorithm).rsplit(".", 1)[-1].upper() in ("DSPARK", "DFLY")
         and envs.SGLANG_ENABLE_LAYER_MAJOR_PREFILL_DSPARK.get()
     )
     for feature, enabled in (
-        ("speculative decoding", speculative_algorithm is not None and not dspark_allowed),
+        ("speculative decoding", speculative_algorithm is not None and not linear_chain_allowed),
         ("DP attention", enable_dp_attention),
         ("context parallelism", attn_cp_size > 1),
         ("two-batch overlap", enable_two_batch_overlap),

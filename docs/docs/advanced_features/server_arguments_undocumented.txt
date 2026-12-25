@@ -78,6 +78,7 @@
 --spec-trace-dir
 --speculative-domino-candidate-pool-size
 --speculative-draft-kv-cache-dtype
+--speculative-dfly-expert-path
 --speculative-draft-sink-size
 --speculative-dspark-align-verify-tokens-to-graph-tier
 --speculative-dspark-block-size

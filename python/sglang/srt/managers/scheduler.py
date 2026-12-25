@@ -358,6 +358,9 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dfly_components.dfly_validation import (
+    validate_dfly_request,
+)
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -3249,6 +3252,14 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        if self.spec_algorithm.is_dfly():
+            error_msg = validate_dfly_request(req)
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
+
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)
             if error_msg is not None:
@@ -5387,10 +5398,13 @@ class Scheduler(
         with self.copy_stream_ctx:
             if not self.enable_async_d2h_copy:
                 copy_fn()
-            elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
-                # Hidden states and the DSpark accept lengths are views of CUDA
-                # graph buffers that the next replay rewrites; only a copy queued
-                # right behind this forward reads them in time.
+            elif (
+                batch.return_hidden_states
+                or batch.spec_algorithm.is_linear_chain_target_verify()
+            ):
+                # Hidden states and the linear-chain accept lengths are views of
+                # CUDA graph buffers that the next replay rewrites; only a copy
+                # queued right behind this forward reads them in time.
                 copy_fn()
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)

@@ -330,3 +330,44 @@ sglang serve \
 ```
 
 Front the server with `sglang_router --policy cache_aware --dp-aware`, so a multi-turn session lands on the DP rank already holding its prefix.
+
+### 3.7 DFly2 Speculative Decoding (Experimental)
+
+To try the DFly2 drafter in place of DSpark, opt in with two flags:
+
+```bash Flags
+--speculative-algorithm DFLY \
+--speculative-draft-model-path /mnt/nvme0/dsv41-1214/dfly2-b6
+```
+
+DFly2 is outside the verified matrix, and the Deploy panel and Playground do not emit it. Keep DSpark for low-latency serving.
+
+**Scope.** The experiment targets one setup:
+
+- **Target:** the DeepSeek-V4.1 Flash 1214 checkpoint, EXL3 at 2.9 bpw, on the expert engine.
+- **Hardware:** one RTX 5090.
+- **Drafter:** [`AngelSlim/DS-V4.1-Flash-DFly2-B6`](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6). Point `--speculative-draft-model-path` at your local copy.
+
+Start from your existing launch for that setup and remove every `--speculative-dspark-*` flag. Unset `SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS`; DFly2 refuses to launch with it unless its experts are converted to EXL3 (see "Smaller drafter" below). The drafter's config sets the draft-token count. Its experts stay in GPU memory (8.24 GiB, against 2.25 GiB for the DSpark draft), which roughly halves the target's hot-expert cache. On a 32 GB card the launch is refused at the DSpark recipe's `SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES=8`; set it to `4`.
+
+DFly2 requires CUDA. It does not support HIP (ROCm), DP attention, tensor, pipeline or context parallelism, PD disaggregation, LoRA, HiSparse or grammar-constrained requests.
+
+**Measured result (2026-12-24): DFly2 accepts fewer tokens than DSpark on this setup.** On three prompts (a memo, a coding task and a long-context task), three repeats of 512 tokens each, with the same commit serving both drafters:
+
+| Tokens committed per verify | DFly2 | DSpark |
+|---|---|---|
+| Greedy | 3.52 | 3.58 |
+| Temperature 0.6, top-p 0.95 | 3.13 | 3.49 |
+
+DFly2 was ahead only on the long-context prompt. Timing and GSM8K accuracy were not measured, because the comparison stopped at this result. `benchmarks/dsv41_baseline/dfly/report.md` has the commands and run records.
+
+**Smaller drafter (2026-12-25).** The drafter's experts can be converted to EXL3 at 4 bpw and passed with `--speculative-dfly-expert-path <dir>`. With that directory, `SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS=1` is accepted again, together with `SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH`: the experts in that file stay on the GPU and the others run on the CPU. A resident set covering 93% of each draft layer's routed picks (147 of 384 experts) brings the drafter down to 3.94 GB. It then launches at `SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES=8` with `SGLANG_EXPERT_STREAM_HOT_GPU_MB=10752`; the DSpark recipe's hot-cache size is still refused. `benchmarks/dsv41_baseline/dfly/README.md` has the conversion steps.
+
+On 224 held-out turns of coding-heavy multi-turn traffic at temperature 0.6, top-p 0.95, neither step changes how many tokens DFly2 commits per verify, and DSpark stays ahead:
+
+| Drafter | Tokens committed per verify | Hot-expert cache slots |
+|---|---|---|
+| DFly2, released FP4 experts (4 victim lanes) | 2.62 | 469 |
+| DFly2, EXL3 experts on the GPU (4 victim lanes) | 2.60 | 524 |
+| DFly2, EXL3 experts, resident set and CPU experts | 2.59 | 846 |
+| DSpark | 3.19 | 978 |

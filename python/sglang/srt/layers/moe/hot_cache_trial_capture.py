@@ -223,6 +223,8 @@ def trial_capture(model_runner, draft_worker=None, label: str = "") -> Optional[
         for runner in draft_runners:  # the real capture assigns them again
             runner.decode_cuda_graph_runner = None
             runner.prefill_cuda_graph_runner = None
+        if draft_worker is not None:
+            draft_worker.release_cuda_graphs()
         for runner in (model_runner,) + draft_runners:
             drop_capture_metadata(getattr(runner, "attn_backend", None))
         runners.clear()

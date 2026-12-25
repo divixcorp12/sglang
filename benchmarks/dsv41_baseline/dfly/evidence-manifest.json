@@ -1,0 +1,123 @@
+{
+  "schema": "f220-evidence-manifest/1",
+  "feature": "F220",
+  "status": "open_pending",
+  "report": "benchmarks/dsv41_baseline/dfly/report.md",
+  "delivery_complete": false,
+  "blockers": [
+    "No served proof exists (launch_smoke, accept_length, gsm8k).",
+    "No hx check receipt id is linked to any entry."
+  ],
+  "base_commit": "cd42e9b091",
+  "regression_selection": "benchmarks/dsv41_baseline/dfly/regression-selection.json",
+  "capability_sites": "benchmarks/dsv41_baseline/dfly/capability-sites.json",
+  "entry_status_values": ["pending", "passed", "failed", "not_admitted"],
+  "receipt_schema": {
+    "hx_receipt_id": "hx check receipt or artifact id; counts are read from it and not copied into documents",
+    "commit": "commit under test",
+    "worktree": "private divix01 worktree path",
+    "invocation": "exact command",
+    "selection": "file list or node ids, or a lane name in regression_selection",
+    "interpreter": "interpreter path",
+    "sglang_path": "printed sglang.__file__",
+    "environment": "relevant environment variables, including CUDA_VISIBLE_DEVICES and OMP_NUM_THREADS",
+    "affinity": "taskset core list",
+    "exit_status": "pytest or command exit status (PIPESTATUS when piped)",
+    "counts": {"passed": null, "failed": null, "skipped": null, "errors": null},
+    "artifacts": ["artifact ids or on-disk paths"]
+  },
+  "red_receipt_rule": "A red receipt has successful collection and fails in a behavior assertion or a declared unimplemented method. Name the missing behavior. Import, collection and environment failures are not red evidence. Failed runs are kept.",
+  "sections": {
+    "component": {
+      "note": "CPU. A CPU pass satisfies no GPU or served criterion.",
+      "entries": [
+        {"id": "config_loader", "criteria": ["C3"], "tests": ["test/registered/unit/spec/dfly/test_config.py", "test/registered/unit/spec/dfly/test_loader.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "fp4_expert_bank", "criteria": ["C2"], "tests": ["test/registered/unit/spec/dfly/test_fp4.py"], "tolerances": null, "max_errors": null, "red": [], "green": [], "status": "pending"},
+        {"id": "model_reference", "criteria": ["C2"], "tests": ["test/registered/unit/spec/dfly/test_model_components.py", "test/registered/unit/spec/dfly/test_draft_block.py"], "tolerances": null, "max_errors": null, "red": [], "green": [], "status": "pending"},
+        {"id": "request_state", "criteria": ["C1"], "tests": ["test/registered/unit/spec/dfly/test_state.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "capability_launch_verify", "criteria": ["C1", "C7"], "tests": ["test/registered/unit/spec/dfly/test_capabilities.py", "test/registered/unit/spec/dfly/test_launch.py", "test/registered/unit/spec/dfly/test_verify.py", "test/registered/unit/spec/dfly/test_request_validation.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "proposer_worker", "criteria": ["C1"], "tests": ["test/registered/unit/spec/dfly/test_proposer.py", "test/registered/unit/spec/dfly/test_worker.py", "test/registered/unit/spec/dfly/test_context.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "measurement_recipe", "criteria": ["C5", "C7"], "tests": ["benchmarks/dsv41_baseline/dfly/test_measurement.py", "benchmarks/dsv41_baseline/dfly/test_recipe.py"], "red": [], "green": [], "status": "pending"}
+      ]
+    },
+    "integration_gpu": {
+      "entries": [
+        {"id": "context_parity", "criteria": ["C4"], "tests": ["test/manual/dsv41/test_dfly_context_gpu.py"], "tolerances": null, "max_errors": null, "red": [], "green": [], "status": "pending"},
+        {"id": "graph_capture", "criteria": ["C4"], "tests": ["test/manual/dsv41/test_dfly_capture_gpu.py"], "red": [], "green": [], "status": "pending"},
+        {"id": "real_load", "criteria": ["C3"], "tests": ["test/manual/dsv41/test_dfly_load_gpu.py"], "checkpoint_identity": null, "tensor_ledger": null, "draft_allocation_bytes": null, "red": [], "green": [], "status": "pending"},
+        {"id": "finite_step", "criteria": ["C1"], "tests": ["test/manual/dsv41/test_dfly_step_gpu.py"], "finite_logits": null, "red": [], "green": [], "status": "pending"}
+      ]
+    },
+    "existing_regression": {
+      "entries": [
+        {"id": "cpu", "criteria": ["C7"], "lane": "cpu", "base": [], "branch": [], "status": "pending"},
+        {"id": "gpu", "criteria": ["C7"], "lane": "gpu", "base": [], "branch": [], "status": "pending"},
+        {"id": "predicate_fake_consumers", "criteria": ["C7"], "lane": "predicate_fake_consumers", "base": [], "branch": [], "status": "pending"},
+        {
+          "id": "registration_lint",
+          "criteria": ["C7"],
+          "invocation": "python3 scripts/lint/check_registered_tests.py && python3 scripts/lint/check_no_bare_pytest_main.py",
+          "base_commit": "cd42e9b091",
+          "branch": "hx/F220",
+          "classification": "base_failure",
+          "owner_decision": "Accepted as pre-existing for F220: no file is registered or moved and no lint script is edited.",
+          "owner_verification": "check_registered_tests.py output is byte-identical on a cd42e9b091 checkout and on hx/F220; check_no_bare_pytest_main.py passes on both.",
+          "gate_log": "/Users/dnikolaidis/.hx/check-output/F220/G/20261224-170959-1.log",
+          "missing_registry_call": [
+            "test/registered/unit/kernels/test_draft_arrival_trace.py",
+            "test/registered/unit/kernels/test_exl3_worker_trace.py",
+            "test/registered/unit/kernels/test_expert_cache_transfer_warp_geometry.py",
+            "test/registered/unit/kernels/test_expert_job_trace.py",
+            "test/registered/unit/kernels/test_omp_serving_bootstrap.py",
+            "test/registered/unit/kernels/test_sgl_kernel_load_utils.py",
+            "test/registered/unit/layers/moe/test_async_telemetry.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_adapters.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_capture.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_capture_schema.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_capture_writer.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_metrics.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_predictors.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_runtime.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_taps.py",
+            "test/registered/unit/layers/moe/test_expert_prediction_training.py",
+            "test/registered/unit/layers/moe/test_expert_prefetch.py",
+            "test/registered/unit/layers/moe/test_expert_prefetch_checkpoints.py",
+            "test/registered/unit/layers/moe/test_expert_prefetch_pricing.py",
+            "test/registered/unit/layers/moe/test_expert_residency.py",
+            "test/registered/unit/layers/moe/test_expert_residency_batched.py",
+            "test/registered/unit/layers/moe/test_expert_residency_device.py",
+            "test/registered/unit/layers/moe/test_expert_transfer.py",
+            "test/registered/unit/layers/moe/test_prefetch_pull_calibration.py",
+            "test/registered/unit/layers/moe/test_prefetch_pull_gate_calibration.py",
+            "test/registered/unit/layers/moe/test_prefetch_shadow_launcher_provenance.py",
+            "test/registered/unit/layers/quantization/test_modelopt_nvfp4_expert_stream.py",
+            "test/registered/unit/layers/quantization/test_nvfp4_swizzle.py",
+            "test/registered/unit/layers/quantization/test_online_fp8.py",
+            "test/registered/unit/model_executor/runner_backend/test_breakable_cuda_graph_backend.py",
+            "test/registered/unit/model_loader/test_nvfp4_main_port.py",
+            "test/registered/unit/scripts/test_miss_timeline.py",
+            "test/registered/unit/scripts/test_misscut_replay.py",
+            "test/registered/unit/scripts/test_split_replay.py",
+            "test/registered/unit/test_make_dspark_draft_dir.py",
+            "test/registered/unit/test_nvfp4_expert_offload.py"
+          ],
+          "taxonomy_violations": ["test/registered/kernels/test_jit_parallel_warm.py"],
+          "status": "failed"
+        },
+        {"id": "production_unchanged", "criteria": ["C7"], "paths": ["launch_prod.sh", "prod_env()", "ServerArgs.prod()", "dsv41-direct-prod"], "evidence": ["static only: a case-insensitive search for dfly finds nothing in launch_prod.sh, arm_env.py or server_args.py", "pending: git diff cd42e9b091..delivery_commit for those files", "pending: dsv41-direct-prod checkout HEAD and status"], "status": "pending"}
+      ]
+    },
+    "served": {
+      "note": "Owner-started final checks, never batch pytest checks. A final receipt is complete, reproducible, protocol compliant and taken at delivery_commit. Proposed commands, incomplete runs and runs that fail launch or evidence gates are not verdicts.",
+      "delivery_commit": "c88bba9aeb2a27cdf6180425ec9a2553101fcf75",
+      "run_root": "divix01:/data/models/slang/nvfp4-work/dfly-ab/20261224",
+      "entries": [
+        {"id": "launch_smoke", "criteria": ["C1"], "resolved_expert_format": "EXL3", "kv_pool_tokens": 409600, "hot_cache_mb": "6144", "hot_cache_slots_after_calibration": 482, "victim_lanes": 4, "free_vram_steady": 265, "greedy": ["bringup-dfly-5/smoke-20261224-200544.json"], "sampled": ["bringup-dfly-5/smoke-20261224-200544.json"], "note": "Refused with production's 8 victim lanes (bringup-dfly-1, bringup-dfly-2): the drafter's 8.24 GiB leaves fewer hot slots than the 640 they need.", "status": "passed"},
+        {"id": "accept_length", "criteria": ["C5"], "prompts": ["memo", "code", "long_context"], "repeats": 3, "max_tokens": 512, "dfly": {"report": "bringup-dfly-5/acceptance-20261224-202000.json", "sha256": "bf32ace4687fe23e60ce0443329f38621f2258734bb50f21652d0441b7839cec", "greedy": [{"committed_tokens": 4599, "logical_verifies": 1305, "accept_length": 3.524}], "sampled": [{"committed_tokens": 4599, "logical_verifies": 1467, "accept_length": 3.135}]}, "dspark": {"report": "dspark-1/acceptance-20261224-204255.json", "sha256": "0b3a133458b78e8ae1059370b775f1f4a37358d6e7b4b9ccae0385d30fb799a9", "greedy": [{"committed_tokens": 4599, "logical_verifies": 1286, "accept_length": 3.576}], "sampled": [{"committed_tokens": 4599, "logical_verifies": 1316, "accept_length": 3.495}]}, "gate_dfly_at_least_dspark_at_production_sampling": false, "gated_tasks": {"T34": "not_admitted", "T35": "not_admitted", "T36": "not_admitted", "T37": "not_admitted", "T38": "not_admitted"}, "gated_tasks_note": "The gate failed: the packed-expert GPU kernel tests, the native application, the draft-graph tests and the draft-graph adapter were never written. No red-test, parity or speed claim.", "status": "failed"},
+        {"id": "gsm8k", "criteria": ["S§2"], "examples": 200, "harness": null, "sampling": null, "dspark_score": null, "dfly_score": null, "difference_points": null, "note": "Not run: the accept-length gate failed first.", "status": "not_admitted"},
+        {"id": "served_ab", "criteria": ["C6"], "decode_seconds": 420, "window_seconds": [60, 360], "dfly": [], "prod": [], "ms_per_token": null, "ms_per_verify": null, "recommendation": "no-ship: DFLY's accept length at production sampling is below DSPARK's, so no A/B was run", "status": "not_admitted"}
+      ]
+    }
+  },
+  "failed_attempts": []
+}

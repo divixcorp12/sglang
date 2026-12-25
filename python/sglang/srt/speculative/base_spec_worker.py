@@ -339,6 +339,9 @@ class BaseSpecWorker(ABC):
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
+    def release_cuda_graphs(self) -> None:
+        """Drop graphs ``init_cuda_graphs`` captured outside the draft model runners."""
+
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
     ) -> None:

@@ -106,6 +106,12 @@ class Spec(msgspec.Struct):
         "it into extra real verification at the same step time. Off by default; when "
         "off the schedule is byte-for-byte unchanged.",
     ] = False
+    speculative_dfly_expert_path: A[
+        Optional[str],
+        "DFLY only. Local directory of the drafter's routed experts converted to EXL3. "
+        "They replace the FP4 experts of --speculative-draft-model-path, which still "
+        "provides every other draft weight. Omit to serve the FP4 experts.",
+    ] = None
     speculative_accept_threshold_single: A[
         float,
         "Accept a draft token if its probability in the target model is greater than this threshold.",

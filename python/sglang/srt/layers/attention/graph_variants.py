@@ -110,14 +110,14 @@ def create_dsv41_candidate_graph_variants(
     from sglang.srt.utils import is_gfx95_supported, is_hip
 
     text_config = model_runner.model_config.hf_text_config
-    dspark_target_verify = (
+    linear_chain_target_verify = (
         capture_forward_mode == ForwardMode.TARGET_VERIFY
-        and model_runner.spec_algorithm.is_dspark()
+        and model_runner.spec_algorithm.is_linear_chain_target_verify()
         and not model_runner.is_draft_worker
         and captured_req_width > 0
     )
     if not (
-        (capture_forward_mode == ForwardMode.DECODE or dspark_target_verify)
+        (capture_forward_mode == ForwardMode.DECODE or linear_chain_target_verify)
         and model_runner.device == "cuda"
         and (
             is_gfx95_supported()
@@ -135,7 +135,7 @@ def create_dsv41_candidate_graph_variants(
     topk = text_config.index_topk
     variants = []
     # Verify needs per-query causal top-k, so it always keeps candidate filtering.
-    if topk > 0 and ratios and not dspark_target_verify:
+    if topk > 0 and ratios and not linear_chain_target_verify:
         variants.append(("candidate_all", topk * min(ratios)))
         if ratios == {1, 2}:
             variants.append(("candidate_c2_all", topk * 2))
@@ -154,5 +154,5 @@ def create_dsv41_candidate_graph_variants(
         graph_limits=tuple(graph_limits),
         capture_labels=tuple(v for v, _ in graph_limits) + (DSV41_CANDIDATE_FILTERED,),
         # The verify backend adds this width to committed CPU lengths.
-        verify_extra_tokens=captured_req_width if dspark_target_verify else 0,
+        verify_extra_tokens=captured_req_width if linear_chain_target_verify else 0,
     )

@@ -156,6 +156,34 @@ def test_the_dummy_prefill_runs_under_no_grad_not_inference_mode(monkeypatch):
     assert seen == [(False, False, 1), (False, False, 8)]
 
 
+def test_the_dummy_prefill_captures_hidden_states_only_when_the_real_prefill_does(monkeypatch):
+    """DSpark's prefill captures every prompt token's hidden state; DFLY's is a plain target forward, and a full
+    capture there is refused under decoder SWA bounded replay (bringup-dfly-3: the calibration failed on it)."""
+    from sglang.srt import runtime_context
+    from sglang.srt.layers.moe import hot_cache_dummy_extend as hde
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    monkeypatch.setattr(runtime_context, "get_parallel", lambda: SimpleNamespace(tp_size=1, pp_size=1, dp_size=1))
+    modes = {}
+    for algorithm in (SpeculativeAlgorithm.DSPARK, SpeculativeAlgorithm.DFLY):
+        runner = SimpleNamespace(
+            device="cpu",
+            model_config=SimpleNamespace(vocab_size=129280),
+            spec_algorithm=algorithm,
+            prepare_dummy_forward_batch=lambda fb: fb,
+            attn_backend=SimpleNamespace(init_forward_metadata=lambda fb: None),
+            model=SimpleNamespace(
+                forward=lambda input_ids, positions, fb, name=algorithm.name: modes.update(
+                    {name: fb.capture_hidden_mode}
+                )
+            ),
+        )
+        hde.dummy_extend_forward(runner, 8)(8)
+    assert modes == {"DSPARK": CaptureHiddenMode.FULL, "DFLY": CaptureHiddenMode.NULL}
+
+
+
 def test_the_calibration_transient_starts_at_the_peak_runs_own_entry():
     """calib6: run 1 allocated the 813 MiB MoE staging, so measured from the calibration's start the transient read
     1,954 MiB against the real prefill's 1,147; from the peak run's own entry it is the run's transient."""

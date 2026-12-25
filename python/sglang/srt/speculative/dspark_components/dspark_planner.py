@@ -77,6 +77,7 @@ class DSparkVerifyPlanner:
         tp_rank: int,
         verify_num_draft_tokens: int,
         tp_sync: SpecTpSync,
+        ragged_verify_mode: Optional[RaggedVerifyMode] = None,
     ) -> None:
         self.draft_model = draft_model
         self.gamma = gamma
@@ -128,7 +129,7 @@ class DSparkVerifyPlanner:
                     sts_path,
                 )
 
-        self._ragged_verify_mode = read_ragged_verify_mode()
+        self._ragged_verify_mode = ragged_verify_mode or read_ragged_verify_mode()
         self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
         self._dynamic_graph_tier = False

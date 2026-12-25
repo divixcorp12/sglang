@@ -11,7 +11,7 @@ It registers :data:`exl3_expert_stream_requirements`, which requires:
   pinned host tier (never the host arena). It needs DIRECT residency: the GPU
   residency update with ``SGLANG_EXPERT_STREAM_HOT_INSERT_ON_MISS_STAGE=2``.
 * A ``stat`` or ``per_pass`` recorder under dynamic residency.
-* Speculative decoding as DSpark: its verify eager (decode graphs disabled), or in the breakable decode graph on DIRECT
+* Speculative decoding as DSpark, or DFly which shares its target verify: its verify eager (decode graphs disabled), or in the breakable decode graph on DIRECT
   residency at 1-64 miss lanes with a static verify (§33.8). The target's CPU experts serve that graphed verify; with
   SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES (and a lane per route: MISS_LANES unset) the lanes past the victims
   are theirs (spill).
@@ -48,6 +48,8 @@ from sglang.srt.layers.moe.expert_engine.config import (
 from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
 
 _DIRECT = InsertOnMissStage.DIRECT
+# The algorithms whose target verify is DSpark's linear-chain static verify.
+_GRAPHED_VERIFY_ALGORITHMS = ("DSPARK", "DFLY")
 
 
 def _direct_residency(stream) -> bool:
@@ -98,10 +100,13 @@ def check_dspark_cpu_experts(cfg) -> None:
     call."""
     resolved = resolved_config()
     stream, draft = resolved.stream, resolved.stream.draft
-    if getattr(cfg, "speculative_algorithm", None) != "DSPARK":
+    algorithm = getattr(cfg, "speculative_algorithm", None)
+    # DFly's own experts are FP4, which has no CPU kernel here; converted to EXL3 they run as DSpark's do.
+    dfly_exl3 = algorithm == "DFLY" and getattr(cfg, "speculative_dfly_expert_path", None) is not None
+    if algorithm != "DSPARK" and not dfly_exl3:
         raise ValueError(
             "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS computes the DSpark draft's routed experts on the CPU; "
-            "pass --speculative-algorithm DSPARK or unset it"
+            "pass --speculative-algorithm DSPARK (or DFLY with --speculative-dfly-expert-path) or unset it"
         )
     if stream.cpu_experts.enabled and (draft.cores or draft.threads):
         raise ValueError(
@@ -148,13 +153,14 @@ _CPU_EXPERTS_VERIFY_REMEDY = "SGLANG_EXPERT_STREAM_ENABLE_CPU_EXPERTS serves the
 def _check_graphed_verify(cfg, remedy: str = _EAGER_VERIFY_REMEDY) -> None:
     """A speculative verify in the breakable decode graph (DSV41_REFERENCE.md §33.7-§33.8).
 
-    Only DSpark's static verify, on DIRECT residency at W miss lanes: a verify routes more than a few lanes,
-    and only DIRECT's gather flags the misses it cannot serve, which the DSpark worker re-runs eagerly.
+    Only the static verify DSpark and DFly share, on DIRECT residency at W miss lanes: a verify routes more than a
+    few lanes, and only DIRECT's gather flags the misses it cannot serve, which the worker re-runs eagerly.
     """
     algorithm = cfg.speculative_algorithm
-    if str(algorithm).upper() != "DSPARK":
+    if str(algorithm).upper() not in _GRAPHED_VERIFY_ALGORITHMS:
         raise ValueError(
-            f"EXL3 expert caching graphs the verify of DSpark only, not {algorithm}; {remedy}"
+            f"EXL3 expert caching graphs the verify of DSpark only (and DFly, which shares it), not {algorithm}; "
+            f"{remedy}"
         )
     stream = resolved_config().stream
     copy = stream.copy
@@ -214,10 +220,10 @@ def _check_victim_lanes(cfg) -> None:
     victims = stream.copy.graph_gather_victim_lanes
     if not victims:
         return
-    if str(getattr(cfg, "speculative_algorithm", None)).upper() != "DSPARK":
+    if str(getattr(cfg, "speculative_algorithm", None)).upper() not in _GRAPHED_VERIFY_ALGORITHMS:
         raise ValueError(
-            f"SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES={victims} spills the graphed DSpark verify; "
-            "pass --speculative-algorithm DSPARK or unset it"
+            f"SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES={victims} spills the graphed DSpark or DFly verify; "
+            "pass --speculative-algorithm DSPARK or DFLY, or unset it"
         )
     if not stream.cpu_experts.enabled:
         raise ValueError(

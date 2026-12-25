@@ -73,7 +73,11 @@ def world(monkeypatch):
         mem.update(free=mem["free"] - 42 * M, reserved=mem["reserved"] + 42 * M)
         draft_runner.decode_cuda_graph_runner = SimpleNamespace(backend=_Backend(log, "draft decode"))
 
-    draft = SimpleNamespace(init_cuda_graphs=draft_init, _draft_model_runners=lambda: (draft_runner,))
+    draft = SimpleNamespace(
+        init_cuda_graphs=draft_init,
+        release_cuda_graphs=lambda: log.append(("release draft", pools["global"])),
+        _draft_model_runners=lambda: (draft_runner,),
+    )
     return SimpleNamespace(log=log, pools=pools, draft=draft, draft_runner=draft_runner)
 
 
@@ -85,6 +89,7 @@ def test_the_trial_captures_into_a_private_pool_measures_and_tears_down(world):
     assert world.draft_runner.attn_backend.cuda_graph_metadata_of_bucket_and_bs == {"draft": {}}
     assert ("capture target", "private") in world.log and ("capture draft", "private") in world.log
     assert ("cleanup", "target decode") in world.log and ("cleanup", "draft decode") in world.log
+    assert ("release draft", "private") in world.log  # graphs a draft worker holds outside a runner
     assert world.pools["global"] is None and world.log[-1] == ("pool", None)  # restored
     assert world.draft_runner.decode_cuda_graph_runner is None  # the real capture assigns it again
     assert trial.free_drop == 214 * M and trial.torch_reserved == 188 * M and trial.nontorch == 26 * M
