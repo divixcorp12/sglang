@@ -100,10 +100,13 @@ def check_dspark_cpu_experts(cfg) -> None:
     call."""
     resolved = resolved_config()
     stream, draft = resolved.stream, resolved.stream.draft
-    if getattr(cfg, "speculative_algorithm", None) != "DSPARK":
+    algorithm = getattr(cfg, "speculative_algorithm", None)
+    # DFly's own experts are FP4, which has no CPU kernel here; converted to EXL3 they run as DSpark's do.
+    dfly_exl3 = algorithm == "DFLY" and getattr(cfg, "speculative_dfly_expert_path", None) is not None
+    if algorithm != "DSPARK" and not dfly_exl3:
         raise ValueError(
             "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS computes the DSpark draft's routed experts on the CPU; "
-            "pass --speculative-algorithm DSPARK or unset it"
+            "pass --speculative-algorithm DSPARK (or DFLY with --speculative-dfly-expert-path) or unset it"
         )
     if stream.cpu_experts.enabled and (draft.cores or draft.threads):
         raise ValueError(

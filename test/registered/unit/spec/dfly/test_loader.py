@@ -6,9 +6,13 @@ import re
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe.cpu_experts import draft
+from sglang.srt.layers.moe.cpu_experts.draft_resident import write_resident_set
 from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
 from sglang.srt.speculative.dfly_components.dfly_expert_dir import (
     DFlyExpertDirSpec,
@@ -430,6 +434,43 @@ class TestDFlyLoaderExl3Experts(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, cause):
                     _load(_checkpoint(_schema(SPEC)), expert_path=path)
 
+    def test_with_cpu_experts_only_the_resident_set_reaches_the_device(self):
+        written = _write_expert_dir(self.path)
+        resident = {0: [1, 3], 1: [0], 2: [0, 1, 2]}
+        resident_path = os.path.join(self.path, "resident.json")
+        write_resident_set(resident_path, resident, n=3, source="")
+        registry = draft.DraftCpuExpertsRegistry()
+        with (
+            mock.patch.object(draft, "DRAFT_CPU_EXPERTS", registry),
+            envs.SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS.override(True),
+            envs.SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH.override(resident_path),
+        ):
+            model = _load(_checkpoint(_schema(SPEC)), expert_path=self.path)
+
+        def suh(layer, expert):
+            return written[expert_tensor_name(layer, expert, "w2", "suh")]
+
+        for layer, ids in resident.items():
+            with self.subTest(layer=layer):
+                slab = model.layers[layer].ffn.routed_experts.moe.tensors["w2_suh"]
+                want = torch.stack([suh(layer, expert) for expert in ids])
+                self.assertTrue(torch.equal(slab[:, 0], want))
+                on_host = registry._layers[layer]
+                self.assertEqual(
+                    on_host.on_cpu.tolist(), [expert not in ids for expert in range(4)]
+                )
+                self.assertEqual(on_host.act_limit, SPEC.swiglu_limit)
+                want = torch.stack([suh(layer, expert) for expert in range(4)])
+                self.assertTrue(torch.equal(on_host.slabs["w2_suh"][:, 0], want))
+
+        # Six of the twelve experts are resident, so the buffers hold half the bytes.
+        counted = sum(b.numel() * b.element_size() for b in model.buffers())
+        everything = sum(
+            tensor.numel() * tensor.element_size()
+            for name, tensor in written.items()
+            if not name.endswith(".mul1")
+        )
+        self.assertEqual(counted, everything // 2)
 
 
 if __name__ == "__main__":

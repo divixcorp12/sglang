@@ -8,7 +8,7 @@ CPU (``cpu_experts/draft.py``).
 import collections
 import json
 import threading
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Iterable, Mapping, Optional, Sequence, Union
 
 from sglang.srt.layers.moe.expert_engine.config import DraftConfig, stream_config
 
@@ -18,13 +18,17 @@ _cache: dict[str, dict[int, frozenset[int]]] = {}
 _lock = threading.Lock()
 
 
-def top_n_resident_set(route_lines: Iterable[str], n: int) -> dict[int, list[int]]:
+def top_n_resident_set(route_lines: Iterable[str], n: Union[int, Mapping[int, int]]) -> dict[int, list[int]]:
+    """Each layer's ``n`` most-routed experts; a mapping gives every routed layer its own size."""
     counts: dict[int, collections.Counter] = collections.defaultdict(collections.Counter)
     for line in route_lines:
         record = json.loads(line)
         counts[int(record["layer"])].update(e for row in record["ids"] for e in row if e >= 0)
+    sizes = n if isinstance(n, Mapping) else dict.fromkeys(counts, n)
+    if set(sizes) != set(counts):
+        raise ValueError(f"sizes for layers {sorted(sizes)}, but the routes hold layers {sorted(counts)}")
     return {
-        layer: [e for e, _ in sorted(c.items(), key=lambda item: (-item[1], item[0]))[:n]]
+        layer: [e for e, _ in sorted(c.items(), key=lambda item: (-item[1], item[0]))[: sizes[layer]]]
         for layer, c in sorted(counts.items())
     }
 

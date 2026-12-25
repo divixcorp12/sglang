@@ -36,8 +36,8 @@ CHECKPOINT = Path("/mnt/nvme0/dsv41-1214/dfly2-b6")
 ANCHORS = (700, 5)
 BONUS_TOKENS = (1000, 2000)
 
-# DSpark's draft experts under DFly's names: the real geometry, the wrong weights.
-STANDIN_EXPERTS = Path("/data/models/slang/nvfp4-work/dfly-exl3/standin-mtp")
+# The checkpoint's routed experts, converted to EXL3 at 4 bits a weight.
+EXL3_EXPERTS = Path("/data/models/slang/nvfp4-work/dfly-exl3/converted-1")
 
 
 def _recipe():
@@ -48,6 +48,12 @@ def _recipe():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+# The CPU expert kernel needs the recipe's compiler, and the toolchain keeps the
+# first CXX it reads: set it before any test builds a module.
+if os.path.isfile(_recipe().EXL3_CPU_CXX):
+    os.environ.setdefault("CXX", _recipe().EXL3_CPU_CXX)
 
 
 def _target_tensors(target: Path) -> dict:
@@ -145,7 +151,6 @@ class TestDFlyRealDraftStep(CustomTestCase):
                 "SGLANG_EXL3_BUILD_DIR": os.environ.get(
                     "SGLANG_EXL3_BUILD_DIR", recipe.EXL3_BUILD_DIR
                 ),
-                "CXX": os.environ.get("CXX", recipe.EXL3_CPU_CXX),
             },
         )
         environment.start()
@@ -275,13 +280,13 @@ class TestDFlyRealDraftStep(CustomTestCase):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and STANDIN_EXPERTS.is_dir(),
-    "needs a GPU and the stand-in expert directory",
+    torch.cuda.is_available() and EXL3_EXPERTS.is_dir(),
+    "needs a GPU and the converted expert directory",
 )
 class TestDFlyRealDraftStepExl3Experts(TestDFlyRealDraftStep):
     """The same step and replay with every routed expert from an EXL3 directory."""
 
-    expert_path = str(STANDIN_EXPERTS)
+    expert_path = str(EXL3_EXPERTS)
 
     def test_every_expert_is_on_the_gpu_and_counted(self):
         spec = self.spec
@@ -297,6 +302,68 @@ class TestDFlyRealDraftStepExl3Experts(TestDFlyRealDraftStep):
         counted = {buffer.data_ptr() for buffer in self.model.buffers()}
         self.assertTrue(all(tensor.data_ptr() in counted for tensor in held))
 
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and EXL3_EXPERTS.is_dir(),
+    "needs a GPU and the converted expert directory",
+)
+class TestDFlyRealDraftStepTieredExperts(TestDFlyRealDraftStep):
+    """The same step and replay with a resident set of each layer on the GPU and the
+    other experts on a draft-only CPU engine."""
+
+    expert_path = str(EXL3_EXPERTS)
+    num_resident = (48, 48, 16)
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.srt.layers.moe.cpu_experts import draft
+        from sglang.srt.layers.moe.cpu_experts.draft_resident import write_resident_set
+
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "resident.json")
+        stages = {layer: list(range(n)) for layer, n in enumerate(cls.num_resident)}
+        write_resident_set(path, stages, n=max(cls.num_resident), source="")
+        cores = sorted(os.sched_getaffinity(0) & set(range(6, 16)))
+        settings = {
+            "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS": "1",
+            "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH": path,
+            "SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_CORES": ",".join(map(str, cores)),
+            "SGLANG_EXL3_MOE_CPU_PIN": "0",
+            "SGLANG_EXL3_CPU_ACT_RESIDUAL": "1",
+            "SGLANG_EXL3_CPU_ACT_BLOCK": "128",
+        }
+        cls.registry = draft.DraftCpuExpertsRegistry()
+        for patcher in (
+            mock.patch.dict(os.environ, settings),
+            mock.patch.object(draft, "DRAFT_CPU_EXPERTS", cls.registry),
+        ):
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
+        cls.addClassCleanup(cls.registry.close)
+        super().setUpClass()
+
+    def test_only_the_resident_sets_are_on_the_gpu_and_counted(self):
+        spec = self.spec
+        slabs = [layer.ffn.routed_experts.moe.tensors for layer in self.model.layers]
+        self.assertEqual(tuple(len(s["w2_suh"]) for s in slabs), self.num_resident)
+        counted = {buffer.data_ptr() for buffer in self.model.buffers()}
+        self.assertTrue(all(t.data_ptr() in counted for s in slabs for t in s.values()))
+        self.assertEqual(
+            [int(layer.on_cpu.sum()) for layer in self.registry._layers.values()],
+            [spec.num_experts - n for n in self.num_resident],
+        )
+
+    def test_a_replayed_block_uses_the_cpu(self):
+        def jobs():
+            torch.cuda.synchronize()
+            return self.registry.runtime().stats()["jobs"]
+
+        before = jobs()
+        self.test_a_graph_replay_equals_the_eager_block_through_the_target_head()
+        # Two warm-ups, then a replay and an eager block for each of two inputs; one
+        # CPU job a layer holds a block's twelve rows.
+        self.assertEqual(jobs() - before, 6 * self.spec.num_layers)
 
 
 if __name__ == "__main__":

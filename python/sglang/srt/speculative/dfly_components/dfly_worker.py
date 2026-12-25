@@ -109,6 +109,12 @@ class DFlyWorker(BaseSpecWorker):
             draft_path, self._spec, self.device, expert_path=expert_path
         )
         self._weight_load_time = time.perf_counter() - load_start
+        # Taken before a recorder below wraps them.
+        self._exl3_experts = (
+            []
+            if expert_path is None
+            else [layer.ffn.routed_experts for layer in self._draft_model.layers]
+        )
         if routes_path := envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.get():
             record_draft_routes(self._draft_model, routes_path)
         if inputs_dir := envs.SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR.get():
@@ -248,6 +254,9 @@ class DFlyWorker(BaseSpecWorker):
         calibration also calls this, for a trial capture it releases."""
         if self._proposer is None or self.device.type != "cuda":
             return
+        # Also for an eager draft, whose first request would otherwise wait for it.
+        for experts in self._exl3_experts:
+            experts.prepare()
         decode = get_exec().graph.cuda_graph_config.decode
         available_gb = get_available_gpu_memory(self.device.type, self._gpu_id)
         if decode.backend == Backend.DISABLED:

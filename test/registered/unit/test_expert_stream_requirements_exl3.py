@@ -584,6 +584,13 @@ def test_dspark_cpu_experts_without_dspark_are_refused(model_dir):
         _gate(_launch(model_dir), **DSPARK_CPU_ENV)
 
 
+def test_draft_cpu_experts_serve_dfly_only_with_exl3_draft_experts(model_dir, cpu_pin_off):
+    dfly = dict(speculative_algorithm="DFLY")
+    _gate(_exl3_launch(model_dir, **dfly, speculative_dfly_expert_path="/converted"), **DSPARK_CPU_ENV)
+    with pytest.raises(ValueError, match="--speculative-dfly-expert-path"):
+        _gate(_exl3_launch(model_dir, **dfly), **DSPARK_CPU_ENV)
+
+
 def test_dspark_cpu_experts_named_cores_need_two(model_dir):
     with pytest.raises(ValueError, match="SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_CORES"):
         _gate(

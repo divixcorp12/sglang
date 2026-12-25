@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.environ import envs
 from sglang.srt.layer_major.gate import launch_refusal
+from sglang.srt.layers.moe.cpu_experts.draft_resident import write_resident_set
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -295,6 +296,52 @@ class TestDflyLaunch(DraftDirTestCase):
                         speculative_dfly_expert_path=self.expert_dir(),
                     ),
                     r"speculative-dfly-expert-path",
+                )
+
+    def tiered(self, stages: dict[int, list[int]] | None, *, cpu_experts: bool = True):
+        """The launch's draft CPU-expert settings, with a resident file of ``stages``."""
+        path = ""
+        if stages is not None:
+            path = os.path.join(self.draft_path, "resident.json")
+            write_resident_set(path, stages, n=128, source="")
+        settings = ExitStack()
+        settings.enter_context(
+            envs.SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS.override(cpu_experts)
+        )
+        settings.enter_context(
+            envs.SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH.override(path)
+        )
+        return settings
+
+    def test_admits_cpu_experts_with_a_directory_and_a_resident_set(self):
+        args = self.launch_args(speculative_dfly_expert_path=self.expert_dir())
+        with self.tiered({0: [0, 127], 1: [3], 2: [5]}):
+            self.assert_accepted(args)
+
+    def test_refuses_a_resident_set_that_does_not_fit_the_drafter(self):
+        for label, stages, cause in (
+            ("no file", None, r"DRAFT_RESIDENT_PATH"),
+            ("a layer short", {0: [1], 1: [1]}, r"layers \[0, 1\]"),
+            ("a layer too many", {k: [1] for k in range(4)}, r"layers \[0, 1, 2, 3\]"),
+            ("a layer with none", {0: [1], 1: [], 2: [1]}, r"layer 1"),
+            ("no such expert", {0: [1], 1: [1], 2: [128]}, r"layer 2.*128"),
+        ):
+            with self.subTest(label), self.tiered(stages):
+                self.assert_refused(
+                    self.launch_args(speculative_dfly_expert_path=self.expert_dir()),
+                    cause,
+                )
+
+    def test_a_resident_set_needs_the_directory_and_cpu_experts(self):
+        stages = {0: [1], 1: [1], 2: [1]}
+        for label, expert_path, cpu_experts in (
+            ("no directory", None, False),
+            ("no CPU experts", self.expert_dir(), False),
+        ):
+            with self.subTest(label), self.tiered(stages, cpu_experts=cpu_experts):
+                self.assert_refused(
+                    self.launch_args(speculative_dfly_expert_path=expert_path),
+                    r"DRAFT_RESIDENT_PATH",
                 )
 
 
