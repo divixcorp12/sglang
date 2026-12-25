@@ -56,7 +56,7 @@ class LaunchRecord(msgspec.Struct, frozen=True, kw_only=True):
 def dfly_recipe(
     *,
     port: int = PORT,
-    hot_gpu_mb: str = HOT_GPU_MB,
+    hot_gpu_mb: str | None = None,
     victim_lanes: str | None = None,
     draft_routes_path: str | None = None,
     draft_inputs_dir: str | None = None,
@@ -65,7 +65,8 @@ def dfly_recipe(
 ) -> Recipe:
     """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed.
 
-    ``draft_resident_path`` restores production's draft CPU experts, with this resident set in place of DSpark's.
+    ``draft_resident_path`` restores production's draft CPU experts, with this resident set in place of DSpark's; the
+    drafter is then about as small on the GPU as DSpark's, so the hot cache starts at production's size.
     """
     if draft_resident_path is not None and expert_path is None:
         raise ValueError("draft_resident_path needs expert_path: only EXL3 draft experts run on the CPU")
@@ -76,7 +77,10 @@ def dfly_recipe(
         for key, value in production.items()
         if not key.startswith("SGLANG_DSPARK_") and key not in DSPARK_DRAFT_ENV
     }
-    env[HOT_CACHE_ENV] = hot_gpu_mb
+    if hot_gpu_mb is not None:
+        env[HOT_CACHE_ENV] = hot_gpu_mb
+    elif draft_resident_path is None:
+        env[HOT_CACHE_ENV] = HOT_GPU_MB
     if victim_lanes is not None:
         env[VICTIM_LANES_ENV] = victim_lanes
     if draft_routes_path is not None:
@@ -164,7 +168,10 @@ def main() -> int:
     parser.add_argument("algorithm", choices=("DFLY", "DSPARK"))
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=PORT)
-    parser.add_argument("--hot-gpu-mb", default=HOT_GPU_MB, help="DFLY only; DSPARK keeps production's")
+    parser.add_argument(
+        "--hot-gpu-mb",
+        help=f"DFLY only; default {HOT_GPU_MB}, or production's with --draft-resident-path. DSPARK keeps production's",
+    )
     parser.add_argument("--victim-lanes", help="DFLY only; fewer than production's lowers the hot cache's floor")
     parser.add_argument("--draft-routes-path", help="DFLY only; append the draft's routed expert ids to this file")
     parser.add_argument(

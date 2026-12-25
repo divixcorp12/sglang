@@ -83,11 +83,21 @@ def test_the_dfly_arm_takes_exl3_experts_only_when_given_a_directory():
 
 
 def test_a_resident_set_puts_the_other_draft_experts_on_the_cpu_as_production_does():
-    all_gpu = arm.dfly_recipe(expert_path="/converted")
-    tiered = arm.dfly_recipe(expert_path="/converted", draft_resident_path="/resident.json")
+    all_gpu = arm.dfly_recipe(expert_path="/converted", hot_gpu_mb="5000")
+    tiered = arm.dfly_recipe(expert_path="/converted", hot_gpu_mb="5000", draft_resident_path="/resident.json")
     enable, resident = DSPARK_ONLY_ENV
     assert tiered.env == {**all_gpu.env, enable: arm_env.prod_env()[enable], resident: "/resident.json"}
     assert tiered.argv == all_gpu.argv
+
+
+def test_the_tiered_arm_starts_at_productions_hot_cache_and_victim_lanes_unless_told_otherwise():
+    production = arm_env.prod_env()
+    tiered = dict(expert_path="/converted", draft_resident_path="/resident.json")
+    env = arm.dfly_recipe(**tiered).env
+    assert (env[HOT_CACHE_ENV], env[VICTIM_LANES_ENV]) == (production[HOT_CACHE_ENV], "8")
+    env = arm.dfly_recipe(**tiered, hot_gpu_mb="5000", victim_lanes="4").env
+    assert (env[HOT_CACHE_ENV], env[VICTIM_LANES_ENV]) == ("5000", "4")
+
 
 
 def test_a_resident_set_without_exl3_experts_is_refused():
