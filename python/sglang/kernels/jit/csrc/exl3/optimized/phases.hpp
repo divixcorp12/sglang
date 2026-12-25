@@ -138,7 +138,11 @@ inline void silu_mul(float* g, const float* u, size_t count, float act_limit)
     const float lim = act_limit != 0.0f ? act_limit : std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < count; ++i) {
         const float gv = g[i];
-        const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
+        // The exponent is capped at 87: fp32 exp overflows past 88.72, and under -Ofast, which divides through an
+        // approximate reciprocal, gv / inf is NaN and the min below returns lim for it (a gate that should contribute
+        // nothing contributes lim * u). At 87 the denominator's reciprocal is still a normal fp32 (1.6e-38), so gates
+        // below -87 give gv * 1.6e-38; gates above keep the bits of the uncapped form.
+        const float av = std::min(gv / (1.0f + std::exp(-std::max(gv, -87.0f))), lim);
         g[i] = av * std::clamp(u[i], -lim, lim);
     }
 }
