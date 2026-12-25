@@ -391,6 +391,14 @@ class TestDraftGraphs(WorkerTestCase):
                 self.worker.init_cuda_graphs()
                 self.proposer.capture_graphs.assert_not_called()
 
+    def test_the_draft_stays_eager_while_its_routes_are_recorded(self):
+        """The recorder reads every call's expert ids on the host, which a captured graph never replays."""
+        with envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.override("routes.jsonl"):
+            self.worker.init_cuda_graphs()
+
+        self.proposer.capture_graphs.assert_not_called()
+
+
     def test_release_drops_the_draft_graphs(self):
         """The startup calibration tears its trial capture down through this."""
         self.worker.release_cuda_graphs()
