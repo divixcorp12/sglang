@@ -36,8 +36,8 @@ CHECKPOINT = Path("/mnt/nvme0/dsv41-1214/dfly2-b6")
 ANCHORS = (700, 5)
 BONUS_TOKENS = (1000, 2000)
 
-# DSpark's draft experts under DFly's names: the real geometry, the wrong weights.
-STANDIN_EXPERTS = Path("/data/models/slang/nvfp4-work/dfly-exl3/standin-mtp")
+# The checkpoint's routed experts, converted to EXL3 at 4 bits a weight.
+EXL3_EXPERTS = Path("/data/models/slang/nvfp4-work/dfly-exl3/converted-1")
 
 
 def _recipe():
@@ -280,13 +280,13 @@ class TestDFlyRealDraftStep(CustomTestCase):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and STANDIN_EXPERTS.is_dir(),
-    "needs a GPU and the stand-in expert directory",
+    torch.cuda.is_available() and EXL3_EXPERTS.is_dir(),
+    "needs a GPU and the converted expert directory",
 )
 class TestDFlyRealDraftStepExl3Experts(TestDFlyRealDraftStep):
     """The same step and replay with every routed expert from an EXL3 directory."""
 
-    expert_path = str(STANDIN_EXPERTS)
+    expert_path = str(EXL3_EXPERTS)
 
     def test_every_expert_is_on_the_gpu_and_counted(self):
         spec = self.spec
@@ -304,14 +304,14 @@ class TestDFlyRealDraftStepExl3Experts(TestDFlyRealDraftStep):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and STANDIN_EXPERTS.is_dir(),
-    "needs a GPU and the stand-in expert directory",
+    torch.cuda.is_available() and EXL3_EXPERTS.is_dir(),
+    "needs a GPU and the converted expert directory",
 )
 class TestDFlyRealDraftStepTieredExperts(TestDFlyRealDraftStep):
     """The same step and replay with a resident set of each layer on the GPU and the
     other experts on a draft-only CPU engine."""
 
-    expert_path = str(STANDIN_EXPERTS)
+    expert_path = str(EXL3_EXPERTS)
     num_resident = (48, 48, 16)
 
     @classmethod

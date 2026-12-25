@@ -254,6 +254,54 @@ command, `-6.json`):
   the same three experts; their spread rows are not used. Their router rows agree
   with run 5.
 
+## Shared EXL3 CPU kernel: wrong SiLU for gates below -88.7, 2026-12-25
+
+Found while testing DFly2's draft experts split between the GPU and the CPU. The
+fault is in `silu_mul` (`python/sglang/kernels/jit/csrc/exl3/optimized/phases.hpp`),
+which also serves DSPARK's draft and the target's CPU experts. It is not fixed
+here. Whether the target's gates ever go this low has not been measured.
+
+**What was observed.** The function was copied unchanged into a standalone program
+(GCC 15 from gcc-toolset-15, `-std=c++20`, 128 equal gates, `u` = 1, `act_limit`
+10) and run on divix01:
+
+| Gate | Exact | `-Ofast -march=native` | `-Ofast -march=native -mno-recip` | `-O2 -march=native` |
+|---|---|---|---|---|
+| -87 | -1.43e-36 | -1.43e-36 | -1.43e-36 | -1.43e-36 |
+| -88 | -5.33e-37 | 0 | -5.33e-37 | -5.33e-37 |
+| -89 | -1.98e-37 | **10** | 0 | 0 |
+| -1000 | 0 | **10** | 0 | 0 |
+
+`-march=cascadelake` gives the same wrong values as `native`. The `-Ofast` assembly
+divides with `vrcpps`, an approximate reciprocal; `-mno-recip` removes the fault.
+
+**What is inferred.** `exp(-gate)` exceeds fp32 at about gate = -88.72. The
+reciprocal's refinement step would then turn infinity into NaN, and
+`min(NaN, limit)` would return the limit. The NaN itself was not observed.
+
+**It accounts for the tiered bank's error.** Six tokens, eight random experts, two
+of them on the GPU; relative L2 error against fp32 experts decoded from the same
+tensors. The last column adds the fault (gate output 10 below -88.72) to the
+CPU-side experts of that reference. GCC 14.4.1 and GCC 15 builds gave the same
+figures.
+
+| Input scale | Lowest gate | CPU gates below -88.72 | All on the GPU | Tiered | Tiered, against the reference with the fault |
+|---|---|---|---|---|---|
+| 0.05 | -19.4 | 0 | 0.0025 | 0.0033 | 0.0033 |
+| 0.2 | -77.4 | 0 | 0.0027 | 0.0042 | 0.0042 |
+| 0.4 | -154.9 | 122 | 0.0030 | 0.0774 | 0.0076 |
+| 1.0 | -387.2 | 2,964 | 0.0038 | **0.3586** | 0.0163 |
+
+**The drafter's own inputs stay far from it.** On 20,000 rows drawn from each
+layer of `/data/models/slang/nvfp4-work/dfly-exl3/inputs-1` (60,000 expert calls
+and 138 million gates a layer), the lowest gates were -10.4, -10.4 and -13.0.
+These used the FP4 weights, not the converted EXL3 ones, and a sample of the
+130,356 recorded rows.
+
+`test_apply_matches_the_all_gpu_bank_when_gates_overflow_exp` in
+`test/manual/dsv41/test_dfly_exl3_experts_gpu.py` is an expected failure for this
+fault. It turns red once the kernel is fixed; only its tolerance check then stays.
+
 ## Test selections on `82d55beadf`, 2026-12-24
 
 hx's final gate did not finish (see Blockers), so its seven pytest checks were
