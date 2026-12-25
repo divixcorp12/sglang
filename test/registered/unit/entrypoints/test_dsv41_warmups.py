@@ -13,16 +13,18 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 CHUNK = 4096  # production's --chunked-prefill-size (benchmarks/dsv41_baseline/arm_env.py)
 
 
-def _requests(name, disaggregation_mode="null"):
+def _requests(name, disaggregation_mode="null", speculative_algorithm=None):
     sent = []
 
     async def generate_request(req, _request):
         sent.append(req)
         yield {}
 
-    asyncio.run(
-        warmup.execute_warmups(disaggregation_mode, [name], SimpleNamespace(generate_request=generate_request))
+    tokenizer_manager = SimpleNamespace(
+        generate_request=generate_request,
+        server_args=SimpleNamespace(speculative_algorithm=speculative_algorithm),
     )
+    asyncio.run(warmup.execute_warmups(disaggregation_mode, [name], tokenizer_manager))
     return sent
 
 
@@ -33,6 +35,14 @@ def test_prefill_shapes_prefill_each_size_then_one_grammar_request():
     assert all(r.sampling_params["max_new_tokens"] == 1 for r in sent[:-1])
     assert sent[-1].sampling_params["regex"] == "(yes|no)"
     assert all(r.rid.startswith(WARMUP_RID_PREFIX) for r in sent)
+
+
+def test_prefill_shapes_send_no_grammar_request_to_a_dfly_server():
+    # DFLY refuses grammar requests, and a refused warm-up request ends the launch (bringup-dfly-4).
+    sent = _requests("dsv41_prefill_shapes", speculative_algorithm="DFLY")
+    assert tuple(len(r.input_ids) for r in sent) == warmup.DSV41_PREFILL_WARMUP_SIZES
+    assert all("regex" not in r.sampling_params for r in sent)
+
 
 
 def test_decode_paths_decode_a_two_chunk_greedy_prompt_then_sampled_ones():
