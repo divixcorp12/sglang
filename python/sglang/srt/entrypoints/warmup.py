@@ -10,6 +10,7 @@ import tqdm
 from sglang.srt.constants import WARMUP_RID_PREFIX
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -203,6 +204,9 @@ async def dsv41_prefill_shapes(
             req.bootstrap_host = FAKE_BOOTSTRAP_HOST
         async for _ in tokenizer_manager.generate_request(req, None):
             pass
+    # DFLY refuses grammar requests, and a refused warm-up request ends the launch.
+    if SpeculativeAlgorithm.from_string(tokenizer_manager.server_args.speculative_algorithm).is_dfly():
+        return
     # A grammar request loads xgrammar's bitmask kernel and runs the sampler's grammar token sync.
     req = GenerateReqInput(
         rid=warmup_rid(),
