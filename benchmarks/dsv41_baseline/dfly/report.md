@@ -83,9 +83,11 @@ Records: [evidence manifest](evidence-manifest.json),
 
 ## Blockers
 
-- No hx check receipt id is linked. Test results and existing-test count
-  comparisons are to be cited from F220's hx final-gate receipts; until then
-  every manifest entry stays `pending`.
+- No hx check receipt id is linked. hx's final gate for F220 did not finish:
+  its registration-lint lane fails on the base too, and task T41 (one more GPU
+  test in `test_dfly_capture_gpu.py`, not on this branch) is waiting in hx. The
+  manifest's component, GPU and regression entries therefore stay `pending`;
+  the hand-run counts are under "Test selections" below.
 
 The served proofs are owner-started; the [README](README.md) in this directory
 has the commands. The DFly2 section of `DeepSeek-V4_1.mdx` (section 3.7, C8)
@@ -104,9 +106,34 @@ records the measured result.
 | Served A/B against `-prod` | C6 | not admitted: the accept-length gate failed |
 | Unchanged production | C7 | static search only; diff and checkout check pending |
 
-The accept-length gate is **negative**. The packed FP4 kernel and the draft
-CUDA graph are in the tree with their GPU parity tests, but neither was served
-or timed: no speed claim is made, and the timed arm was not built.
+The accept-length gate is **negative**. The packed FP4 kernel, the draft CUDA
+graph and the timed arm were gated on it and were never written: no parity or
+speed claim is made.
+
+## Test selections on `82d55beadf`, 2026-12-24
+
+hx's final gate did not finish (see Blockers), so its seven pytest checks were
+run by hand from this branch with the same commands, through
+`~/.hx/checks/divix01-pytest`, which reruns every failing test at the merge
+base `cb42fe0b7b`.
+
+| Selection | Result |
+|---|---|
+| DFLY unit tests and the arm's tests (CPU) | 147 passed |
+| DFLY GPU tests (load, step, context, capture) | 16 passed |
+| `test/registered/unit/spec` regression lane (CPU) | 515 passed, 8 failed, 1 skipped; all 8 also fail at base (`test_eagle_seeded_coins.py`, `test_fast_prefill_plan.py`) |
+| `test/registered/spec/dspark` (GPU) | 239 passed, 1 error; it also fails at base (`test_mixed_prefill_and_speculative_peer_match_isolated_outputs`) |
+| `unit/kernels` DSPARK and expert-stream lane (GPU, serial, 25 min) | 629 passed, 3 failed, 22 skipped; 2 also fail at base |
+| Bring-up fixes' tests (hot-cache calibration and retire, DSV4.1 warm-ups) | 65 passed |
+
+The third `unit/kernels` failure, `test_dspark_draft_cpu_thread.py::test_a_failure_fail_stops[fail-says0-shared]`,
+passed at base. It is a child-process `TimeoutExpired`: rerun alone three times
+it failed once (with a second parameter timing out beside it) and passed twice.
+The branch changes no file under `test/registered/unit/kernels` or
+`python/sglang/kernels`. It is recorded as load-sensitive, not as a regression.
+
+The two checks for `test_dfly_fp4_kernel_gpu.py` and
+`test_dfly_draft_graph_gpu.py` ran nothing: those files were never written.
 
 ## Red receipts
 
