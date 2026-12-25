@@ -127,6 +127,50 @@ The set depends on the traffic it is chosen from. A top-32 set chosen from the
 16 finance sessions covers 0.59 (layer 0), 0.40 (layer 1) and 0.96 (layer 2) of
 the picks on the three acceptance prompts.
 
+## EXL3 conversion spike, 2026-12-25
+
+Question: can exllamav3's quantiser convert one draft expert matrix at a time,
+without a DFly2 architecture in its converter, into tensors this repo's EXL3
+loaders read?
+
+- The quantiser is a private build on divix01:
+  `/data/models/slang/nvfp4-work/dfly-exl3/exllamav3`, a local clone of
+  `/data/models/exllamav3` at `d3739fd` (v1.5.3) with its extension built for
+  the serving environment (`CUDA_HOME=/usr/local/cuda
+  /data/models/slang/.venv-upstream/bin/python setup.py build_ext --inplace`).
+  The shared checkout's extension does not import under either serving
+  environment (undefined torch symbols) and was left as it is. Import it with
+  that directory on `PYTHONPATH`; it is not installed into any environment.
+- One call per matrix:
+  `quantize_exl3(weight, H_data, quant_args, return_weight_q)` with `weight`
+  float32 `(in_features, out_features)` on the GPU, `H_data = {"H": x^T x,
+  "first_key", "count": rows, "finalized": False, "num_total", "inf_nan":
+  zeros(2, long), "device"}` and `quant_args = {"seed", "K": 4, "devices": [0],
+  "device_ratios": None, "apply_out_scales": True, "mul1": True}`. It returns
+  the decoded weight, the proxy error and the tensors `suh`, `svh`, `trellis`,
+  `mul1`.
+- Layer 0, expert 0 of the released drafter, stand-in activations (random
+  rows with a decaying spectrum; `exl3_quant_spike.py` beside the build, output
+  `spike-2.json`):
+
+| Matrix | Rows | Proxy error | Weight error | Output error | Seconds |
+|---|---|---|---|---|---|
+| w1 | 512 / 20,000 | 0.0007 / 0.0042 | 8.0% / 6.8% | 2.5% / 6.4% | 0.5 |
+| w3 | 512 / 20,000 | 0.0007 / 0.0042 | 8.0% / 6.9% | 2.5% / 6.4% | 0.5 |
+| w2 | 512 / 20,000 | 0.0014 / 0.0043 | 8.6% / 6.8% | 3.6% / 6.6% | 0.3 |
+
+- For all three matrices the output tensors have the shapes and types of a
+  DSPARK draft expert in the served checkpoint (`mtp.0.ffn.experts.0.*`):
+  `suh` and `svh` float16 of the input and output width, `trellis` int16
+  `[320, 144, 64]` (w1, w3) and `[144, 320, 64]` (w2), and the same `mul1`
+  value. 1,152 matrices at this rate take about ten minutes.
+- The errors are relative Frobenius norms against the decoded FP4 weight, on
+  stand-in data: they say the route works, not what the conversion costs.
+- A trap: the released checkpoint stores expert weights as `I8` and scales as
+  `F8_E8M0`. Read both as raw bytes (as `dfly_loader` does); a typed read of the
+  scales decodes every weight to zero, and the quantiser then fails in its
+  scale refit with "the input matrix is singular".
+
 ## Blockers
 
 - No hx check receipt id is linked. hx's final gate for F220 did not finish:
