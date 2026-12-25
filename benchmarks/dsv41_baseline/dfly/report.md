@@ -7,6 +7,16 @@ admitted. Recommendation: do not replace DSPARK with DFly2 on this target.
 Production is not authorized to change, and neither is moving draft experts
 into the expert engine's tiers.
 
+**Follow-up, 2026-12-25 (F222, an exploration the owner reopened).** The draft
+experts were converted to EXL3 at 4 bpw and served through DSPARK's draft
+machinery. On 224 held-out turns of coding-heavy traffic at production
+sampling: FP4 experts 2.62 tokens per verify, EXL3 experts all on the GPU
+2.60, EXL3 with a GPU resident set and CPU experts 2.59, DSPARK 3.19. The
+conversion and the resident set cost no measurable accept length and let the
+drafter launch at production's victim lanes with 846 hot-cache slots (DSPARK
+978); the gap to DSPARK is the drafter's own. The recommendation above
+stands. See "EXL3 draft experts: capture and conversion".
+
 ## Served measurement, 2026-12-24
 
 Both arms ran on divix01 at commit `c88bba9aeb`, from
@@ -230,6 +240,100 @@ the FP4 expert for `w2`) and quantises the three matrices at 4 bpw.
 - `build_exl3_expert_layout` reads the directory: 3 layers, 128 experts,
   17,739,276 bytes an expert, the tensor shapes of a DSPARK draft expert.
   The per-expert numbers are in `converted-1/conversion-report.json`.
+
+### Accept length on the dev histories
+
+Each arm was served from `wt-dfly2-serve` and measured with
+`corpus_replay.py --splits dev` (224 turns of 63 histories, 768,571 prompt
+tokens, temperature 0.6 / top-p 0.95, 128 new tokens, one request at a time).
+Run directories and records are under
+`/data/models/slang/nvfp4-work/dfly-ab/20261225/`. Every arm: client exit 0, no
+traceback, KV pool 409,600 tokens; both DFLY arms logged their draft graph as
+captured.
+
+| | FP4 experts (`dev-fp4-1`) | EXL3 experts, all on the GPU (`dev-exl3-1`) | DSPARK (`dev-dspark-1`) |
+|---|---|---|---|
+| Launch (`arm.py`) | `DFLY --hot-gpu-mb 6144 --victim-lanes 4` | the same, `--expert-path .../converted-1` | `DSPARK` |
+| Commit | `77d97092f2` | `77d97092f2` | `77d97092f2` |
+| Drafter weights on the GPU (server log) | 8.24 GB | 7.86 GB | |
+| Hot cache after calibration | 469 slots | 524 slots | 978 slots |
+| Accept length, all 224 turns | 2.62 (20,027 / 7,656) | **2.60** (20,468 / 7,870) | 3.19 (20,425 / 6,413) |
+| Accept length, tools + code + repo + long (164 turns) | 2.79 | 2.79 | 3.16 |
+| Accept length, math + science + research_qa (60 turns) | 2.32 | 2.27 | 3.24 |
+| Sum of request seconds | 3,539 | 3,513 | 2,733 |
+
+By domain (FP4 / EXL3 / DSPARK): tools 2.52 / 2.60 / 3.17, long 2.95 / 2.84 /
+3.07, code 2.39 / 2.52 / 2.54, repo 3.32 / 3.32 / 3.63, math 2.64 / 2.57 /
+2.60, science 2.35 / 2.48 / 2.39, research_qa 2.24 / 2.15 / 3.89.
+
+- **The conversion costs no measurable accept length.** The EXL3 arm commits
+  99.4% of the FP4 arm's tokens per verify (2.601 against 2.616); the owner's
+  floor was 80% (2.09). The per-domain differences go both ways and are the
+  size of the sampling noise between two runs of the same arm.
+- **DFly2 stays behind DSPARK on this traffic**: 82% of its accept length over
+  all turns, 88% on the four coding domains, and 58% on `research_qa`.
+- The dev split holds three domains the calibration splits do not (math,
+  science, research_qa), so 60 of the 224 turns are out of the calibration
+  set's domains. The EXL3 arm loses 2% to FP4 there and nothing on the rest.
+- Request seconds include prefill and each arm's own hot-cache size; they are
+  not a timed A/B. A CPU analysis job of this work overlapped the first minutes of
+  `dev-fp4-1` (until about 05:44), which may have slowed its early requests.
+- All-GPU EXL3 experts barely shrink the drafter, so both DFLY arms still ran
+  with 4 victim lanes and a 6,144 MiB hot cache, which is not production's
+  recipe.
+
+### Resident set on the GPU, the other experts on the CPU
+
+The resident set keeps, in each layer, the fewest experts that get 0.93 of the
+capture's routed picks (the share DSPARK's production set reached):
+`resident_set.py .../inputs-1 .../dfly-exl3/resident-093.json --gpu-share
+0.93` gives 53 / 78 / 16 experts (147 of 384, 0.931 of all picks), so 75 / 50
+/ 112 run on DSPARK's draft CPU engine. The shares are in-sample; no dev
+routes were recorded to score the set held out.
+
+| Run | Launch (`arm.py`, at `7711e8fb96`) | Outcome |
+|---|---|---|
+| `dev-tiered-1` | `DFLY --expert-path .../converted-1 --draft-resident-path .../resident-093.json` | refused before serving: "Loaded weights leave no GPU memory for the KV cache under --mem-fraction-static=0.8623" (minimum viable 0.8678). The drafter holds 3.94 GB against DSPARK's 2.25 GB, beside production's 12,623 MiB hot cache |
+| `dev-tiered-2` | the same with `--hot-gpu-mb 10752` | healthy; replayed the dev split, client exit 0, no traceback |
+
+`dev-tiered-2` ran production's 8 victim lanes
+(`SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES=8`) and its draft CPU
+experts setting; the hot-cache size is the one departure from production's
+recipe.
+
+| | `dev-tiered-2` | For comparison |
+|---|---|---|
+| KV pool | 409,600 tokens | the pin, held |
+| Drafter weights on the GPU | 3.94 GB | FP4 8.24, EXL3 all on the GPU 7.86, DSPARK 2.25 |
+| Hot cache after calibration | 846 slots (873 before) | FP4 469, EXL3 all on the GPU 524, DSPARK 978 |
+| Draft graph | captured, CPU experts on | |
+| Accept length, all 224 turns | **2.59** (20,249 / 7,810) | FP4 2.62, EXL3 all on the GPU 2.60, DSPARK 3.19 |
+| Accept length, four coding domains | 2.74 | 2.79, 2.79, 3.16 |
+| Accept length, math + science + research_qa | 2.32 | 2.32, 2.27, 3.24 |
+| Sum of request seconds | 3,261 | 3,539, 3,513, 2,733 |
+
+By domain: tools 2.58, long 2.82, code 2.41, repo 3.15, math 2.60, science
+2.72, research_qa 2.17.
+
+- The tiered drafter keeps the accept length: 99.1% of the FP4 arm's, inside
+  the same sampling noise as the all-GPU EXL3 arm.
+- It fits at production's victim lanes with 86% of DSPARK's hot-cache slots,
+  where the FP4 drafter is refused and gets half.
+- Its request seconds are 7% below the all-GPU arms' and 19% above DSPARK's,
+  with the caveats above: no timed A/B has been run, and the CPU share's cost
+  per draft step was not measured.
+- The CPU share ran on the kernel with the SiLU fault recorded under "Shared
+  EXL3 CPU kernel" below. The drafter's recorded gates stay above -13, far
+  from the -88.7 that triggers it.
+
+### What this leaves
+
+DFly2's memory problem on this card is solved by the conversion and the
+resident set; its accept length is not. At production sampling on coding
+traffic it commits 2.6 to 2.8 tokens per verify against DSPARK's 3.2,
+whichever way its experts are stored. The owner's 80% floor compared the EXL3
+drafter with the FP4 one and is met (99%); against DSPARK the drafter itself
+reaches 82%.
 
 ## Blockers
 

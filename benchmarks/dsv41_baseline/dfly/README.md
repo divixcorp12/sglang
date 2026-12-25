@@ -96,6 +96,43 @@ $PY $DFLY/measure.py gsm8k --run-dir $OUT/dfly \
 There is no `-prod-dfly` timed arm. It is written only after the acceptance gate passes and the packed-expert kernel
 and draft-graph GPU parity receipts exist. If the gate fails, the work stops with that result.
 
+## EXL3 draft experts (F222)
+
+The drafter's routed experts can be converted to EXL3 and served through DSPARK's draft machinery, all on the GPU or
+split between a GPU resident set and CPU experts. Four steps, each from a worktree at the pushed commit:
+
+```bash
+CORPUS=/mnt/nvme4/nvfp4-work/razor1214/fit3m/data2
+X=/data/models/slang/nvfp4-work/dfly-exl3
+
+# 1. Record the draft layers' inputs on calibration traffic (the draft stays eager while recording).
+$PY $DFLY/arm.py DFLY --hot-gpu-mb 6144 --victim-lanes 4 --draft-inputs-dir $X/inputs --run-dir $OUT/capture
+CUDA_VISIBLE_DEVICES= taskset -c 18-21 $PY $DFLY/corpus_replay.py --corpus-dir $CORPUS --splits A,B,C \
+  --out $OUT/capture.records.jsonl
+# Stop the server.
+
+# 2. Convert (GPU, about ten minutes, no lock). --exllamav3-dir is a checkout whose extension is built for this
+#    environment; the out dir must not exist.
+taskset -c 0-27,56-83 $PY $DFLY/convert_experts.py --draft-dir /mnt/nvme0/dsv41-1214/dfly2-b6 \
+  --inputs-dir $X/inputs --out-dir $X/converted --exllamav3-dir $X/exllamav3
+
+# 3. Choose the experts that stay on the GPU (CPU only).
+CUDA_VISIBLE_DEVICES= $PY $DFLY/resident_set.py $X/inputs $X/resident.json --gpu-share 0.93
+
+# 4. Serve, and measure accept length on held-out turns.
+$PY $DFLY/arm.py DFLY --expert-path $X/converted --draft-resident-path $X/resident.json --hot-gpu-mb 10752 \
+  --run-dir $OUT/tiered
+CUDA_VISIBLE_DEVICES= taskset -c 18-21 $PY $DFLY/corpus_replay.py --corpus-dir $CORPUS --splits dev \
+  --out $OUT/tiered.records.jsonl
+```
+
+- `--expert-path` alone keeps every converted expert on the GPU; the drafter is then nearly as large as with FP4
+  experts, so keep `--hot-gpu-mb 6144 --victim-lanes 4`.
+- With `--draft-resident-path` the arm keeps production's victim lanes and draft CPU experts. Production's hot-cache
+  size is refused (the drafter is 3.94 GB, DSPARK's 2.25 GB); 10,752 MiB launches.
+- `corpus_replay.py` sends each assistant turn of a history as one request, appends one record a turn and skips the
+  turns already recorded, so a stopped replay resumes. It prints accept length pooled and by domain.
+
 ## Results
 
 | Proof | State |
@@ -104,5 +141,7 @@ and draft-graph GPU parity receipts exist. If the gate fails, the work stops wit
 | Accept length, greedy and sampled, and the gate | DFLY 3.52 / 3.13, DSPARK 3.58 / 3.49; gate failed |
 | gsm8k, 200 examples | not run: the gate failed first |
 | Timed A/B against `-prod` | not admitted |
+| EXL3 draft experts, accept length on 224 dev turns, sampled (2026-12-25) | FP4 2.62, EXL3 all on the GPU 2.60, EXL3 resident set + CPU experts 2.59, DSPARK 3.19 |
+| EXL3 resident set + CPU experts, launch at production's 8 victim lanes | healthy with `--hot-gpu-mb 10752` (846 hot-cache slots, KV pin held); refused at production's hot-cache size |
 
 [report.md](report.md) has the run directories, the per-prompt numbers and the failed bring-up attempts.
