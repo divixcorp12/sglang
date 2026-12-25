@@ -1,6 +1,9 @@
 """The DSpark draft's resident-set file: calibration from a routes probe, and a loader that refuses bad files."""
 
 import json
+import runpy
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +30,31 @@ def _routes():
 def test_top_n_takes_the_most_routed_ids_per_layer_ties_to_the_lower_id():
     # layer 0 counts: 5:3, 1:3, 2:3, 3:1, 6:1, 0:1; layer 1: 8:2, 9:2, 7:1, 4:1
     assert top_n_resident_set(_routes(), 2) == {0: [1, 2], 1: [8, 9]}
+
+
+def test_each_layer_can_keep_its_own_number_of_experts():
+    assert top_n_resident_set(_routes(), {0: 3, 1: 1}) == {0: [1, 2, 5], 1: [8]}
+
+
+@pytest.mark.parametrize("sizes", [{0: 2}, {0: 2, 1: 2, 2: 2}])
+def test_sizes_for_other_layers_than_the_routes_are_refused(sizes):
+    with pytest.raises(ValueError, match=r"layers \[0, 1\]"):
+        top_n_resident_set(_routes(), sizes)
+
+
+@pytest.mark.parametrize(
+    "sizes, n, stages", [("2", 2, {"0": [1, 2], "1": [8, 9]}), ("3,1", 3, {"0": [1, 2, 5], "1": [8]})]
+)
+def test_the_set_builder_takes_one_size_or_one_per_layer(sizes, n, stages, tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[4] / "analysis/dsv41-drive/dspark/draft_resident_set.py"
+    routes, out = tmp_path / "routes.jsonl", tmp_path / "resident.json"
+    routes.write_text("\n".join(_routes()))
+    monkeypatch.setattr(sys, "argv", [str(script), str(routes), sizes, str(out)])
+    runpy.run_path(str(script), run_name="__main__")
+    body = json.loads(out.read_text())
+    assert (body["version"], body["n"], body["stages"]) == (1, n, stages)
+    assert {str(layer): sorted(ids) for layer, ids in load_resident_set(str(out)).items()} == stages
+
 
 
 def test_a_written_file_loads_back_as_frozensets(tmp_path):
