@@ -840,6 +840,13 @@ class Envs:
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
 
     # ===================================================================
+    # DFly speculative decoding
+    # ===================================================================
+    # Append each draft MoE call's routed expert ids to this file as JSON lines ({"layer", "ids"}). Costs a device
+    # sync per draft layer; the lines are what cpu_experts/draft_resident.py ranks. "" is off.
+    SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH = EnvStr("")
+
+    # ===================================================================
     # DSpark speculative decoding
     # ===================================================================
     SGLANG_DSPARK_DEBUG_CONFIDENCE_PREFIX_SCHEDULER = EnvBool(False)

@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -25,6 +26,7 @@ from sglang.srt.speculative.dfly_components.dfly_context import (
 )
 from sglang.srt.speculative.dfly_components.dfly_loader import load_dfly_draft
 from sglang.srt.speculative.dfly_components.dfly_proposer import DFlyBlockProposer
+from sglang.srt.speculative.dfly_components.dfly_routes import record_draft_routes
 from sglang.srt.speculative.dfly_components.dfly_state import DFlyRequestState
 from sglang.srt.speculative.draft_worker_common import build_block_pos_offsets
 from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -97,6 +99,8 @@ class DFlyWorker(BaseSpecWorker):
         load_start = time.perf_counter()
         self._draft_model = load_dfly_draft(draft_path, self._spec, self.device)
         self._weight_load_time = time.perf_counter() - load_start
+        if routes_path := envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.get():
+            record_draft_routes(self._draft_model, routes_path)
         # Before the shared modules attach: the target accounts for those itself.
         # For the log only: the draft loads after the memory baseline is sampled,
         # so its bytes are not ``preloaded_weights_bytes``.
