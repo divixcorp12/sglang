@@ -6,6 +6,7 @@ Random valid EXL3 experts at the drafter's geometry; no checkpoint is read.
 
 import os
 import unittest
+from unittest import mock
 
 import torch
 
@@ -80,6 +81,20 @@ def dense_reference(experts, x, expert_ids, weights):
     return out, clamped
 
 
+def draft_cpu_settings():
+    """Production's EXL3 CPU kernel build, on production's CPU expert cores."""
+    cores = sorted(os.sched_getaffinity(0) & set(range(6, 16)))
+    return mock.patch.dict(
+        os.environ,
+        {
+            "SGLANG_EXL3_MOE_CPU_PIN": "0",
+            "SGLANG_EXL3_CPU_ACT_RESIDUAL": "1",
+            "SGLANG_EXL3_CPU_ACT_BLOCK": "128",
+            "SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_CORES": ",".join(map(str, cores)),
+        },
+    )
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and os.environ.get("SGLANG_EXL3_SRC"),
     "needs a GPU and SGLANG_EXL3_SRC",
@@ -145,6 +160,100 @@ class TestDFlyExl3Experts(CustomTestCase):
                         buffer.copy_(value)
                     graph.replay()
                     self.assertTrue(torch.equal(out, bank.apply(*fresh)))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and os.environ.get("SGLANG_EXL3_SRC"),
+    "needs a GPU and SGLANG_EXL3_SRC",
+)
+class TestDFlyTieredExperts(CustomTestCase):
+    """A resident set on the GPU and the other experts on a draft-only CPU engine."""
+
+    RESIDENT = (1, 5)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.slabs = stack_slabs(random_experts())
+        settings = draft_cpu_settings()
+        settings.start()
+        cls.addClassCleanup(settings.stop)
+
+    def setUp(self):
+        from sglang.srt.layers.moe.cpu_experts.draft import DraftCpuExpertsRegistry
+
+        self.registry = DraftCpuExpertsRegistry()
+        self.addCleanup(self.registry.close)
+
+    def bank(self, **tier):
+        from sglang.srt.speculative.dfly_components.dfly_exl3 import DFlyExl3Experts
+
+        return DFlyExl3Experts(
+            slabs=self.slabs,
+            top_k=TOP_K,
+            swiglu_limit=SWIGLU_LIMIT,
+            device=CUDA,
+            **tier,
+        )
+
+    def tiered(self, *, layer_id=0, resident_ids=RESIDENT):
+        return self.bank(
+            layer_id=layer_id, resident_ids=resident_ids, cpu_experts=self.registry
+        )
+
+    def jobs(self):
+        torch.cuda.synchronize()
+        return self.registry.runtime().stats()["jobs"]
+
+    def test_apply_matches_the_bank_with_every_expert_on_the_gpu(self):
+        all_gpu, tiered = self.bank(), self.tiered()
+        for num_tokens, scale in ((6, 0.05), (18, 0.05), (48, 0.05), (6, 1.0)):
+            with self.subTest(num_tokens=num_tokens, scale=scale):
+                inputs = random_inputs(num_tokens=num_tokens, seed=num_tokens, scale=scale)
+                before = self.jobs() if self.registry._runtime else 0
+                out = tiered.apply(*inputs)
+                jobs = self.jobs() - before
+                want = all_gpu.apply(*inputs).float()
+                error = ((out.float() - want).norm() / want.norm()).item()
+                print(
+                    f"dfly_tiered_experts tokens={num_tokens} scale={scale} cpu_jobs={jobs}:"
+                    f" relative error {error:.3e}, tolerance {TOLERANCE:.1e}"
+                )
+                self.assertLessEqual(error, TOLERANCE)
+                # One CPU job for each fused call of at most 16 tokens.
+                self.assertEqual(jobs, -(-num_tokens // 16))
+
+    def test_the_cpu_is_idle_when_every_routed_expert_is_resident(self):
+        bank = self.tiered(resident_ids=range(NUM_EXPERTS))
+        bank.apply(*random_inputs(num_tokens=6, seed=1))
+        self.assertEqual(self.jobs(), 0)
+
+    def test_captured_layers_replay_new_inputs(self):
+        """Two layers in one graph, as in the draft block, and a graph for each batch size."""
+        layers = [self.tiered(), self.tiered(layer_id=1, resident_ids=(0, 2, 7))]
+
+        def block(x, expert_ids, weights):
+            for layer in layers:
+                x = x + layer.apply(x, expert_ids, weights)
+            return x
+
+        captured = {}
+        for num_tokens in (6, 48):
+            static = random_inputs(num_tokens=num_tokens, seed=10)
+            block(*static)  # the warm-up starts the CPU engine
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = block(*static)
+            captured[num_tokens] = graph, static, out
+        for seed in (11, 12, 13):
+            for num_tokens, (graph, static, out) in captured.items():
+                with self.subTest(seed=seed, num_tokens=num_tokens):
+                    fresh = random_inputs(num_tokens=num_tokens, seed=seed)
+                    for buffer, value in zip(static, fresh):
+                        buffer.copy_(value)
+                    before = self.jobs()
+                    graph.replay()
+                    self.assertGreater(self.jobs(), before)
+                    self.assertTrue(torch.equal(out, block(*fresh)))
 
 
 if __name__ == "__main__":

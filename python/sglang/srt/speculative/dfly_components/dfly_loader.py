@@ -9,7 +9,10 @@ import numpy as np
 import torch
 from torch import nn
 
+from sglang.srt.layers.moe.cpu_experts import draft
+from sglang.srt.layers.moe.cpu_experts.draft_resident import resident_for
 from sglang.srt.layers.moe.exl3_expert_layout import read_safetensors_header
+from sglang.srt.layers.moe.expert_engine.config import stream_config
 from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
 from sglang.srt.speculative.dfly_components.dfly_exl3 import (
     DFlyExl3Experts,
@@ -118,6 +121,7 @@ def load_dfly_draft(
 
     ``expert_path`` names a directory of the routed experts converted to EXL3
     (``dfly_expert_dir.py``): they replace the checkpoint's, which are skipped.
+    With draft CPU experts on, only the resident set of each layer goes to ``device``.
     """
     _check_loadable(spec)
     if expert_path is not None:
@@ -155,12 +159,22 @@ def load_dfly_draft(
 def _attach_exl3_experts(
     model: DFlyDraftModel, *, path: str, spec: DFlySpec, device: torch.device
 ) -> None:
+    config = stream_config().draft
     for index, layer in enumerate(model.layers):
+        tier = {}
+        if config.cpu_experts:
+            tier = {
+                "resident_ids": resident_for(index, config=config),
+                "cpu_experts": draft.DRAFT_CPU_EXPERTS,
+            }
+        slab_device = torch.device("cpu") if config.cpu_experts else device
         experts = DFlyExl3Experts(
-            slabs=load_expert_slabs(path, spec, index, device),
+            slabs=load_expert_slabs(path, spec, index, slab_device),
             top_k=spec.num_experts_per_tok,
             swiglu_limit=spec.swiglu_limit,
             device=device,
+            layer_id=index,
+            **tier,
         )
         layer.ffn.routed_experts = experts
         # The model's buffers account for the experts' GPU memory.

@@ -58,6 +58,7 @@ class FakeDraft(nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.layers: list = []
         self.shared: tuple = ()
         self.seen = {}
 
@@ -428,6 +429,25 @@ class TestDraftGraphs(WorkerTestCase):
             self.worker.init_cuda_graphs()
 
         self.proposer.capture_graphs.assert_not_called()
+
+    def test_exl3_experts_are_prepared_at_startup_even_for_an_eager_draft(self):
+        # Their host engine takes long to start: a first request must not pay for it.
+        self.server_args.speculative_dfly_expert_path = "/converted"
+        experts = mock.Mock()
+        self.draft.layers = [SimpleNamespace(ffn=SimpleNamespace(routed_experts=experts))]
+        for recording in ("", os.path.join(self.server_args.speculative_draft_model_path, "r")):
+            with (
+                self.subTest(recording=bool(recording)),
+                envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.override(recording),
+            ):
+                experts.reset_mock()
+                worker = self.build_worker()
+                worker.device = torch.device("cuda")
+                worker._proposer = self.proposer
+                experts.prepare.assert_not_called()
+                worker.init_cuda_graphs()
+                experts.prepare.assert_called_once_with()
+
 
     def test_the_draft_stays_eager_while_its_inputs_are_recorded(self):
         with envs.SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR.override("inputs"):
