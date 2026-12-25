@@ -352,11 +352,22 @@ figures.
 | 0.4 | -154.9 | 122 | 0.0030 | 0.0774 | 0.0076 |
 | 1.0 | -387.2 | 2,964 | 0.0038 | **0.3586** | 0.0163 |
 
-**The drafter's own inputs stay far from it.** On 20,000 rows drawn from each
-layer of `/data/models/slang/nvfp4-work/dfly-exl3/inputs-1` (60,000 expert calls
-and 138 million gates a layer), the lowest gates were -10.4, -10.4 and -13.0.
-These used the FP4 weights, not the converted EXL3 ones, and a sample of the
-130,356 recorded rows.
+**The drafter's own inputs stay far from it.** Lowest gate on 20,000 of the
+130,356 rows recorded for each layer in
+`/data/models/slang/nvfp4-work/dfly-exl3/inputs-1` (60,000 expert calls and 138
+million gates a layer), with the FP4 weights and with `converted-1`, which the
+tiered arm runs:
+
+| Layer | Experts the sample reached | FP4 | Converted EXL3 | Largest change of one gate |
+|---|---|---|---|---|
+| 0 | 121 | -10.36 | -10.39 | 0.19 |
+| 1 | 125 | -10.36 | -10.33 | 0.17 |
+| 2 | 98 | -13.00 | -13.00 | 0.26 |
+
+No gate was below -88.72. These are exact fp32 products on the CPU, without the
+kernel's int8 activations. The EXL3 weights were decoded by a separate torch
+script; its weight error against FP4 agrees with `conversion-report.json` within
+3e-4 for every expert used. Experts the sample did not reach were not checked.
 
 `test_apply_matches_the_all_gpu_bank_when_gates_overflow_exp` in
 `test/manual/dsv41/test_dfly_exl3_experts_gpu.py` is an expected failure for this
