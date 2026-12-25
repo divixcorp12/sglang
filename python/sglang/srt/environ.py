@@ -846,6 +846,10 @@ class Envs:
     # sync per draft layer and keeps the draft eager (no draft graph); the lines are what
     # cpu_experts/draft_resident.py ranks. "" is off.
     SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH = EnvStr("")
+    # Append each draft MoE call's input rows (bf16) and routed expert ids (int16) to per-layer files in this
+    # directory, for calibrating a conversion of the draft experts (dfly_routes.read_draft_inputs). About 10 KB a
+    # row; same cost and eager draft as the routes record. "" is off.
+    SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR = EnvStr("")
 
     # ===================================================================
     # DSpark speculative decoding

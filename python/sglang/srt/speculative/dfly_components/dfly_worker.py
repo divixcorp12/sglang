@@ -28,7 +28,10 @@ from sglang.srt.speculative.dfly_components.dfly_context import (
 )
 from sglang.srt.speculative.dfly_components.dfly_loader import load_dfly_draft
 from sglang.srt.speculative.dfly_components.dfly_proposer import DFlyBlockProposer
-from sglang.srt.speculative.dfly_components.dfly_routes import record_draft_routes
+from sglang.srt.speculative.dfly_components.dfly_routes import (
+    record_draft_inputs,
+    record_draft_routes,
+)
 from sglang.srt.speculative.dfly_components.dfly_state import DFlyRequestState
 from sglang.srt.speculative.draft_worker_common import build_block_pos_offsets
 from sglang.srt.speculative.dspark_components.dspark_draft import (
@@ -105,6 +108,8 @@ class DFlyWorker(BaseSpecWorker):
         self._weight_load_time = time.perf_counter() - load_start
         if routes_path := envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.get():
             record_draft_routes(self._draft_model, routes_path)
+        if inputs_dir := envs.SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR.get():
+            record_draft_inputs(self._draft_model, inputs_dir)
         # Before the shared modules attach: the target accounts for those itself.
         # For the log only: the draft loads after the memory baseline is sampled,
         # so its bytes are not ``preloaded_weights_bytes``.
@@ -247,6 +252,8 @@ class DFlyWorker(BaseSpecWorker):
             eager_reason = "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH is set"
         elif envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.get():
             eager_reason = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH records the routes on the host"
+        elif envs.SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR.get():
+            eager_reason = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR records the inputs on the host"
         elif available_gb < 1.0:
             eager_reason = f"only {available_gb:.2f} GB of GPU memory is available"
         else:
