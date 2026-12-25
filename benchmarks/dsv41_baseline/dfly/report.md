@@ -81,6 +81,52 @@ Records: [evidence manifest](evidence-manifest.json),
 [capability sites](capability-sites.json),
 [regression selection](regression-selection.json).
 
+## Routing skew of the draft's experts, 2026-12-24
+
+Question: would a static per-layer set of draft experts on the GPU, with the
+rest computed on the CPU as DSPARK's draft does (`DSV41_REFERENCE.md` §33.4),
+cover enough of DFly2's routing?
+
+Run `routes-dfly-1` at `7469360f48`: `arm.py DFLY --hot-gpu-mb 6144
+--victim-lanes 4 --draft-routes-path <run>/routes.jsonl`, then 19 prompts one
+at a time at temperature 0.6 / top-p 0.95, 256 tokens each: the three
+acceptance prompts, 8 `convfinqa` validation sessions and 8 `financebench`
+holdout sessions. 1,457 draft steps, 26,226 routed picks a layer; warm-up
+steps dropped. The client and the analysis are kept beside the run
+(`routes_probe_client.py`, `routes_skew.py`). "Held out" picks the set on 18
+prompts and scores the 19th, pooled. DSPARK's row is its 2026-10-02 probe
+(352 steps, in-sample only).
+
+Share of routed picks inside a top-N set:
+
+| Layer | Distinct experts used | Top-16 | Top-32 | Top-32 held out | Top-48 | Top-64 |
+|---|---|---|---|---|---|---|
+| DFLY 0 | 110 | 0.734 | 0.887 | 0.858 | 0.952 | 0.982 |
+| DFLY 1 | 117 | 0.583 | 0.765 | 0.727 | 0.872 | 0.944 |
+| DFLY 2 | 76 | 0.953 | 0.987 | 0.980 | 0.997 | 0.999 |
+| DSPARK 0 | 98 | 0.615 | 0.828 | | 0.924 | 0.973 |
+| DSPARK 1 | 60 | 0.839 | 0.961 | | 0.996 | 1.000 |
+| DSPARK 2 | 40 | 0.964 | 0.998 | | 1.000 | 1.000 |
+
+CPU work a draft step would need, priced at the DSPARK probe's 0.518 ms per
+weight pass (in-sample sets; a prediction, not a measurement):
+
+| Resident experts per layer | Picks on the GPU | CPU ms per step, mean / p90 |
+|---|---|---|
+| DSPARK 32 / 32 / 32 | 0.929 | 1.45 / 2.59 |
+| DFLY 32 / 32 / 32 | 0.880 | 2.50 / 5.18 |
+| DFLY 32 / 48 / 16 | 0.904 | 2.08 / 4.66 |
+| DFLY 48 / 48 / 16 | 0.926 | 1.59 / 3.63 |
+| DFLY 48 / 64 / 16 | 0.950 | 1.12 / 2.59 |
+
+DFly2's routing is skewed enough for a resident set, less so than DSPARK's:
+layer 2 is concentrated, layer 1 is flat. An uneven 48 / 48 / 16 split (112
+experts, 16 more than DSPARK keeps) matches DSPARK's share on the GPU.
+
+The set depends on the traffic it is chosen from. A top-32 set chosen from the
+16 finance sessions covers 0.59 (layer 0), 0.40 (layer 1) and 0.96 (layer 2) of
+the picks on the three acceptance prompts.
+
 ## Blockers
 
 - No hx check receipt id is linked. hx's final gate for F220 did not finish:
