@@ -20,6 +20,7 @@ from safetensors import safe_open
 
 import sglang
 from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
+from sglang.srt.speculative.dfly_components.dfly_exl3 import DFlyExl3Experts
 from sglang.srt.speculative.dfly_components.dfly_graph import (
     DFlyDraftGraphs,
     DFlyDraftInputs,
@@ -34,6 +35,9 @@ CHECKPOINT = Path("/mnt/nvme0/dsv41-1214/dfly2-b6")
 # Anchors (committed lengths) of a long context and of one shorter than the window.
 ANCHORS = (700, 5)
 BONUS_TOKENS = (1000, 2000)
+
+# DSpark's draft experts under DFly's names: the real geometry, the wrong weights.
+STANDIN_EXPERTS = Path("/data/models/slang/nvfp4-work/dfly-exl3/standin-mtp")
 
 
 def _recipe():
@@ -124,6 +128,8 @@ def _emit(name: str, record: dict) -> None:
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestDFlyRealDraftStep(CustomTestCase):
+    expert_path = None
+
     @classmethod
     def setUpClass(cls):
         from sglang.test.layer_ut_utils import init_single_process_dist
@@ -150,7 +156,12 @@ class TestDFlyRealDraftStep(CustomTestCase):
             json.loads((CHECKPOINT / "config.json").read_text())
         )
         cls.embed_tokens, cls.lm_head = _load_shared_modules(target)
-        cls.model = load_dfly_draft(str(CHECKPOINT), cls.spec, torch.device("cuda"))
+        cls.model = load_dfly_draft(
+            str(CHECKPOINT),
+            cls.spec,
+            torch.device("cuda"),
+            expert_path=cls.expert_path,
+        )
         cls.model.attach_shared_modules(cls.embed_tokens, cls.lm_head)
 
     @classmethod
@@ -261,6 +272,31 @@ class TestDFlyRealDraftStep(CustomTestCase):
                 want_tokens, want_logits = proposer._draft_block(inputs)
                 self.assertEqual(tokens.tolist(), want_tokens.tolist())
                 self.assertTrue(torch.equal(logits, want_logits))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and STANDIN_EXPERTS.is_dir(),
+    "needs a GPU and the stand-in expert directory",
+)
+class TestDFlyRealDraftStepExl3Experts(TestDFlyRealDraftStep):
+    """The same step and replay with every routed expert from an EXL3 directory."""
+
+    expert_path = str(STANDIN_EXPERTS)
+
+    def test_every_expert_is_on_the_gpu_and_counted(self):
+        spec = self.spec
+        experts = [layer.ffn.routed_experts for layer in self.model.layers]
+        self.assertTrue(all(isinstance(e, DFlyExl3Experts) for e in experts))
+        held = [t for e in experts for t in e.moe.tensors.values()]
+        self.assertTrue(all(tensor.is_cuda for tensor in held))
+        # 4 bits a weight, three matrices an expert, plus the fp16 scale vectors.
+        weights = 3 * spec.hidden_size * spec.moe_intermediate_size // 2
+        vectors = 3 * 2 * (spec.hidden_size + spec.moe_intermediate_size)
+        want = spec.num_layers * spec.num_experts * (weights + vectors)
+        self.assertEqual(sum(t.numel() * t.element_size() for t in held), want)
+        counted = {buffer.data_ptr() for buffer in self.model.buffers()}
+        self.assertTrue(all(tensor.data_ptr() in counted for tensor in held))
+
 
 
 if __name__ == "__main__":

@@ -238,7 +238,10 @@ class WorkerTestCase(CustomTestCase):
         self.addCleanup(directory.cleanup)
         with open(os.path.join(directory.name, "config.json"), "w") as config:
             json.dump({}, config)
-        self.server_args = SimpleNamespace(speculative_draft_model_path=directory.name)
+        self.server_args = SimpleNamespace(
+            speculative_draft_model_path=directory.name,
+            speculative_dfly_expert_path=None,
+        )
         # A launched process has its rank written; a unit test has to state it.
         rank = get_parallel().override(tp_rank=0)
         rank.__enter__()
@@ -323,6 +326,17 @@ class TestInit(WorkerTestCase):
         worker = self.build_worker()
 
         self.assertEqual(worker.preloaded_weights_bytes, 0)
+
+    def test_the_draft_loads_the_launchs_expert_directory(self):
+        for path, source in ((None, "FP4"), ("/converted", "EXL3 from /converted")):
+            with self.subTest(path=path):
+                self.server_args.speculative_dfly_expert_path = path
+                with self.assertLogs(dfly_worker.logger, "INFO") as logs:
+                    self.build_worker()
+                self.assertEqual(self.load.call_args.kwargs, {"expert_path": path})
+                (line,) = [m for m in logs.output if "Initialized DFLY draft" in m]
+                self.assertIn(f"experts={source}", line)
+
 
     def test_there_is_no_draft_runner_pool_or_attention_backend(self):
         worker = self.build_worker()

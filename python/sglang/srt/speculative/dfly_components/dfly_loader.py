@@ -11,6 +11,11 @@ from torch import nn
 
 from sglang.srt.layers.moe.exl3_expert_layout import read_safetensors_header
 from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
+from sglang.srt.speculative.dfly_components.dfly_exl3 import (
+    DFlyExl3Experts,
+    check_expert_dir,
+    load_expert_slabs,
+)
 from sglang.srt.speculative.dfly_components.dfly_fp4 import DFlyExpertBank
 from sglang.srt.speculative.dfly_components.dfly_model import (
     DFlyAttentionShape,
@@ -95,7 +100,12 @@ class _BufferedExperts(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def load_dfly_draft(
-    path: str, spec: DFlySpec, device: torch.device, *, packed_kernel: bool = True
+    path: str,
+    spec: DFlySpec,
+    device: torch.device,
+    *,
+    packed_kernel: bool = True,
+    expert_path: Optional[str] = None,
 ) -> DFlyDraftModel:
     """Load the draft model from the safetensors shards under ``path``.
 
@@ -105,15 +115,30 @@ def load_dfly_draft(
 
     ``packed_kernel=False`` keeps the experts on the eager torch reference, which
     also keeps the draft block out of CUDA graphs.
+
+    ``expert_path`` names a directory of the routed experts converted to EXL3
+    (``dfly_expert_dir.py``): they replace the checkpoint's, which are skipped.
     """
     _check_loadable(spec)
+    if expert_path is not None:
+        check_expert_dir(expert_path, spec)
     model = _build_empty_model(spec, packed_kernel=packed_kernel)
     expected = _expected_tensors(spec, model)
+    if expert_path is not None:
+        for name, want in expected.items():
+            if want.index is not None:
+                expected[name] = msgspec.structs.replace(
+                    want, destination=None, index=None
+                )
+        for layer in model.layers:
+            delattr(layer.ffn, _EXPERT_BUFFERS)
     sources = _read_sources(path)
     _reconcile(expected=expected, sources=sources)
 
     state = _load_state(model=model, expected=expected, sources=sources, device=device)
     model.load_state_dict(state, strict=True, assign=True)
+    if expert_path is not None:
+        _attach_exl3_experts(model, path=expert_path, spec=spec, device=device)
     model.requires_grad_(False)
     model.load_ledger = tuple(
         DFlyTensorEntry(
@@ -125,6 +150,24 @@ def load_dfly_draft(
         for name in sources
     )
     return model.eval()
+
+
+def _attach_exl3_experts(
+    model: DFlyDraftModel, *, path: str, spec: DFlySpec, device: torch.device
+) -> None:
+    for index, layer in enumerate(model.layers):
+        experts = DFlyExl3Experts(
+            slabs=load_expert_slabs(path, spec, index, device),
+            top_k=spec.num_experts_per_tok,
+            swiglu_limit=spec.swiglu_limit,
+            device=device,
+        )
+        layer.ffn.routed_experts = experts
+        # The model's buffers account for the experts' GPU memory.
+        held = nn.Module()
+        for name, slab in experts.moe.tensors.items():
+            held.register_buffer(name, slab, persistent=False)
+        layer.ffn.add_module(_EXPERT_BUFFERS, held)
 
 
 def _check_loadable(spec: DFlySpec) -> None:

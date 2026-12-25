@@ -160,6 +160,15 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
+    if (
+        cfg.speculative_dfly_expert_path is not None
+        and cfg.speculative_algorithm != "DFLY"
+    ):
+        raise ValueError(
+            "--speculative-dfly-expert-path only applies to --speculative-algorithm "
+            f"DFLY, got {cfg.speculative_algorithm}."
+        )
+
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.
     if (
@@ -918,6 +927,11 @@ def _check_dfly_drafter(server_args: ServerArgs) -> int:
             f"DFLY cannot read --speculative-draft-model-path config {config_path}: {error}"
         ) from error
     check_against_target(spec, target.hf_text_config)
+    expert_path = resolving_view(server_args).speculative_dfly_expert_path
+    if expert_path is not None:
+        from sglang.srt.speculative.dfly_components.dfly_exl3 import check_expert_dir
+
+        check_expert_dir(expert_path, spec)
     return spec.block_size
 
 

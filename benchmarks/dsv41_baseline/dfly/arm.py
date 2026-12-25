@@ -61,6 +61,7 @@ def dfly_recipe(
     victim_lanes: str | None = None,
     draft_routes_path: str | None = None,
     draft_inputs_dir: str | None = None,
+    expert_path: str | None = None,
 ) -> Recipe:
     """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed."""
     argv = _without_speculative(_private_argv(port=port))
@@ -76,11 +77,10 @@ def dfly_recipe(
         env[DRAFT_ROUTES_ENV] = draft_routes_path
     if draft_inputs_dir is not None:
         env[DRAFT_INPUTS_ENV] = draft_inputs_dir
-    return Recipe(
-        algorithm="DFLY",
-        env=env,
-        argv=(*argv, "--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT),
-    )
+    draft_flags = ["--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT]
+    if expert_path is not None:
+        draft_flags += ["--speculative-dfly-expert-path", expert_path]
+    return Recipe(algorithm="DFLY", env=env, argv=(*argv, *draft_flags))
 
 
 def dspark_recipe(*, port: int = PORT) -> Recipe:
@@ -162,6 +162,7 @@ def main() -> int:
     parser.add_argument(
         "--draft-inputs-dir", help="DFLY only; append the draft layers' input rows and expert ids to files here"
     )
+    parser.add_argument("--expert-path", help="DFLY only; directory of the draft experts converted to EXL3")
     args = parser.parse_args()
     if args.algorithm == "DFLY":
         recipe = dfly_recipe(
@@ -170,6 +171,7 @@ def main() -> int:
             victim_lanes=args.victim_lanes,
             draft_routes_path=args.draft_routes_path,
             draft_inputs_dir=args.draft_inputs_dir,
+            expert_path=args.expert_path,
         )
     else:
         recipe = dspark_recipe(port=args.port)

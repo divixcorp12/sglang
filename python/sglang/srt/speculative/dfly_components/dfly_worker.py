@@ -104,7 +104,10 @@ class DFlyWorker(BaseSpecWorker):
         )
 
         load_start = time.perf_counter()
-        self._draft_model = load_dfly_draft(draft_path, self._spec, self.device)
+        expert_path = server_args.speculative_dfly_expert_path
+        self._draft_model = load_dfly_draft(
+            draft_path, self._spec, self.device, expert_path=expert_path
+        )
         self._weight_load_time = time.perf_counter() - load_start
         if routes_path := envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.get():
             record_draft_routes(self._draft_model, routes_path)
@@ -155,9 +158,10 @@ class DFlyWorker(BaseSpecWorker):
         self._proposer = None
         self._attach_capture()
         logger.info(
-            "Initialized DFLY draft: block_size=%d, paired_layers=%s, weights=%.2f GB",
+            "Initialized DFLY draft: block_size=%d, paired_layers=%s, experts=%s, weights=%.2f GB",
             verify_width,
             self._spec.target_kv_layers,
+            "FP4" if expert_path is None else f"EXL3 from {expert_path}",
             draft_weight_bytes / (1 << 30),
         )
 
