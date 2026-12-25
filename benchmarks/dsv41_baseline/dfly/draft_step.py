@@ -108,12 +108,15 @@ class Bench:
     def make_steps(self, *, bs: int, count: int, routing: str) -> list:
         generator = torch.Generator(device="cuda").manual_seed(bs)
 
-        def biases():
+        def order(num_experts):
             if routing == "router":
-                return self.gate_biases
-            return [1000 * torch.rand(b.shape, generator=generator, device="cuda") for b in self.gate_biases]
+                return torch.arange(num_experts, device="cuda")
+            return torch.randperm(num_experts, generator=generator, device="cuda")
 
-        return [Step(inputs, biases()) for inputs in make_inputs(spec=self.spec, bs=bs, steps=count)]
+        return [
+            Step(inputs, [order(len(bias)) for _, bias in self.gates])
+            for inputs in make_inputs(spec=self.spec, bs=bs, steps=count)
+        ]
 
     def stage(self, step: Step) -> None:
         """In place, so a captured graph routes with it too."""
