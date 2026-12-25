@@ -10,6 +10,12 @@ import unittest
 import torch
 
 from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
+from sglang.srt.speculative.dfly_components.dfly_expert_dir import (
+    DFlyExpertDirSpec,
+    expert_tensor_name,
+    write_expert_dir_spec,
+    write_expert_layer,
+)
 from sglang.srt.speculative.dfly_components.dfly_loader import load_dfly_draft
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -318,6 +324,112 @@ class TestDFlyLoaderExperts(CustomTestCase):
                 for layer in model.layers:
                     self.assertIs(layer.ffn.routed_experts.packed_kernel, expected)
                 self.assertFalse(model.can_capture(bs=1), "on the CPU")
+
+
+EXL3_BITS = 4
+
+
+def _write_expert_dir(path, *, num_layers=3, num_experts=4, hidden=64, bits=EXL3_BITS):
+    """A converted directory at SPEC's geometry; returns its tensors by name."""
+    generator = torch.Generator().manual_seed(1)
+    inter, written = SPEC.moe_intermediate_size, {}
+    for layer in range(num_layers):
+        experts = []
+        for expert in range(num_experts):
+            tensors = {}
+            for proj, (rows, columns) in (
+                ("w1", (hidden, inter)),
+                ("w3", (hidden, inter)),
+                ("w2", (inter, hidden)),
+            ):
+                tensors[f"{proj}.suh"] = torch.randn(rows, generator=generator).half()
+                tensors[f"{proj}.svh"] = torch.randn(columns, generator=generator).half()
+                tensors[f"{proj}.mul1"] = torch.tensor(1, dtype=torch.int32)
+                shape = (rows // 16, columns // 16, 16 * EXL3_BITS)
+                tensors[f"{proj}.trellis"] = torch.randint(
+                    -(2**15), 2**15, shape, generator=generator, dtype=torch.int16
+                )
+            for name, tensor in tensors.items():
+                written[expert_tensor_name(layer, expert, *name.split("."))] = tensor
+            experts.append(tensors)
+        write_expert_layer(path, layer, experts)
+    spec = DFlyExpertDirSpec(num_layers=num_layers, num_experts=num_experts, bits=bits)
+    write_expert_dir_spec(path, spec, source={})
+    return written
+
+
+class TestDFlyLoaderExl3Experts(CustomTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = directory.name
+
+    def test_the_packed_experts_are_skipped_and_the_rest_loads_as_without_a_directory(
+        self,
+    ):
+        _write_expert_dir(self.path)
+        tensors = _checkpoint(_schema(SPEC))
+        packed, model = _load(tensors), _load(tensors, expert_path=self.path)
+
+        def is_expert(source):
+            return ".ffn.experts." in source
+
+        self.assertEqual(
+            sorted(entry.source for entry in model.load_ledger), sorted(tensors)
+        )
+        for entry, before in zip(model.load_ledger, packed.load_ledger):
+            if is_expert(entry.source):
+                self.assertEqual((entry.disposition, entry.destination), ("skip", None))
+            else:
+                self.assertEqual(entry, before)
+        want = {
+            key: value
+            for key, value in packed.state_dict().items()
+            if ".expert_buffers." not in key
+        }
+        state = model.state_dict()
+        self.assertEqual(sorted(state), sorted(want))
+        for key, value in want.items():
+            self.assertTrue(torch.equal(state[key], value), key)
+
+    def test_each_expert_lands_in_its_layer_row_and_part(self):
+        written = _write_expert_dir(self.path)
+        model = _load(_checkpoint(_schema(SPEC)), expert_path=self.path)
+        parts = {"w1": ("w13", 0), "w3": ("w13", 1), "w2": ("w2", 0)}
+        for name, tensor in written.items():
+            _, layer, _, _, expert, projection, kind = name.split(".")
+            if kind == "mul1":
+                continue
+            prefix, part = parts[projection]
+            slabs = model.layers[int(layer)].ffn.routed_experts.moe.tensors
+            placed = slabs[f"{prefix}_{kind}"][int(expert), part]
+            self.assertTrue(torch.equal(placed, tensor), name)
+
+    def test_the_models_buffers_count_the_experts_bytes(self):
+        written = _write_expert_dir(self.path)
+        model = _load(_checkpoint(_schema(SPEC)), expert_path=self.path)
+        counted = sum(buffer.numel() * buffer.element_size() for buffer in model.buffers())
+        self.assertEqual(
+            counted,
+            sum(
+                tensor.numel() * tensor.element_size()
+                for name, tensor in written.items()
+                if not name.endswith(".mul1")
+            ),
+        )
+
+    def test_a_directory_that_does_not_fit_the_drafter_is_refused(self):
+        for label, kwargs, cause in (
+            ("layers", {"num_layers": 2}, "num_layers"),
+            ("experts", {"num_experts": 5}, "num_experts"),
+            ("bits", {"bits": 3}, "trellis"),
+            ("width", {"hidden": 128}, "w1.suh"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as path:
+                _write_expert_dir(path, **kwargs)
+                with self.assertRaisesRegex(ValueError, cause):
+                    _load(_checkpoint(_schema(SPEC)), expert_path=path)
+
 
 
 if __name__ == "__main__":
