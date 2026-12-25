@@ -21,6 +21,12 @@ NUM_EXPERTS, TOP_K = 8, 3
 SWIGLU_LIMIT = 10.0
 CUDA = torch.device("cuda")
 
+# The CPU expert kernel's compiler in production (arm_env.EXL3_CPU_CXX). The
+# toolchain keeps the first CXX it reads: set it before any test builds a module.
+EXL3_CPU_CXX = "/opt/rh/gcc-toolset-15/root/usr/bin/g++"
+if os.path.isfile(EXL3_CPU_CXX):
+    os.environ.setdefault("CXX", EXL3_CPU_CXX)
+
 # Relative L2 error. The bar of the DSpark draft's own comparison with dense experts
 # (test_exl3_draft_moe_gpu.py): both paths hold fp16 intermediates.
 TOLERANCE = 2e-2

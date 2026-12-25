@@ -50,6 +50,12 @@ def _recipe():
     return module
 
 
+# The CPU expert kernel needs the recipe's compiler, and the toolchain keeps the
+# first CXX it reads: set it before any test builds a module.
+if os.path.isfile(_recipe().EXL3_CPU_CXX):
+    os.environ.setdefault("CXX", _recipe().EXL3_CPU_CXX)
+
+
 def _target_tensors(target: Path) -> dict:
     """The target's embedding and LM head tensors, under the model's names."""
     from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
@@ -145,7 +151,6 @@ class TestDFlyRealDraftStep(CustomTestCase):
                 "SGLANG_EXL3_BUILD_DIR": os.environ.get(
                     "SGLANG_EXL3_BUILD_DIR", recipe.EXL3_BUILD_DIR
                 ),
-                "CXX": os.environ.get("CXX", recipe.EXL3_CPU_CXX),
             },
         )
         environment.start()
