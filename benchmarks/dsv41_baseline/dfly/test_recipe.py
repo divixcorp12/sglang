@@ -82,6 +82,19 @@ def test_the_dfly_arm_takes_exl3_experts_only_when_given_a_directory():
     assert converted.env == released.env
 
 
+def test_a_resident_set_puts_the_other_draft_experts_on_the_cpu_as_production_does():
+    all_gpu = arm.dfly_recipe(expert_path="/converted")
+    tiered = arm.dfly_recipe(expert_path="/converted", draft_resident_path="/resident.json")
+    enable, resident = DSPARK_ONLY_ENV
+    assert tiered.env == {**all_gpu.env, enable: arm_env.prod_env()[enable], resident: "/resident.json"}
+    assert tiered.argv == all_gpu.argv
+
+
+def test_a_resident_set_without_exl3_experts_is_refused():
+    with pytest.raises(ValueError, match="expert_path"):
+        arm.dfly_recipe(draft_resident_path="/resident.json")
+
+
 def test_the_dfly_arm_records_draft_inputs_only_when_given_a_directory():
     assert DRAFT_INPUTS_ENV not in arm.dfly_recipe().env
     assert arm.dfly_recipe(draft_inputs_dir="/tmp/inputs").env[DRAFT_INPUTS_ENV] == "/tmp/inputs"

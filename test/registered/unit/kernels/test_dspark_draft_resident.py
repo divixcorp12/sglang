@@ -56,7 +56,6 @@ def test_the_set_builder_takes_one_size_or_one_per_layer(sizes, n, stages, tmp_p
     assert {str(layer): sorted(ids) for layer, ids in load_resident_set(str(out)).items()} == stages
 
 
-
 def test_a_written_file_loads_back_as_frozensets(tmp_path):
     path = tmp_path / "resident.json"
     write_resident_set(str(path), {0: [1, 2], 1: [8, 9]}, n=2, source="routes.jsonl")

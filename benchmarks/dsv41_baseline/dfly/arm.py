@@ -19,10 +19,9 @@ import run_locks  # noqa: E402
 REPO = Path(__file__).resolve().parents[3]
 DISK_LOCK = "/data/models/slang/nvfp4-work/rowimg-disk.lock"
 HOT_CACHE_ENV = "SGLANG_EXPERT_STREAM_HOT_GPU_MB"
-DSPARK_DRAFT_ENV = (
-    "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS",
-    "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH",
-)
+DRAFT_CPU_ENV = "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS"
+DRAFT_RESIDENT_ENV = "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH"
+DSPARK_DRAFT_ENV = (DRAFT_CPU_ENV, DRAFT_RESIDENT_ENV)
 SPECULATIVE_FLAGS = ("--speculative-algorithm", "--speculative-draft-model-path")
 PORT = 30061
 DRAFT = "/mnt/nvme0/dsv41-1214/dfly2-b6"
@@ -62,12 +61,19 @@ def dfly_recipe(
     draft_routes_path: str | None = None,
     draft_inputs_dir: str | None = None,
     expert_path: str | None = None,
+    draft_resident_path: str | None = None,
 ) -> Recipe:
-    """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed."""
+    """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed.
+
+    ``draft_resident_path`` restores production's draft CPU experts, with this resident set in place of DSpark's.
+    """
+    if draft_resident_path is not None and expert_path is None:
+        raise ValueError("draft_resident_path needs expert_path: only EXL3 draft experts run on the CPU")
     argv = _without_speculative(_private_argv(port=port))
+    production = arm_env.prod_env()
     env = {
         key: value
-        for key, value in arm_env.prod_env().items()
+        for key, value in production.items()
         if not key.startswith("SGLANG_DSPARK_") and key not in DSPARK_DRAFT_ENV
     }
     env[HOT_CACHE_ENV] = hot_gpu_mb
@@ -77,6 +83,8 @@ def dfly_recipe(
         env[DRAFT_ROUTES_ENV] = draft_routes_path
     if draft_inputs_dir is not None:
         env[DRAFT_INPUTS_ENV] = draft_inputs_dir
+    if draft_resident_path is not None:
+        env |= {DRAFT_CPU_ENV: production[DRAFT_CPU_ENV], DRAFT_RESIDENT_ENV: draft_resident_path}
     draft_flags = ["--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT]
     if expert_path is not None:
         draft_flags += ["--speculative-dfly-expert-path", expert_path]
@@ -163,6 +171,10 @@ def main() -> int:
         "--draft-inputs-dir", help="DFLY only; append the draft layers' input rows and expert ids to files here"
     )
     parser.add_argument("--expert-path", help="DFLY only; directory of the draft experts converted to EXL3")
+    parser.add_argument(
+        "--draft-resident-path",
+        help="DFLY only, with --expert-path; keep this file's draft experts on the GPU and run the others on the CPU",
+    )
     args = parser.parse_args()
     if args.algorithm == "DFLY":
         recipe = dfly_recipe(
@@ -172,6 +184,7 @@ def main() -> int:
             draft_routes_path=args.draft_routes_path,
             draft_inputs_dir=args.draft_inputs_dir,
             expert_path=args.expert_path,
+            draft_resident_path=args.draft_resident_path,
         )
     else:
         recipe = dspark_recipe(port=args.port)
