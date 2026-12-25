@@ -17,6 +17,7 @@ from unittest import mock
 import torch
 from torch import nn
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel
@@ -331,6 +332,21 @@ class TestInit(WorkerTestCase):
         self.assertEqual(worker.weight_update_runners(), [])
         self.assertIsNone(worker.primary_draft_kv_pool)
         self.assertEqual(worker.spec_v2_attn_backends, (self.target.backend,))
+
+    def test_draft_routes_are_recorded_only_when_a_path_is_set(self):
+        experts = SimpleNamespace(apply=lambda x, expert_ids, weights: x)
+        self.draft.layers = [SimpleNamespace(ffn=SimpleNamespace(routed_experts=experts))]
+        self.build_worker()
+        self.assertIs(self.draft.layers[0].ffn.routed_experts, experts)
+
+        path = os.path.join(self.server_args.speculative_draft_model_path, "routes")
+        with envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.override(path):
+            self.build_worker()
+        ffn = self.draft.layers[0].ffn
+        ffn.routed_experts.apply(torch.ones((1, 4)), torch.tensor([[2, 0, 1]]), None)
+
+        with open(path) as lines:
+            self.assertEqual(lines.read(), '{"layer": 0, "ids": [[2, 0, 1]]}\n')
 
 
 class TestPrefill(WorkerTestCase):
