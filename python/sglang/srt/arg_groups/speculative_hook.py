@@ -875,6 +875,8 @@ def _check_dfly_launch(cfg: Any) -> None:
     if get_platform().is_hip:
         raise ValueError("DFLY speculative decoding does not support HIP (ROCm).")
 
+    draft_cpu_experts = envs.SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS.get()
+    has_resident_set = bool(envs.SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH.get())
     unsupported = (
         ("DP attention", attn_dp_enabled_of(cfg) or cfg.attn_dp_size > 1),
         ("tensor parallelism (tp_size > 1)", cfg.tp_size > 1),
@@ -894,13 +896,24 @@ def _check_dfly_launch(cfg: Any) -> None:
             or cfg.speculative_dspark_align_verify_tokens_to_graph_tier,
         ),
         (
-            "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS",
-            envs.SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS.get(),
+            "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS without --speculative-dfly-expert-path",
+            draft_cpu_experts and cfg.speculative_dfly_expert_path is None,
+        ),
+        (
+            "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH without "
+            "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS, which serves the other experts",
+            has_resident_set and not draft_cpu_experts,
         ),
     )
     for feature, enabled in unsupported:
         if enabled:
             raise ValueError(f"DFLY speculative decoding does not support {feature}.")
+    if draft_cpu_experts and not has_resident_set:
+        raise ValueError(
+            "DFLY keeps some experts of every draft layer on the GPU: with "
+            "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS, set "
+            "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH."
+        )
 
 
 def _check_dfly_drafter(server_args: ServerArgs) -> int:
@@ -929,9 +942,14 @@ def _check_dfly_drafter(server_args: ServerArgs) -> int:
     check_against_target(spec, target.hf_text_config)
     expert_path = resolving_view(server_args).speculative_dfly_expert_path
     if expert_path is not None:
-        from sglang.srt.speculative.dfly_components.dfly_exl3 import check_expert_dir
+        from sglang.srt.speculative.dfly_components.dfly_exl3 import (
+            check_expert_dir,
+            check_resident_set,
+        )
 
         check_expert_dir(expert_path, spec)
+        if resident_path := envs.SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH.get():
+            check_resident_set(resident_path, spec)
     return spec.block_size
 
 
