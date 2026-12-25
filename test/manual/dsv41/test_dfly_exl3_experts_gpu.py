@@ -8,7 +8,6 @@ import os
 import unittest
 from unittest import mock
 
-import pytest
 import torch
 
 from sglang.srt.layers.quantization.exl3.ops import (
@@ -239,17 +238,12 @@ class TestDFlyTieredExperts(CustomTestCase):
                 # One CPU job for each fused call of at most 16 tokens.
                 self.assertEqual(jobs, -(-num_tokens // 16))
 
-    # A bug of the shared EXL3 CPU kernel, not of the bank: for a gate below about
-    # -88.72, exp(-gate) overflows fp32 in silu_mul (csrc/exl3/optimized/phases.hpp)
-    # and the gate comes out as the clamp limit instead of about 0. When the kernel is
-    # fixed, keep only the tolerance check; see benchmarks/dsv41_baseline/dfly/report.md.
-    # Not a decorator: CustomTestCase rewraps every error, so a marker would accept a
-    # crash as well.
+    # At this scale gates go far below -88.72, where exp(-gate) is infinite in fp32. The
+    # CPU kernel's gated SiLU (silu_mul, csrc/exl3/optimized/phases.hpp) must still give
+    # about 0 there, as the GPU's does; test_exl3_cpu_silu.py checks the function alone.
     def test_apply_matches_the_all_gpu_bank_when_gates_overflow_exp(self):
         error, _ = self.compare(self.bank(), self.tiered(), num_tokens=6, scale=1.0)
-        if error > TOLERANCE:
-            pytest.xfail(f"silu_mul overflows below -88.72: relative error {error:.3f}")
-        self.fail("silu_mul is fixed: replace this expected failure with the check")
+        self.assertLessEqual(error, TOLERANCE)
 
     def test_the_swiglu_clamp_acts_on_the_cpu_as_in_the_dense_experts(self):
         x, _, weights = random_inputs(num_tokens=6, seed=6, scale=0.2)
@@ -265,7 +259,7 @@ class TestDFlyTieredExperts(CustomTestCase):
             f" relative error {error:.3e}, tolerance {TOLERANCE:.1e}"
         )
         self.assertTrue(clamped)
-        # Lower gates hit the kernel bug of the expected failure above.
+        # This case is the clamp alone: the gates stay where fp32 exp(-gate) is finite.
         self.assertGreater(lowest_gate, -88.72)
         self.assertLessEqual(error, TOLERANCE)
 
