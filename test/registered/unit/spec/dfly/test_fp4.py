@@ -3,6 +3,7 @@
 import math
 import unittest
 
+import msgspec
 import torch
 
 from sglang.srt.speculative.dfly_components.dfly_fp4 import (
@@ -210,6 +211,14 @@ class TestDFlyExpertBank(CustomTestCase):
                     f" tolerance {tolerance:.0e}"
                 )
                 self.assertLessEqual(error.item(), tolerance)
+
+    def test_a_packed_kernel_bank_off_the_gpu_uses_the_torch_path(self):
+        """The served default asks for the GPU kernel; a CPU bank must still work."""
+        bank = msgspec.structs.replace(self.bank, packed_kernel=True)
+        self.assertFalse(bank.can_capture(self.x, num_selected=3))
+        out = bank.apply(self.x, self.expert_ids, self.weights)
+        expected = self.bank.apply(self.x, self.expert_ids, self.weights)
+        self.assertTrue(torch.equal(out, expected))
 
     def test_swiglu_clamps_gate_above_and_value_on_both_sides(self):
         identity = torch.eye(32, dtype=torch.long)
