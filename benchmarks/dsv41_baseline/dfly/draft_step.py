@@ -3,9 +3,9 @@
 The drafter is the released checkpoint and the embedding and EXL3 LM head are the target's own; no server or target
 backbone runs. Hidden states, bonus tokens and context latents are random and differ at every step, so the experts
 do too, and one step reads several times the L2. Each batch size runs under two routings: "router", the experts the
-drafter picks for those inputs, and "spread", where a random selection bias per step makes every resident expert
-equally likely, so that the run reads the whole bank. Every arm drafts the same steps, interleaved. Times the draft
-block only: the context gather, the verify and the accept are not in it.
+drafter picks for those inputs, and "spread", where each step renumbers the router's experts at random: tokens share
+experts as the router has them do, and the run reads the whole bank. Every arm drafts the same steps, interleaved.
+Times the draft block only: the context gather, the verify and the accept are not in it.
 
 Needs the GPU to itself; the command is in report.md, "Draft step, offline".
 """
@@ -79,8 +79,8 @@ def make_inputs(*, spec, bs: int, steps: int):
 
 class Step(msgspec.Struct, frozen=True):
     inputs: Any
-    # Each layer's gate bias [num_experts]: it ranks experts and does not enter their weights.
-    gate_biases: list
+    # Each layer's order of the gate's experts [num_experts].
+    gate_orders: list
 
 
 class Bench:
@@ -92,7 +92,9 @@ class Bench:
         self.eager_experts = [
             msgspec.structs.replace(experts, packed_kernel=False) for experts in self.kernel_experts
         ]
-        self.gate_biases = [layer.ffn.gate.bias.detach().clone() for layer in model.layers]
+        self.gates = [
+            (layer.ffn.gate.weight.detach().clone(), layer.ffn.gate.bias.detach().clone()) for layer in model.layers
+        ]
         # Only its draft block and noise are used, so it drafts and samples as the served one does.
         self.proposer = DFlyBlockProposer(
             draft_model=model,
@@ -115,8 +117,9 @@ class Bench:
 
     def stage(self, step: Step) -> None:
         """In place, so a captured graph routes with it too."""
-        for layer, bias in zip(self.model.layers, step.gate_biases):
-            layer.ffn.gate.bias.copy_(bias)
+        for layer, (weight, bias), order in zip(self.model.layers, self.gates, step.gate_orders):
+            layer.ffn.gate.weight.copy_(weight[order])
+            layer.ffn.gate.bias.copy_(bias[order])
 
     def use(self, experts) -> None:
         for layer, routed in zip(self.model.layers, experts):
@@ -131,7 +134,10 @@ class Bench:
             **{name: tensor.clone() for name, tensor in msgspec.structs.asdict(example).items()}
         )
         self.use(self.kernel_experts)
+        # The previous graph's memory and the cached blocks would otherwise count.
+        self.proposer._graphs.release()
         torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         before = torch.cuda.mem_get_info()[0]
         self.proposer._graphs.capture(buffers=buffers, batch_sizes=[len(example.anchors)])
         torch.cuda.synchronize()
