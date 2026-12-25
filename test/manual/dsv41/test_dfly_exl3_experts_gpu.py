@@ -179,7 +179,8 @@ class TestDFlyTieredExperts(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.slabs = stack_slabs(random_experts())
+        cls.experts = random_experts()
+        cls.slabs = stack_slabs(cls.experts)
         settings = draft_cpu_settings()
         settings.start()
         cls.addClassCleanup(settings.stop)
@@ -227,6 +228,20 @@ class TestDFlyTieredExperts(CustomTestCase):
                 self.assertLessEqual(error, TOLERANCE)
                 # One CPU job for each fused call of at most 16 tokens.
                 self.assertEqual(jobs, -(-num_tokens // 16))
+
+    def test_the_swiglu_clamp_acts_on_the_cpu_as_in_the_dense_experts(self):
+        x, _, weights = random_inputs(num_tokens=6, seed=6, scale=0.2)
+        expert_ids = torch.tensor([[0, 2, 3], [4, 6, 7]] * 3, device=CUDA)
+        self.assertFalse(set(self.RESIDENT) & set(expert_ids.flatten().tolist()))
+        out = self.tiered().apply(x, expert_ids, weights)
+        reference, clamped = dense_reference(self.experts, x, expert_ids, weights)
+        error = ((out.float() - reference).norm() / reference.norm()).item()
+        print(
+            f"dfly_cpu_experts scale=0.2 clamped={clamped}:"
+            f" relative error {error:.3e}, tolerance {TOLERANCE:.1e}"
+        )
+        self.assertTrue(clamped)
+        self.assertLessEqual(error, TOLERANCE)
 
     def test_the_cpu_is_idle_when_every_routed_expert_is_resident(self):
         bank = self.tiered(resident_ids=range(NUM_EXPERTS))
