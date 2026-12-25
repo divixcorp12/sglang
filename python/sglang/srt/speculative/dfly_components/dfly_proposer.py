@@ -1,10 +1,14 @@
 """Draft proposal for one DFLY decode step."""
 
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+from sglang.srt.speculative.dfly_components.dfly_graph import (
+    DFlyDraftGraphs,
+    DFlyDraftInputs,
+)
 from sglang.srt.speculative.dfly_components.dfly_state import DFlyRequestState
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockResult,
@@ -48,6 +52,7 @@ class DFlyBlockProposer:
             key=draft_noise_key(random_seed),
             offset=torch.zeros(1, dtype=torch.int64, device=device),
         )
+        self._graphs = DFlyDraftGraphs(draft_fn=self._draft_block)
 
     def propose(
         self,
@@ -87,18 +92,6 @@ class DFlyBlockProposer:
         bonus_tokens = draft_input.bonus_tokens.view(-1).long()
         params = resolve_draft_params(sampling_info=sampling_info, bs=bs, device=device)
 
-        def sample(*, logits: torch.Tensor, slot: int) -> torch.Tensor:
-            # The kernel samples only the columns the bias covers.
-            return MarkovSampleStep.execute(
-                base_logits=logits,
-                bias=torch.zeros_like(logits),
-                temperatures=params.step_temperatures,
-                key=self._noise.key,
-                offset=self._noise.offset,
-                step=slot - 1,
-                step_dtype=logits.dtype,
-            )
-
         with torch.no_grad():
             # A warm-up row's saved entries belong to another step: hide them.
             target_hidden = torch.where(
@@ -109,13 +102,18 @@ class DFlyBlockProposer:
             context_keys, context_mask = self._gather_context(
                 batch.req_pool_indices, anchors, topk, topk_lens
             )
-            draft_tokens, corrected_logits = self._draft_model.draft_block(
+            inputs = DFlyDraftInputs(
                 bonus_tokens=bonus_tokens,
                 target_hidden=target_hidden,
                 anchors=anchors,
                 context_keys=context_keys,
                 context_mask=context_mask,
-                sample_fn=sample,
+                step_temperatures=params.step_temperatures,
+            )
+            draft_tokens, corrected_logits = (
+                self._graphs.run(inputs)
+                if self._graphs.can_run(inputs)
+                else self._draft_block(inputs)
             )
         self._noise.offset.add_(1)
         draft_tokens = torch.where(drafting_mask[:, None], draft_tokens, mask_token_id)
@@ -138,4 +136,61 @@ class DFlyBlockProposer:
                 if all(drafting)
                 else torch.where(drafting_mask, block_size, 1).to(torch.int32)
             ),
+        )
+
+    def capture_graphs(self, batch_sizes: Sequence[int]) -> tuple[int, ...]:
+        """Capture the draft block of each batch size the draft model can record, in
+        place of any earlier capture, and return those sizes. Others draft eagerly."""
+        captured = tuple(
+            bs for bs in sorted(batch_sizes) if self._draft_model.can_capture(bs=bs)
+        )
+        if not captured:
+            self.release_graphs()
+            return captured
+        device = self._noise.offset.device
+        rows = torch.zeros(captured[-1], dtype=torch.int64, device=device)
+        topk = self._state.topk[:, rows]
+        with torch.no_grad():
+            # Nothing precedes anchor 0, so this reads no pool entry.
+            context_keys, context_mask = self._gather_context(
+                rows, rows, topk, torch.zeros_like(self._state.topk_lens[:, rows])
+            )
+            self._graphs.capture(
+                buffers=DFlyDraftInputs(
+                    bonus_tokens=rows.clone(),
+                    target_hidden=torch.zeros_like(self._state.target_hidden[rows]),
+                    anchors=rows.clone(),
+                    context_keys=context_keys,
+                    context_mask=context_mask,
+                    step_temperatures=torch.zeros_like(rows, dtype=torch.float32),
+                ),
+                batch_sizes=captured,
+            )
+        return captured
+
+    def release_graphs(self) -> None:
+        self._graphs.release()
+
+    def _draft_block(
+        self, inputs: DFlyDraftInputs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        def sample(*, logits: torch.Tensor, slot: int) -> torch.Tensor:
+            # The kernel samples only the columns the bias covers.
+            return MarkovSampleStep.execute(
+                base_logits=logits,
+                bias=torch.zeros_like(logits),
+                temperatures=inputs.step_temperatures,
+                key=self._noise.key,
+                offset=self._noise.offset,
+                step=slot - 1,
+                step_dtype=logits.dtype,
+            )
+
+        return self._draft_model.draft_block(
+            bonus_tokens=inputs.bonus_tokens,
+            target_hidden=inputs.target_hidden,
+            anchors=inputs.anchors,
+            context_keys=inputs.context_keys,
+            context_mask=inputs.context_mask,
+            sample_fn=sample,
         )

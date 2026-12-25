@@ -627,7 +627,7 @@ class Envs:
     SGLANG_EXPERT_STREAM_DRAFT_CPU_EXPERTS_THREADS = EnvInt(0)
     # The draft experts kept on the GPU, per stage; empty keeps none: every routed draft expert runs on the CPU.
     SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH = EnvStr("")
-    # Keeps an EXL3 DSpark draft eager (no decode graph); the draft MoE then runs the same graph-safe path eagerly.
+    # Keeps an EXL3 DSpark or a DFLY draft eager (no draft graph); its MoE then runs the same graph-safe path eagerly.
     # For A/B only.
     SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH = EnvBool(False)
     # JSON object -> TraceConfig (diagnostics and captures, all off by default). Nested objects: predictor_capture,

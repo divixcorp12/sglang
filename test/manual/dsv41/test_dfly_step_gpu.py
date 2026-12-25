@@ -20,7 +20,12 @@ from safetensors import safe_open
 
 import sglang
 from sglang.srt.speculative.dfly_components.dfly_config import DFlySpec
+from sglang.srt.speculative.dfly_components.dfly_graph import (
+    DFlyDraftGraphs,
+    DFlyDraftInputs,
+)
 from sglang.srt.speculative.dfly_components.dfly_loader import load_dfly_draft
+from sglang.srt.speculative.dfly_components.dfly_proposer import DFlyBlockProposer
 from sglang.test.test_utils import CustomTestCase
 
 REPO = Path(__file__).resolve().parents[3]
@@ -215,6 +220,47 @@ class TestDFlyRealDraftStep(CustomTestCase):
         self.assertTrue(
             bool(((draft_tokens >= 0) & (draft_tokens < spec.vocab_size)).all())
         )
+
+    def test_a_graph_replay_equals_the_eager_block_through_the_target_head(self):
+        """The EXL3 head and the shared embedding are recorded with the drafter."""
+        spec = self.spec
+        proposer = DFlyBlockProposer(
+            draft_model=self.model,
+            state=mock.Mock(),
+            gather_context=mock.Mock(),
+            context_len=1 << 20,
+            random_seed=0,
+            device=torch.device("cuda"),
+        )
+        num_keys = spec.window_size + spec.index_topk
+
+        def random_inputs(seed):
+            generator = torch.Generator(device="cuda").manual_seed(seed)
+
+            def randn(*shape):
+                values = torch.randn(shape, generator=generator, device="cuda")
+                return values.bfloat16()
+
+            return DFlyDraftInputs(
+                bonus_tokens=torch.tensor(BONUS_TOKENS, device="cuda") + seed,
+                target_hidden=randn(2, spec.hidden_size),
+                anchors=torch.tensor(ANCHORS, device="cuda") + seed,
+                context_keys=randn(2, spec.num_layers, num_keys, spec.head_dim),
+                context_mask=randn(2, spec.num_layers, num_keys) > 0,
+                step_temperatures=torch.tensor((0.0, 0.6), device="cuda"),
+            )
+
+        self.assertTrue(self.model.can_capture(bs=2))
+        graphs = DFlyDraftGraphs(draft_fn=proposer._draft_block)
+        self.addCleanup(graphs.release)
+        with torch.no_grad():
+            graphs.capture(buffers=random_inputs(0), batch_sizes=[2])
+            for seed in (1, 2):
+                inputs = random_inputs(seed)
+                tokens, logits = graphs.run(inputs)
+                want_tokens, want_logits = proposer._draft_block(inputs)
+                self.assertEqual(tokens.tolist(), want_tokens.tolist())
+                self.assertTrue(torch.equal(logits, want_logits))
 
 
 if __name__ == "__main__":

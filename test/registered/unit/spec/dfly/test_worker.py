@@ -19,6 +19,7 @@ from torch import nn
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -347,6 +348,54 @@ class TestInit(WorkerTestCase):
 
         with open(path) as lines:
             self.assertEqual(lines.read(), '{"layer": 0, "ids": [[2, 0, 1]]}\n')
+
+
+class TestDraftGraphs(WorkerTestCase):
+    """When the draft block gets CUDA graphs. The capture itself needs a GPU:
+    test/manual/dsv41/test_dfly_draft_graph_gpu.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = SimpleNamespace(bs=[1, 2, 4], backend=Backend.BREAKABLE)
+        exec_config = SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=self.config))
+        )
+        self.patch(dfly_worker, "get_exec", return_value=exec_config)
+        self.draft_config = SimpleNamespace(disable_graph=False)
+        self.patch(
+            dfly_worker,
+            "stream_config",
+            return_value=SimpleNamespace(draft=self.draft_config),
+        )
+        self.free_memory = self.patch(
+            dfly_worker, "get_available_gpu_memory", return_value=8.0
+        )
+        self.worker = self.build_worker()
+        self.worker.device = torch.device("cuda")
+        self.proposer = self.worker._proposer = mock.Mock()
+        self.proposer.capture_graphs.return_value = (1, 2, 4)
+
+    def test_captures_the_decode_batch_sizes(self):
+        self.worker.init_cuda_graphs()
+
+        self.proposer.capture_graphs.assert_called_once_with([1, 2, 4])
+
+    def test_the_draft_stays_eager_when_graphs_are_off_or_do_not_fit(self):
+        cases = {
+            "decode graphs disabled": (self.config, "backend", Backend.DISABLED),
+            "draft graph disabled": (self.draft_config, "disable_graph", True),
+            "under 1 GB free": (self.free_memory, "return_value", 0.9),
+        }
+        for case, setting in cases.items():
+            with self.subTest(case=case), mock.patch.object(*setting):
+                self.worker.init_cuda_graphs()
+                self.proposer.capture_graphs.assert_not_called()
+
+    def test_release_drops_the_draft_graphs(self):
+        """The startup calibration tears its trial capture down through this."""
+        self.worker.release_cuda_graphs()
+
+        self.proposer.release_graphs.assert_called_once_with()
 
 
 class TestPrefill(WorkerTestCase):

@@ -49,6 +49,10 @@ class DFlyRoutedExperts(Protocol):
         """``x`` [tokens, hidden], ``expert_ids``/``weights`` [tokens, top_k] ->
         the weighted sum of the selected experts, [tokens, hidden]."""
 
+    def can_capture(self, x: torch.Tensor, *, num_selected: int) -> bool:
+        """Whether ``apply`` of ``x`` can be recorded in a CUDA graph."""
+        ...
+
 
 class DFlySampleFn(Protocol):
     def __call__(self, *, logits: torch.Tensor, slot: int) -> torch.Tensor:
@@ -335,6 +339,12 @@ class DFlyMoE(nn.Module):
         expert_ids, weights = self.route(flat)
         routed = self.routed_experts.apply(flat, expert_ids, weights)
         return (self.shared(flat) + routed).reshape(x.shape)
+
+    def can_capture(self, *, num_tokens: int) -> bool:
+        probe = self.shared_experts["w1"].weight.new_empty(
+            num_tokens, self.gate.in_features
+        )
+        return self.routed_experts.can_capture(probe, num_selected=self.top_k)
 
 
 class DFlyLayer(nn.Module):
@@ -652,6 +662,13 @@ class DFlyDraftModel(nn.Module):
             context_keys=context_keys[:, -1],
             context_mask=context_mask[:, -1],
             sample_fn=sample_fn,
+        )
+
+    def can_capture(self, *, bs: int) -> bool:
+        """Whether ``draft_block`` of ``bs`` requests can be recorded in a CUDA graph."""
+        return all(
+            layer.ffn.can_capture(num_tokens=bs * self.block_size)
+            for layer in self.layers
         )
 
     @property

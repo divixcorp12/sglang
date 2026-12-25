@@ -4,6 +4,11 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.moe.mxfp4_packed_moe import (
+    can_run_mxfp4_packed_moe,
+    mxfp4_packed_moe,
+)
+
 # OCP E2M1: bit 3 is the sign, bits 0..2 index the magnitude.
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_VALUES = _E2M1_MAGNITUDES + tuple(-value for value in _E2M1_MAGNITUDES)
@@ -50,6 +55,8 @@ class DFlyExpertBank(msgspec.Struct, frozen=True, kw_only=True):
     w2: torch.Tensor
     w2_scale: torch.Tensor
     swiglu_limit: float
+    # False is the eager torch reference, which a shape the kernel refuses also takes.
+    packed_kernel: bool = False
 
     def apply(
         self, x: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor
@@ -57,7 +64,6 @@ class DFlyExpertBank(msgspec.Struct, frozen=True, kw_only=True):
         """Weighted sum of each token's selected experts.
 
         An expert is w2(silu(min(w1 x, limit)) * clamp(w3 x, -limit, limit)).
-        Each selected expert is decoded once per call and then discarded.
 
         Args:
             x: [num_tokens, hidden].
@@ -67,6 +73,32 @@ class DFlyExpertBank(msgspec.Struct, frozen=True, kw_only=True):
         Returns:
             [num_tokens, hidden] in the dtype of x.
         """
+        if not self.can_capture(x, num_selected=expert_ids.shape[1]):
+            return self._apply_eager(x, expert_ids, weights)
+        return mxfp4_packed_moe(
+            x,
+            expert_ids,
+            weights.float(),
+            w1=self.w1,
+            w1_scale=self.w1_scale,
+            w3=self.w3,
+            w3_scale=self.w3_scale,
+            w2=self.w2,
+            w2_scale=self.w2_scale,
+            swiglu_limit=self.swiglu_limit,
+        )
+
+    def can_capture(self, x: torch.Tensor, *, num_selected: int) -> bool:
+        """Whether ``apply`` takes the packed kernel for ``x``, and so can be recorded
+        in a CUDA graph. The eager path reads the expert ids on the host."""
+        return self.packed_kernel and can_run_mxfp4_packed_moe(
+            x, num_routes=x.shape[0] * num_selected
+        )
+
+    def _apply_eager(
+        self, x: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor
+    ) -> torch.Tensor:
+        """The reference: each selected expert is decoded once per call, then discarded."""
         hidden = x.float()
         out = torch.zeros_like(hidden)
         for expert in expert_ids.unique().tolist():

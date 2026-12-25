@@ -188,12 +188,12 @@ def _write_shard(path, tensors):
             f.write(data.numpy().tobytes())
 
 
-def _load(*shards):
+def _load(*shards, **kwargs):
     with tempfile.TemporaryDirectory() as path:
         for i, shard in enumerate(shards, start=1):
             name = f"model-{i:05d}-of-{len(shards):05d}.safetensors"
             _write_shard(os.path.join(path, name), shard)
-        return load_dfly_draft(path, SPEC, torch.device("cpu"))
+        return load_dfly_draft(path, SPEC, torch.device("cpu"), **kwargs)
 
 
 def _split(tensors, parts):
@@ -308,6 +308,16 @@ class TestDFlyLoaderAccounting(CustomTestCase):
                 wrong = _checkpoint({name: (dtype, shape)})
                 with self.assertRaisesRegex(ValueError, re.escape(name)):
                     _load({**complete, **wrong})
+
+
+class TestDFlyLoaderExperts(CustomTestCase):
+    def test_experts_ask_for_the_packed_kernel_unless_told_otherwise(self):
+        for kwargs, expected in (({}, True), ({"packed_kernel": False}, False)):
+            with self.subTest(**kwargs):
+                model = _load(_checkpoint(_schema(SPEC)), **kwargs)
+                for layer in model.layers:
+                    self.assertIs(layer.ffn.routed_experts.packed_kernel, expected)
+                self.assertFalse(model.can_capture(bs=1), "on the CPU")
 
 
 if __name__ == "__main__":

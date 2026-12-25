@@ -304,6 +304,15 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.mxfp4_packed_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.mxfp4_packed_moe:mxfp4_packed_moe",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+        description="SwiGLU MoE of a few tokens over resident packed MXFP4 experts.",
+    )
+)
 for _fn in ("gptq_int3_moe", "gptq_int3_moe_accumulate_planned"):
     register_kernel(
         KernelSpec(
