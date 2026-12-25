@@ -1628,7 +1628,15 @@ class TestSWAPoolFloor(CustomTestCase):
                 speculative_algorithm=name,
                 speculative_num_draft_tokens=None if name is None else 6,
             )
-            _publish_config(self, dsv4_attn_backend="trtllm", page_size=256)
+            # Each publish replaces the last, and the planner reads the algorithm
+            # from the published config.
+            _publish_config(
+                self,
+                dsv4_attn_backend="trtllm",
+                page_size=256,
+                speculative_algorithm=name,
+                speculative_num_draft_tokens=None if name is None else 6,
+            )
             kvc.spec_algorithm = algorithm
             kvc.kv_cache_dtype_str = "fp8_e4m3"
             cfg = kvc.model_config
@@ -1641,7 +1649,13 @@ class TestSWAPoolFloor(CustomTestCase):
             return planner.bytes_per_full_token, planner.bytes_per_swa_token
 
         plain = token_bytes(SpeculativeAlgorithm.NONE)
-        self.assertEqual(token_bytes(SpeculativeAlgorithm.DFLY), plain)
+        # DFLY's verify width is the drafter's block size, read from its config;
+        # this runner has no drafter.
+        with patch(
+            "sglang.srt.speculative.spec_info._read_dfly_block_size", return_value=6
+        ):
+            dfly = token_bytes(SpeculativeAlgorithm.DFLY)
+        self.assertEqual(dfly, plain)
         self.assertGreater(token_bytes(SpeculativeAlgorithm.DSPARK)[1], plain[1])
 
     def test_dsv4_unified_c4_state_not_token_scaled(self):
