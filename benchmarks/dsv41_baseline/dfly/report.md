@@ -171,6 +171,66 @@ loaders read?
   scales decodes every weight to zero, and the quantiser then fails in its
   scale refit with "the input matrix is singular".
 
+## EXL3 draft experts: capture and conversion, 2026-12-25
+
+The owner reopened DFly2 as an exploration (F222): convert the draft experts
+to EXL3 at 4 bpw, serve them through DSPARK's draft machinery, and measure
+what that costs in accept length on coding traffic, which is most of
+production's. hx could not plan F222, so the work was done directly, test
+first, on `dfly2-exl3`.
+
+### Capture (`capture-dfly-1`)
+
+`arm.py DFLY --hot-gpu-mb 6144 --victim-lanes 4 --draft-inputs-dir
+/data/models/slang/nvfp4-work/dfly-exl3/inputs-1` at `fbd60d7041`, replayed
+with `corpus_replay.py --splits A,B,C` (temperature 0.6 / top-p 0.95, 128 new
+tokens, prompts capped at 8,192 tokens) over the public calibration corpus
+`/mnt/nvme4/nvfp4-work/razor1214/fit3m/data2`. Each assistant turn of a
+history is one request whose prompt is the history up to that turn. The dev
+split was held back for the measurements below.
+
+- 732 requests (A 236, B 230, C 266), 2,595,871 prompt tokens, 11,146 s of
+  requests; client exit 0, no traceback in the server log.
+- 130,356 input rows and routed expert ids per draft layer. 204 of them are
+  the launch's warm-up requests and belong to no record; they were left in
+  the calibration set.
+- Recording keeps the draft on the eager torch path, so this run's accept
+  length is the FP4 drafter without the kernel or the graph:
+
+| Domain | Requests | Committed tokens | Verifies | Accept length |
+|---|---|---|---|---|
+| all | 732 | 56,338 | 21,077 | 2.67 |
+| tools | 288 | 29,479 | 11,926 | 2.47 |
+| code | 62 | 7,874 | 3,302 | 2.38 |
+| long | 73 | 5,080 | 1,590 | 3.19 |
+| repo | 309 | 13,905 | 4,259 | 3.26 |
+
+### Conversion (`converted-1`)
+
+`convert_experts.py --draft-dir /mnt/nvme0/dsv41-1214/dfly2-b6 --inputs-dir
+.../inputs-1 --out-dir /data/models/slang/nvfp4-work/dfly-exl3/converted-1
+--exllamav3-dir .../dfly-exl3/exllamav3` at `77d97092f2`, on the GPU, 591 s
+for the three layers. For each expert it builds the two Hessians from the
+rows routed to it (the layer input for `w1` and `w3`, the gated activation of
+the FP4 expert for `w2`) and quantises the three matrices at 4 bpw.
+
+| Layer | Experts with no rows | Rows per expert, median / max | Under 5,120 rows | Output error, median / p90 / max | Weight error, median (w1, w2) |
+|---|---|---|---|---|---|
+| 0 | 6 | 759 / 83,445 | 116 | 2.4% / 4.3% / 5.1% | 8.0%, 8.7% |
+| 1 | 3 | 1,892 / 27,071 | 104 | 3.4% / 4.7% / 5.6% | 8.5%, 9.2% |
+| 2 | 26 | 75 / 111,520 | 124 | 1.2% / 3.6% / 5.7% | 6.9%, 7.2% |
+
+- Output error is the relative error of the converted expert's output against
+  the FP4 expert's, on up to 4,096 of the rows it was calibrated on. It is
+  in-sample: the accept length below is the held-out measure.
+- The 35 experts no request routed to were quantised without calibration data
+  (the quantiser's fallback). Most experts have fewer rows than the hidden
+  width, so their Hessians are rank deficient and rest on the quantiser's
+  regulariser.
+- `build_exl3_expert_layout` reads the directory: 3 layers, 128 experts,
+  17,739,276 bytes an expert, the tensor shapes of a DSPARK draft expert.
+  The per-expert numbers are in `converted-1/conversion-report.json`.
+
 ## Blockers
 
 - No hx check receipt id is linked. hx's final gate for F220 did not finish:
