@@ -26,6 +26,7 @@ from sglang.srt.server_args import ServerArgs, set_global_server_args_for_schedu
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dfly_components import dfly_worker
+from sglang.srt.speculative.dfly_components.dfly_routes import read_draft_inputs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -363,6 +364,22 @@ class TestInit(WorkerTestCase):
         with open(path) as lines:
             self.assertEqual(lines.read(), '{"layer": 0, "ids": [[2, 0, 1]]}\n')
 
+    def test_draft_inputs_are_recorded_only_when_a_directory_is_set(self):
+        experts = SimpleNamespace(apply=lambda x, expert_ids, weights: x)
+        self.draft.layers = [SimpleNamespace(ffn=SimpleNamespace(routed_experts=experts))]
+        self.build_worker()
+        self.assertIs(self.draft.layers[0].ffn.routed_experts, experts)
+
+        directory = os.path.join(self.server_args.speculative_draft_model_path, "inputs")
+        with envs.SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR.override(directory):
+            self.build_worker()
+        ffn = self.draft.layers[0].ffn
+        ffn.routed_experts.apply(torch.ones((1, 4), dtype=torch.bfloat16), torch.tensor([[2, 0, 1]]), None)
+
+        rows, ids = read_draft_inputs(directory, 0)
+        self.assertEqual((rows.tolist(), ids.tolist()), ([[1.0, 1.0, 1.0, 1.0]], [[2, 0, 1]]))
+
+
 
 class TestDraftGraphs(WorkerTestCase):
     """When the draft block gets CUDA graphs. The capture itself needs a GPU:
@@ -411,6 +428,13 @@ class TestDraftGraphs(WorkerTestCase):
             self.worker.init_cuda_graphs()
 
         self.proposer.capture_graphs.assert_not_called()
+
+    def test_the_draft_stays_eager_while_its_inputs_are_recorded(self):
+        with envs.SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR.override("inputs"):
+            self.worker.init_cuda_graphs()
+
+        self.proposer.capture_graphs.assert_not_called()
+
 
     def test_release_drops_the_draft_graphs(self):
         """The startup calibration tears its trial capture down through this."""

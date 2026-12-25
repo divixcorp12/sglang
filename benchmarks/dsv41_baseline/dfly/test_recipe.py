@@ -18,6 +18,7 @@ DSPARK_ONLY_ENV = (
 HOT_CACHE_ENV = "SGLANG_EXPERT_STREAM_HOT_GPU_MB"
 VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
+DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
 
 
 def _without(argv, flags):
@@ -79,6 +80,11 @@ def test_the_dfly_arm_takes_exl3_experts_only_when_given_a_directory():
     assert _value(list(converted.argv), "--speculative-dfly-expert-path") == "/converted"
     assert _without(converted.argv, ("--speculative-dfly-expert-path",)) == list(released.argv)
     assert converted.env == released.env
+
+
+def test_the_dfly_arm_records_draft_inputs_only_when_given_a_directory():
+    assert DRAFT_INPUTS_ENV not in arm.dfly_recipe().env
+    assert arm.dfly_recipe(draft_inputs_dir="/tmp/inputs").env[DRAFT_INPUTS_ENV] == "/tmp/inputs"
 
 
 

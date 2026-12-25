@@ -33,6 +33,7 @@ HOT_GPU_MB = "6144"
 # (DSpark's draft holds 2.25) leaves about 550 slots, under the 640 that production's 8 lanes need over 40 layers.
 VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
+DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
 
 
 class Recipe(msgspec.Struct, frozen=True, kw_only=True):
@@ -59,6 +60,7 @@ def dfly_recipe(
     hot_gpu_mb: str = HOT_GPU_MB,
     victim_lanes: str | None = None,
     draft_routes_path: str | None = None,
+    draft_inputs_dir: str | None = None,
     expert_path: str | None = None,
 ) -> Recipe:
     """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed."""
@@ -73,11 +75,12 @@ def dfly_recipe(
         env[VICTIM_LANES_ENV] = victim_lanes
     if draft_routes_path is not None:
         env[DRAFT_ROUTES_ENV] = draft_routes_path
+    if draft_inputs_dir is not None:
+        env[DRAFT_INPUTS_ENV] = draft_inputs_dir
     draft_flags = ["--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT]
     if expert_path is not None:
         draft_flags += ["--speculative-dfly-expert-path", expert_path]
     return Recipe(algorithm="DFLY", env=env, argv=(*argv, *draft_flags))
-
 
 
 def dspark_recipe(*, port: int = PORT) -> Recipe:
@@ -156,6 +159,9 @@ def main() -> int:
     parser.add_argument("--hot-gpu-mb", default=HOT_GPU_MB, help="DFLY only; DSPARK keeps production's")
     parser.add_argument("--victim-lanes", help="DFLY only; fewer than production's lowers the hot cache's floor")
     parser.add_argument("--draft-routes-path", help="DFLY only; append the draft's routed expert ids to this file")
+    parser.add_argument(
+        "--draft-inputs-dir", help="DFLY only; append the draft layers' input rows and expert ids to files here"
+    )
     parser.add_argument("--expert-path", help="DFLY only; directory of the draft experts converted to EXL3")
     args = parser.parse_args()
     if args.algorithm == "DFLY":
@@ -164,6 +170,7 @@ def main() -> int:
             hot_gpu_mb=args.hot_gpu_mb,
             victim_lanes=args.victim_lanes,
             draft_routes_path=args.draft_routes_path,
+            draft_inputs_dir=args.draft_inputs_dir,
             expert_path=args.expert_path,
         )
     else:
