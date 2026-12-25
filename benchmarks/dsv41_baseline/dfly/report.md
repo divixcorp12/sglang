@@ -421,9 +421,10 @@ command, `-6.json`):
 ## Shared EXL3 CPU kernel: wrong SiLU for gates below -88.7, 2026-12-25
 
 Found while testing DFly2's draft experts split between the GPU and the CPU. The
-fault is in `silu_mul` (`python/sglang/kernels/jit/csrc/exl3/optimized/phases.hpp`),
-which also serves DSPARK's draft and the target's CPU experts. It is not fixed
-here. Whether the target's gates ever go this low has not been measured.
+fault was in `silu_mul` (`python/sglang/kernels/jit/csrc/exl3/optimized/phases.hpp`),
+which also serves DSPARK's draft and the target's CPU experts. It is fixed on
+branch `exl3-silu-overflow` (`59422ba4b5`); see "The fix" at the end of this
+section. Whether the target's gates ever go this low has not been measured.
 
 **What was observed.** The function was copied unchanged into a standalone program
 (GCC 15 from gcc-toolset-15, `-std=c++20`, 128 equal gates, `u` = 1, `act_limit`
@@ -439,9 +440,16 @@ here. Whether the target's gates ever go this low has not been measured.
 `-march=cascadelake` gives the same wrong values as `native`. The `-Ofast` assembly
 divides with `vrcpps`, an approximate reciprocal; `-mno-recip` removes the fault.
 
-**What is inferred.** `exp(-gate)` exceeds fp32 at about gate = -88.72. The
-reciprocal's refinement step would then turn infinity into NaN, and
-`min(NaN, limit)` would return the limit. The NaN itself was not observed.
+**The cause.** `exp(-gate)` exceeds fp32 at gate = -88.72. `-Ofast` divides
+through an approximate reciprocal with a refinement step, and `gate / inf` comes
+out NaN; the vector min then returns its second operand, the limit. A second
+standalone build (same flags, `-march=cascadelake`, GCC 15.2.1) that splits the
+expression printed it: for gates of -88.73 and below the denominator is `inf` and
+the quotient is NaN (bits `ffc00000`), and `-100 / inf` is -0 under `-mno-recip`
+and `-O2`. Between -88.0 and -88.72 the denominator is finite but its reciprocal
+is below the smallest normal fp32, and the result is 0 where about -5e-37 is
+exact. The scalar (`-march=x86-64`) and AVX2 (`x86-64-v3`) builds have the fault
+too.
 
 **It accounts for the tiered bank's error.** Six tokens, eight random experts, two
 of them on the GPU; relative L2 error against fp32 experts decoded from the same
@@ -473,9 +481,72 @@ kernel's int8 activations. The EXL3 weights were decoded by a separate torch
 script; its weight error against FP4 agrees with `conversion-report.json` within
 3e-4 for every expert used. Experts the sample did not reach were not checked.
 
-`test_apply_matches_the_all_gpu_bank_when_gates_overflow_exp` in
-`test/manual/dsv41/test_dfly_exl3_experts_gpu.py` is an expected failure for this
-fault. It turns red once the kernel is fixed; only its tolerance check then stays.
+**The fix.** The exponent is capped: `exp(-max(gate, -87))`. 87 is the largest
+whole exponent whose reciprocal is still a normal fp32 (1.6e-38), so a gate below
+-87 gives `gate * 1.6e-38`. All of the following ran on divix01, the base being
+`3d4c16a1ce`; the dumps, the bench and the timing were built with GCC 15.2.1:
+
+- `test/registered/unit/kernels/test_exl3_cpu_silu.py` calls `silu_mul`, built
+  with the kernel's `-Ofast` at the scalar, AVX2 and AVX-512 tiers, against an
+  fp64 reference for gates from 40 down to -2000. At `7d7b9156ff`, the test
+  without the fix, it is red on all three
+  (`gate -2000 up -3000 act_limit 10: got -100, want 0`); with the fix, 3 passed.
+  Both hold with GCC 14.4.1, the box's default, and with GCC 15.2.1. Only the
+  vectorized part of the loop is wrong: a call on one element passes.
+- Gates above -87 keep their bits. Standalone, 0 of 16,777,216 outputs differ.
+  In the kernel, `exl3_cpu_forward_ab.py` run with input scales 0.05 and 0.2
+  gives 72 of 72 dumps bit-identical between base and fix on each of the four
+  tiers (vnni, bw, avx2, scalar), and the bench's frozen DSV4.1 references
+  verify bit-exact on the fix: 24 bare and 48 through the stack, at the host's
+  tier and at `skylake-avx512`.
+- `run_exl3_cpu_forward_checks.sh check` reports its four compare steps red, as
+  it must. At the harness's own input scales (1.0 and 8.0) 54 of 72 dumps differ
+  on every tier, by up to 1e4: every DSV4.1-shape case and the generic shape at
+  8.0. The base dumps for those cases carry the fault. The 18 identical dumps are
+  the generic shape at 1.0.
+- No measurable cost. Bare DSV4.1 forward, base against fix, 16 workers, 8
+  alternating rounds (`bench/ab.sh`), median p50 in µs: 254.3 / 252.9 for one
+  expert, 751.4 / 743.3 for three, 1266.8 / 1259.5 for five (ratios 0.995,
+  0.989, 0.994). One expert at base ranged from 250.6 to 271.6 over the rounds.
+  The loop alone costs 1.106 against 1.074 ns per element.
+- The tiered bank at input scale 1.0 is within 4.4e-3 of the all-GPU bank.
+  `test_apply_matches_the_all_gpu_bank_when_gates_overflow_exp` in
+  `test/manual/dsv41/test_dfly_exl3_experts_gpu.py`, an expected failure for the
+  fault, is a plain tolerance check again; the file gives 9 passed.
+
+Test selections on the fix (`be3c837423`), through
+`~/.hx/checks/divix01-pytest --gpu`, which reruns each failure at the base:
+
+- `test/registered/unit/kernels/test_dspark*.py test_*expert*.py
+  test_*exl3*.py -q -p no:randomly -n 8`: 2709 passed, 43 skipped, 5 failed. The
+  same selection on the base: 2707 passed, 43 skipped, 4 failed. The three more
+  passes are the new file. Four failures are the base's and fail at master
+  `cd42e9b091` too. The fifth,
+  `test_dspark_shared_cpu_team.py::test_one_team_runs_a_job_of_each_kind_one_after_the_other[draft]`,
+  an ordering check, fails 1 run in 5 alone on the fix and on the base.
+- The 19 files of `test/manual/dsv41` that use CPU experts and the other five
+  `test_dfly_*_gpu.py`, `-q -rxX -p no:randomly -n 8`: 317 passed, 85 skipped,
+  5 failed, 21 errors. Eleven of those 26 fail at the base too
+  (`test_exl3_moe_split_parity_cuda.py`, `test_split_model_calibration_cuda.py`).
+  The other 15 are in `test_dfly_load_gpu.py`, `test_dfly_step_gpu.py`,
+  `test_exl3_cpu_lane_order_cuda.py` and `test_exl3_slot_map_kernels_cuda.py`.
+  Those four files run serially: 42 passed, 2 failed, both trap tests of the
+  slot-map file on a cold cache; that file alone then gave 21 passed in each of
+  three runs, on the fix and on the base.
+- The check script's own test step: 90 passed, 1 failed,
+  `test_cpu_expert_engines_exl3.py::test_each_groups_workers_run_on_its_own_cores`.
+  Alone it fails 7 of 8 runs on the fix and 5 of 8 on the base. The DSV4.1 plan
+  step at `skylake-avx512`: 18 passed.
+
+**Not changed.** The vendored legacy kernel
+`python/sglang/kernels/jit/csrc/exl3/moe_mul1.cpp` holds the same expression,
+and a gpt-oss branch (`sigmoid(1.702 * gate)`) whose exponent overflows below
+about -52. `exl3_ext()` builds it `-Ofast` when the expert engine's CPU experts
+are off and an activation option is set; with CPU experts on, the kernel above
+runs instead. No test here drives it at such gates. The GPTQ INT3 kernel (`-O3`,
+no fast-math) and the host's router sigmoid (the module's flags) divide by
+infinity exactly, and the NVFP4 kernel uses a form that cannot overflow; none of
+the three was run for this.
 
 ## Test selections on `82d55beadf`, 2026-12-24
 
