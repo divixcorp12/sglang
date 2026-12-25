@@ -32,6 +32,7 @@ HOT_GPU_MB = "6144"
 # The hot cache refuses a layer holding fewer than twice its victim lanes. The drafter's 8.24 GiB of GPU experts
 # (DSpark's draft holds 2.25) leaves about 550 slots, under the 640 that production's 8 lanes need over 40 layers.
 VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
+DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
 
 
 class Recipe(msgspec.Struct, frozen=True, kw_only=True):
@@ -52,7 +53,13 @@ class LaunchRecord(msgspec.Struct, frozen=True, kw_only=True):
     hot_gpu_mb: str
 
 
-def dfly_recipe(*, port: int = PORT, hot_gpu_mb: str = HOT_GPU_MB, victim_lanes: str | None = None) -> Recipe:
+def dfly_recipe(
+    *,
+    port: int = PORT,
+    hot_gpu_mb: str = HOT_GPU_MB,
+    victim_lanes: str | None = None,
+    draft_routes_path: str | None = None,
+) -> Recipe:
     """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed."""
     argv = _without_speculative(_private_argv(port=port))
     env = {
@@ -63,6 +70,8 @@ def dfly_recipe(*, port: int = PORT, hot_gpu_mb: str = HOT_GPU_MB, victim_lanes:
     env[HOT_CACHE_ENV] = hot_gpu_mb
     if victim_lanes is not None:
         env[VICTIM_LANES_ENV] = victim_lanes
+    if draft_routes_path is not None:
+        env[DRAFT_ROUTES_ENV] = draft_routes_path
     return Recipe(
         algorithm="DFLY",
         env=env,
@@ -145,9 +154,15 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--hot-gpu-mb", default=HOT_GPU_MB, help="DFLY only; DSPARK keeps production's")
     parser.add_argument("--victim-lanes", help="DFLY only; fewer than production's lowers the hot cache's floor")
+    parser.add_argument("--draft-routes-path", help="DFLY only; append the draft's routed expert ids to this file")
     args = parser.parse_args()
     if args.algorithm == "DFLY":
-        recipe = dfly_recipe(port=args.port, hot_gpu_mb=args.hot_gpu_mb, victim_lanes=args.victim_lanes)
+        recipe = dfly_recipe(
+            port=args.port,
+            hot_gpu_mb=args.hot_gpu_mb,
+            victim_lanes=args.victim_lanes,
+            draft_routes_path=args.draft_routes_path,
+        )
     else:
         recipe = dspark_recipe(port=args.port)
     return serve(recipe=recipe, run_dir=args.run_dir)
