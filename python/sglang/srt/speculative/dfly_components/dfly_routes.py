@@ -87,6 +87,18 @@ def record_draft_inputs(draft_model: nn.Module, directory: str) -> None:
         )
 
 
+def draft_input_rows(directory: str, layer: int) -> int:
+    """How many rows one layer has recorded so far, from its ids file's size."""
+    spec_path = os.path.join(directory, INPUTS_SPEC_FILENAME)
+    ids_path = _ids_path(directory, layer)
+    if not os.path.exists(spec_path) or not os.path.exists(ids_path):
+        return 0
+    with open(spec_path) as source:
+        top_k = json.load(source)["top_k"]
+    return os.path.getsize(ids_path) // (2 * top_k)
+
+
+
 def read_draft_inputs(directory: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
     """One layer's recorded calls, concatenated: rows bfloat16 [N, hidden] and expert ids int16 [N, top_k]."""
     spec_path = os.path.join(directory, INPUTS_SPEC_FILENAME)

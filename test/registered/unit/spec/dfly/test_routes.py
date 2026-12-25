@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.layers.moe.cpu_experts.draft_resident import top_n_resident_set
 from sglang.srt.speculative.dfly_components.dfly_routes import (
+    draft_input_rows,
     read_draft_inputs,
     record_draft_inputs,
     record_draft_routes,
@@ -128,6 +129,14 @@ class TestRecordDraftInputs(CustomTestCase):
         out = self.apply(1, x, [[5, 1, 7], [1, 5, 2]])
 
         self.assertTrue(torch.equal(out, x * 2))
+
+    def test_the_row_count_is_read_without_loading_the_rows(self):
+        self.assertEqual(draft_input_rows(self.directory, 1), 0)
+
+        self.apply(1, self.rows(2, 1.0), [[5, 1, 7], [1, 5, 2]])
+        self.apply(1, self.rows(1, 1.0), [[5, 1, 7]])
+
+        self.assertEqual((draft_input_rows(self.directory, 1), draft_input_rows(self.directory, 0)), (3, 0))
 
     def test_reading_a_directory_nothing_was_recorded_in_is_refused(self):
         with self.assertRaisesRegex(ValueError, "no draft inputs"):
