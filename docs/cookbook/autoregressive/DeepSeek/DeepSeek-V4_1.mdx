@@ -348,8 +348,15 @@ DFly2 is outside the verified matrix, and the Deploy panel and Playground do not
 - **Hardware:** one RTX 5090.
 - **Drafter:** [`AngelSlim/DS-V4.1-Flash-DFly2-B6`](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6). Point `--speculative-draft-model-path` at your local copy.
 
-Start from your existing launch for that setup and remove every `--speculative-dspark-*` flag. Unset `SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS`; DFly2 refuses to launch with it. The drafter's config sets the draft-token count. Its experts stay in GPU memory, which leaves less room for the target's hot-expert cache.
+Start from your existing launch for that setup and remove every `--speculative-dspark-*` flag. Unset `SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS`; DFly2 refuses to launch with it. The drafter's config sets the draft-token count. Its experts stay in GPU memory (8.24 GiB, against 2.25 GiB for the DSpark draft), which roughly halves the target's hot-expert cache. On a 32 GB card the launch is refused at the DSpark recipe's `SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES=8`; set it to `4`.
 
 DFly2 requires CUDA. It does not support HIP (ROCm), DP attention, tensor, pipeline or context parallelism, PD disaggregation, LoRA, HiSparse or grammar-constrained requests.
 
-**Measured result: pending.** No served measurement exists yet. Launch and smoke tests, accept length against DSpark, GSM8K accuracy and timing are all unmeasured, so there is no ship or no-ship recommendation. `benchmarks/dsv41_baseline/dfly/report.md` tracks their status.
+**Measured result (2026-12-24): DFly2 accepts fewer tokens than DSpark on this setup.** On three prompts (a memo, a coding task and a long-context task), three repeats of 512 tokens each, with the same commit serving both drafters:
+
+| Tokens committed per verify | DFly2 | DSpark |
+|---|---|---|
+| Greedy | 3.52 | 3.58 |
+| Temperature 0.6, top-p 0.95 | 3.13 | 3.49 |
+
+DFly2 was ahead only on the long-context prompt. Timing and GSM8K accuracy were not measured, because the comparison stopped at this result. `benchmarks/dsv41_baseline/dfly/report.md` has the commands and run records.

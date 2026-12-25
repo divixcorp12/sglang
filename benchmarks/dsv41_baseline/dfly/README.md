@@ -63,7 +63,12 @@ Each report records the commit, both commands, the recipe environment, the check
 expert format, the KV pool, the configured hot cache and its calibration log lines, and free VRAM after the
 requests.
 
-`--hot-gpu-mb` sets the DFLY arm's starting hot cache. The default, 6144, has not been measured.
+`--hot-gpu-mb` sets the DFLY arm's starting hot cache. At the default, 6144, the startup calibration settled at
+482 slots (2026-12-24).
+
+Serve the DFLY arm with `--victim-lanes 4`. The drafter keeps 8.24 GiB of experts on the GPU, which leaves the hot
+cache fewer slots than production's 8 victim lanes require (16 a layer), and the launch is refused without it.
+The DSPARK arm keeps production's 8.
 
 ## gsm8k
 
@@ -95,7 +100,9 @@ and draft-graph GPU parity receipts exist. If the gate fails, the work stops wit
 
 | Proof | State |
 |---|---|
-| Launch and smoke, DSPARK and DFLY | pending |
-| Accept length, greedy and sampled, and the gate | pending |
-| gsm8k, 200 examples | pending |
-| Timed A/B against `-prod` | pending, not admitted |
+| Launch and smoke, DSPARK and DFLY | passed, 2026-12-24 (DFLY with `--victim-lanes 4`) |
+| Accept length, greedy and sampled, and the gate | DFLY 3.52 / 3.13, DSPARK 3.58 / 3.49; gate failed |
+| gsm8k, 200 examples | not run: the gate failed first |
+| Timed A/B against `-prod` | not admitted |
+
+[report.md](report.md) has the run directories, the per-prompt numbers and the failed bring-up attempts.

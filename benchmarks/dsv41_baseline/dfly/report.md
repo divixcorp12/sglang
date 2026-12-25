@@ -1,9 +1,81 @@
 # DFly2 on DeepSeek V4.1 Flash: experimental delivery report (F220)
 
-**Delivery is not complete.** No served measurement exists, so there is no
-accept-length result, no gsm8k score, no timing and no ship or no-ship
-recommendation. Production is not authorized to change, and neither is moving
-draft experts into the expert engine's tiers.
+**Result: the accept-length gate failed, so the work stops here (C6).** At
+production sampling DFLY commits 3.13 tokens per verify and production's DSPARK
+recipe 3.49, on the same prompts and commit. No served A/B was run and none is
+admitted. Recommendation: do not replace DSPARK with DFly2 on this target.
+Production is not authorized to change, and neither is moving draft experts
+into the expert engine's tiers.
+
+## Served measurement, 2026-12-24
+
+Both arms ran on divix01 at commit `c88bba9aeb`, from
+`/data/models/slang/nvfp4-work/wt-dfly2-serve`, with the commands in the
+[README](README.md). Run directories are under
+`/data/models/slang/nvfp4-work/dfly-ab/20261224/`.
+
+| | DFLY (`bringup-dfly-5`) | DSPARK (`dspark-1`) |
+|---|---|---|
+| Launch | `arm.py DFLY --hot-gpu-mb 6144 --victim-lanes 4` | `arm.py DSPARK` |
+| Launch gate, expert format | passed, EXL3 | passed, EXL3 |
+| KV pool | 409,600 tokens | 409,600 tokens |
+| Hot cache after calibration | 482 slots | 985 slots |
+| Smoke, greedy and 0.6 / 0.95 | passed (`smoke-20261224-200544.json`) | passed (`smoke-20261224-203528.json`) |
+| Accept length, greedy, pooled | 3.52 (4,599 tokens / 1,305 verifies) | 3.58 (4,599 / 1,286) |
+| Accept length, sampled, pooled | **3.13** (4,599 / 1,467) | **3.49** (4,599 / 1,316) |
+| Report | `acceptance-20261224-202000.json` | `acceptance-20261224-204255.json` (carries the gate: `failed`) |
+
+Accept length by prompt (greedy / sampled):
+
+| Prompt | DFLY | DSPARK |
+|---|---|---|
+| memo | 3.14 / 3.21 | 3.28 / 3.52 |
+| code | 3.82 / 3.02 | 4.39 / 4.09 |
+| long_context | 3.69 / 3.19 | 3.26 / 3.04 |
+
+DFLY is ahead only on the long-context prompt. Each cell is three repeats of
+512 tokens, so the per-prompt numbers are small samples; the pooled sampled gap
+(0.36 tokens per verify over about 1,400 verifies an arm) is not.
+
+What the measurement does not show:
+
+- No timing. DFLY's draft ran eagerly (milestone 1). The server log's decode
+  throughput lines average 11.8 tokens/s for DFLY and 23.8 for DSPARK; these
+  are untimed, single-request log lines, not an A/B.
+- No gsm8k run. The gate failed first, and DFLY's verify is DSPARK's unchanged.
+- The model card reports DFly2 above DSpark (4.12 / 3.88 against 3.81 / 3.51 at
+  T = 0 / 1, thinking off) on the full-precision target. This target is EXL3 at
+  2.9 bpw, and production's DSPARK sampled path carries tuning DFLY has none of.
+
+### Memory: the drafter does not fit beside production's hot cache
+
+The drafter holds 8.24 GiB on the GPU (6.7 GiB of it the 384 packed FP4
+experts and their scales); DSPARK's draft holds 2.25 GiB. The difference comes out of the
+target's hot expert cache: 482 slots against 985. The hot cache refuses a layer
+with fewer than twice its victim lanes, and production's 8 lanes need 640 slots
+over 40 layers, so a production-shaped DFLY launch is refused (attempts 1 and
+2). The measured arm ran with 4 victim lanes, which is not production's recipe.
+C1's "otherwise the production DSV4.1 settings" therefore holds for every
+setting but this one.
+
+### Bring-up attempts
+
+Failed attempts are kept on disk beside the passing run.
+
+| Run | Outcome |
+|---|---|
+| `bringup-dfly-1` | refused: 6,144 MiB gives layer 0 14 slots, 16 required |
+| `bringup-dfly-2` | refused: 7,040 MiB leaves layer 18 with 0 slots |
+| `bringup-dfly-3` | 4 victim lanes; KV pin held; first decode raised `IndexError` in `DFlyRequestState.claim` (table sized `size`, request rows run 1..size); the calibration failed on a full hidden-state capture |
+| `bringup-dfly-4` | both fixed; the prefill warm-up's grammar request was refused and ended the launch |
+| `bringup-dfly-5` | healthy; smoke and acceptance passed |
+
+Each defect was fixed with a test that failed first: `test_worker.py`
+(`test_a_request_on_the_pools_last_row_decodes`),
+`test_hot_cache_calibration.py`
+(`test_the_dummy_prefill_captures_hidden_states_only_when_the_real_prefill_does`)
+and `test_dsv41_warmups.py`
+(`test_prefill_shapes_send_no_grammar_request_to_a_dfly_server`).
 
 Records: [evidence manifest](evidence-manifest.json),
 [capability sites](capability-sites.json),
@@ -15,9 +87,9 @@ Records: [evidence manifest](evidence-manifest.json),
   comparisons are to be cited from F220's hx final-gate receipts; until then
   every manifest entry stays `pending`.
 
-The served proofs have not been run; they are owner-started. The
-[README](README.md) in this directory has the commands. The DFly2 section of
-`DeepSeek-V4_1.mdx` (section 3.7, C8) exists and records the result as pending.
+The served proofs are owner-started; the [README](README.md) in this directory
+has the commands. The DFly2 section of `DeepSeek-V4_1.mdx` (section 3.7, C8)
+records the measured result.
 
 ## Results
 
@@ -26,17 +98,15 @@ The served proofs have not been run; they are owner-started. The
 | Component tests (CPU) | C2, C3 | pending receipt |
 | Context parity, graph capture, real load, finite step (GPU) | C1, C3, C4 | pending receipt |
 | Existing tests, branch against `cd42e9b091` | C7 | pending receipt |
-| Launch and smoke, greedy and temperature 0.6 / top-p 0.95 | C1 | pending: not yet run (owner-started), see [README](README.md) |
-| Accept length, DFLY and DSPARK | C5 | pending: not yet run (owner-started), see [README](README.md) |
-| gsm8k, 200 examples | S§2 | pending: not yet run (owner-started), see [README](README.md) |
-| Served A/B against `-prod` | C6 | pending, not admitted until the accept-length gate passes |
+| Launch and smoke, greedy and temperature 0.6 / top-p 0.95 | C1 | passed with 4 victim lanes; refused with production's 8 (see Memory) |
+| Accept length, DFLY and DSPARK | C5 | measured: 3.52 / 3.13 against 3.58 / 3.49 (greedy / sampled) |
+| gsm8k, 200 examples | S§2 | not run: the gate failed first |
+| Served A/B against `-prod` | C6 | not admitted: the accept-length gate failed |
 | Unchanged production | C7 | static search only; diff and checkout check pending |
 
-The accept-length gate is **pending, not negative**. Milestone-2 work (packed
-FP4 kernel, draft CUDA graph, timed arm) stays deferred: no parity or speed
-claim is made. A result below DSPARK's at production sampling ends the work
-there; a result at least equal admits milestone 2, and this report then needs
-the optimization and A/B evidence.
+The accept-length gate is **negative**. The packed FP4 kernel and the draft
+CUDA graph are in the tree with their GPU parity tests, but neither was served
+or timed: no speed claim is made, and the timed arm was not built.
 
 ## Red receipts
 
@@ -78,9 +148,8 @@ each category. In short:
 
 ## Open points for bring-up
 
-- Confirm the 409,600-token KV pin on a real launch. DFLY takes the
-  non-speculative answer from the post-capture KV sizing rule, unlike DSPARK;
-  a missed pin is a failed launch.
-- `HOT_GPU_MB` in `arm.py` is a starting value that has not been measured.
+- The 409,600-token KV pin held on the real launch (`bringup-dfly-5`).
+- `HOT_GPU_MB` in `arm.py` (6,144) starts the cache at 497 slots; the startup
+  calibration settled at 482.
 - The top-k capture's `max_rows` must cover the largest padded verify batch
   (batch bucket times 6): rows beyond it are dropped without an error.
