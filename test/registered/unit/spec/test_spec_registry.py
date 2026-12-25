@@ -216,6 +216,7 @@ class TestServerArgsHook(_RegistryIsolated):
             speculative_moe_runner_backend=None,
             moe_runner_backend="auto",
             speculative_algorithm="my_handle_args",
+            speculative_dfly_expert_path=None,
             speculative_use_block_verification=False,
             decrypted_draft_config_file=None,
             trust_remote_code=False,

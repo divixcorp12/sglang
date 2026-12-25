@@ -37,6 +37,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 scheduler._record_kv_event_lora_name = MagicMock()
                 scheduler.spec_algorithm = SimpleNamespace(
                     is_dflash_family=lambda: False,
+                    is_dfly=lambda: False,
                     is_uno=lambda: False,
                 )
                 scheduler._add_request_to_queue = MagicMock()
