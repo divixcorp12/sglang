@@ -34,6 +34,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.dfly_components.dfly_expert_dir import (
+    DFlyExpertDirSpec,
+    write_expert_dir_spec,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -258,6 +262,41 @@ class TestDflyLaunch(DraftDirTestCase):
         config["text_config"]["hidden_size"] = 4096
         write_config(self.draft_path, config)
         self.assert_refused(self.launch_args(), r"hidden_size")
+
+    def expert_dir(self, *, num_layers: int = NUM_DRAFT_LAYERS) -> str:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        spec = DFlyExpertDirSpec(num_layers=num_layers, num_experts=128, bits=4)
+        write_expert_dir_spec(directory.name, spec, source={})
+        return directory.name
+
+    def test_admits_a_converted_expert_directory_that_fits_the_drafter(self):
+        self.assert_accepted(
+            self.launch_args(speculative_dfly_expert_path=self.expert_dir())
+        )
+
+    def test_refuses_an_expert_directory_it_cannot_serve(self):
+        for label, path, cause in (
+            ("not converted", self.draft_path, r"not a converted DFly expert"),
+            ("other drafter", self.expert_dir(num_layers=2), r"num_layers"),
+        ):
+            with self.subTest(label):
+                self.assert_refused(
+                    self.launch_args(speculative_dfly_expert_path=path), cause
+                )
+
+    def test_the_expert_directory_is_dflys_alone(self):
+        for algorithm in (None, "DSPARK"):
+            with self.subTest(algorithm=algorithm):
+                self.assert_refused(
+                    self.launch_args(
+                        speculative_algorithm=algorithm,
+                        speculative_draft_model_path=None,
+                        speculative_dfly_expert_path=self.expert_dir(),
+                    ),
+                    r"speculative-dfly-expert-path",
+                )
+
 
     def test_refuses_hip_behind_the_cuda_device_string(self):
         platform = SimpleNamespace(is_hip=True)

@@ -59,6 +59,7 @@ def dfly_recipe(
     hot_gpu_mb: str = HOT_GPU_MB,
     victim_lanes: str | None = None,
     draft_routes_path: str | None = None,
+    expert_path: str | None = None,
 ) -> Recipe:
     """Production's recipe with the drafter swapped for DFly2 and the DSpark draft settings removed."""
     argv = _without_speculative(_private_argv(port=port))
@@ -72,11 +73,11 @@ def dfly_recipe(
         env[VICTIM_LANES_ENV] = victim_lanes
     if draft_routes_path is not None:
         env[DRAFT_ROUTES_ENV] = draft_routes_path
-    return Recipe(
-        algorithm="DFLY",
-        env=env,
-        argv=(*argv, "--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT),
-    )
+    draft_flags = ["--speculative-algorithm", "DFLY", "--speculative-draft-model-path", DRAFT]
+    if expert_path is not None:
+        draft_flags += ["--speculative-dfly-expert-path", expert_path]
+    return Recipe(algorithm="DFLY", env=env, argv=(*argv, *draft_flags))
+
 
 
 def dspark_recipe(*, port: int = PORT) -> Recipe:
@@ -155,6 +156,7 @@ def main() -> int:
     parser.add_argument("--hot-gpu-mb", default=HOT_GPU_MB, help="DFLY only; DSPARK keeps production's")
     parser.add_argument("--victim-lanes", help="DFLY only; fewer than production's lowers the hot cache's floor")
     parser.add_argument("--draft-routes-path", help="DFLY only; append the draft's routed expert ids to this file")
+    parser.add_argument("--expert-path", help="DFLY only; directory of the draft experts converted to EXL3")
     args = parser.parse_args()
     if args.algorithm == "DFLY":
         recipe = dfly_recipe(
@@ -162,6 +164,7 @@ def main() -> int:
             hot_gpu_mb=args.hot_gpu_mb,
             victim_lanes=args.victim_lanes,
             draft_routes_path=args.draft_routes_path,
+            expert_path=args.expert_path,
         )
     else:
         recipe = dspark_recipe(port=args.port)

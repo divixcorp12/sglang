@@ -73,6 +73,15 @@ def test_the_dfly_arm_records_draft_routes_only_when_given_a_path():
     assert arm.dfly_recipe(draft_routes_path="/tmp/routes.jsonl").env[DRAFT_ROUTES_ENV] == "/tmp/routes.jsonl"
 
 
+def test_the_dfly_arm_takes_exl3_experts_only_when_given_a_directory():
+    released, converted = arm.dfly_recipe(), arm.dfly_recipe(expert_path="/converted")
+    assert "--speculative-dfly-expert-path" not in released.argv
+    assert _value(list(converted.argv), "--speculative-dfly-expert-path") == "/converted"
+    assert _without(converted.argv, ("--speculative-dfly-expert-path",)) == list(released.argv)
+    assert converted.env == released.env
+
+
+
 def test_the_dspark_arm_is_the_production_recipe_on_a_private_port():
     recipe = arm.dspark_recipe()
     production = arm_env.ServerArgs.prod().argv()
