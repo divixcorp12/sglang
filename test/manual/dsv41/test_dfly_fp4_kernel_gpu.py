@@ -138,13 +138,14 @@ class TestPackedExpertKernel(CustomTestCase):
         """Scales from 2 ** -126 to 2 ** 100, so one output's error must not hide
         behind another's magnitude."""
         bank = random_bank(seed=3)
+        generator = torch.Generator(device="cuda").manual_seed(3)
         for name in ("w1_scale", "w3_scale", "w2_scale"):
             scale = getattr(bank, name)
             scale[:, 0::4], scale[:, 1::4], scale[:, 2::4] = 1, 27, 227
             if name == "w2_scale":
                 scale[:, 3::4] = 127
             else:
-                scale[:, 3::4] = torch.randint_like(scale[:, 3::4], 1, 228)
+                scale[:, 3::4].random_(1, 228, generator=generator)
         x, expert_ids, weights = random_inputs(num_tokens=6, seed=3)
         self.assert_kernel_ran(x, expert_ids)
         reference = bank.apply(x, expert_ids, weights).double()
