@@ -245,6 +245,8 @@ class DFlyWorker(BaseSpecWorker):
             eager_reason = "decode graphs are disabled"
         elif stream_config().draft.disable_graph:
             eager_reason = "SGLANG_EXPERT_STREAM_DISABLE_DRAFT_GRAPH is set"
+        elif envs.SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH.get():
+            eager_reason = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH records the routes on the host"
         elif available_gb < 1.0:
             eager_reason = f"only {available_gb:.2f} GB of GPU memory is available"
         else:

@@ -398,7 +398,6 @@ class TestDraftGraphs(WorkerTestCase):
 
         self.proposer.capture_graphs.assert_not_called()
 
-
     def test_release_drops_the_draft_graphs(self):
         """The startup calibration tears its trial capture down through this."""
         self.worker.release_cuda_graphs()

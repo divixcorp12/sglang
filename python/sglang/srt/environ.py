@@ -843,7 +843,8 @@ class Envs:
     # DFly speculative decoding
     # ===================================================================
     # Append each draft MoE call's routed expert ids to this file as JSON lines ({"layer", "ids"}). Costs a device
-    # sync per draft layer; the lines are what cpu_experts/draft_resident.py ranks. "" is off.
+    # sync per draft layer and keeps the draft eager (no draft graph); the lines are what
+    # cpu_experts/draft_resident.py ranks. "" is off.
     SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH = EnvStr("")
 
     # ===================================================================
