@@ -17,7 +17,10 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
     get_or_create_global_graph_memory_pool,
 )
-from sglang.srt.speculative.dfly_components.dfly_fp4 import DFlyExpertBank
+from sglang.srt.speculative.dfly_components.dfly_fp4 import (
+    DFlyExpertBank,
+    decode_fp4_packed,
+)
 from sglang.srt.speculative.dfly_components.dfly_loader import _FP32_NAMES
 from sglang.srt.speculative.dfly_components.dfly_model import (
     DFlyAttentionShape,
@@ -60,6 +63,29 @@ def draw_bank(generator):
                 *span, (NUM_EXPERTS, rows, columns // width), generator=generator
             ).to(CUDA, torch.uint8)
     return DFlyExpertBank(**packed, swiglu_limit=10.0, packed_kernel=True)
+
+
+class GatheredDenseExperts:
+    """A bank of another weight format: the same maths over dense weights, gathered
+    by expert id in fixed shapes."""
+
+    def __init__(self, bank):
+        self.limit = bank.swiglu_limit
+        self.w1, self.w3, self.w2 = (
+            decode_fp4_packed(getattr(bank, name), getattr(bank, f"{name}_scale"))
+            for name in ("w1", "w3", "w2")
+        )
+
+    def can_capture(self, x, *, num_selected):
+        return True
+
+    def apply(self, x, expert_ids, weights):
+        w1, w3, w2 = (w[expert_ids] for w in (self.w1, self.w3, self.w2))
+        gate = torch.einsum("tkih,th->tki", w1, x.float()).clamp(max=self.limit)
+        value = torch.einsum("tkih,th->tki", w3, x.float())
+        middle = nn.functional.silu(gate) * value.clamp(-self.limit, self.limit)
+        out = torch.einsum("tkhi,tki,tk->th", w2, middle, weights.float())
+        return out.to(x.dtype)
 
 
 def build_model(*, dense_dtype=torch.bfloat16):
@@ -305,6 +331,34 @@ class TestDFlyDraftGraph(CustomTestCase):
         )
         self.assertEqual(self.capture(), ())
         self.draft_graphed(replays=False, step=1, params=[GREEDY])
+
+    def test_a_bank_of_another_format_replays_without_graph_changes(self):
+        fp32 = dict(dtype=torch.float32)
+        reference, self.model = (
+            build_model(dense_dtype=torch.float32) for _ in range(2)
+        )
+        for packed, dense in zip(reference.layers, self.model.layers):
+            bank = packed.ffn.routed_experts
+            dense.ffn.routed_experts = GatheredDenseExperts(bank)
+            packed.ffn.routed_experts = msgspec.structs.replace(
+                bank, packed_kernel=False
+            )
+        self.graphed, eager, fp4 = (
+            Drafter(model, reader=FakeContextReader(**fp32), hidden_dtype=torch.float32)
+            for model in (self.model, self.model, reference)
+        )
+        self.addCleanup(self.graphed.proposer.release_graphs)
+        self.assertEqual(self.capture(), CAPTURED)
+        atol, rtol = REFERENCE_TOLERANCE
+        for step in (1, 2):
+            kwargs = dict(step=step, params=[GREEDY, SAMPLED])
+            replayed = self.draft_graphed(replays=True, **kwargs)
+            self.assert_same_draft(replayed, eager.draft_copy(**kwargs))
+            tokens, logits = fp4.draft_copy(**kwargs)
+            error = (replayed[1] - logits).abs()
+            print(f"dfly_draft_graph dense bank: {error.max().item():.3e}")
+            self.assertTrue(bool((error <= atol + rtol * logits.abs()).all()))
+            self.assertEqual(replayed[0].tolist(), tokens.tolist())
 
     def test_a_draft_outlives_another_graph_of_the_shared_pool(self):
         """The target's verify graph replays between a draft and its acceptance."""
