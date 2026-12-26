@@ -3,6 +3,7 @@
 import hashlib
 import json
 import queue
+import re
 import shutil
 import threading
 from collections import deque
@@ -12,6 +13,14 @@ from typing import Any, Callable, Optional
 import msgspec
 import numpy as np
 import torch
+
+from sglang.srt.managers.schedule_batch import FINISH_ABORT
+from sglang.srt.speculative.dspark_components.dspark_confidence_cut import (
+    is_serving_rid,
+)
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    verify_logits_adjustments_are_noop,
+)
 
 SESSION_ARRAY_DTYPES: dict[str, np.dtype] = {
     name: np.dtype(dtype)
@@ -260,6 +269,32 @@ class SessionWriter:
 SESSION_SCHEMA_VERSION = 1
 
 
+# A session id names a directory; 255 is the file system's name limit.
+_SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}")
+
+
+def _adjustment_reason(*, sampling_info, has_grammar) -> Optional[str]:
+    """Why the verify's logits are not the target's raw logits, or None."""
+    if has_grammar:
+        return "grammar"
+    if not verify_logits_adjustments_are_noop(sampling_info):
+        return (
+            "verify logit adjustments are not a no-op "
+            "(custom logit processor, penalty or logit bias)"
+        )
+    return None
+
+
+def _lost_reason(req) -> Optional[str]:
+    """Why the request's open session can no longer be published, or None."""
+    # is_retracted is cleared when the request is prefilled again; the stain stays.
+    if req.retracted_stain:
+        return "retraction"
+    if isinstance(req.finished_reason, FINISH_ABORT):
+        return f"abort: {req.finished_reason.message}"
+    return None
+
+
 class CaptureConfig(msgspec.Struct, frozen=True, kw_only=True):
     """What the recorder needs to know about the launch; window is in rows, block_size in drafts."""
 
@@ -289,6 +324,8 @@ class _OpenSession(msgspec.Struct, kw_only=True):
     # Set by the finish notice; the session closes once no verify of it is launched.
     finish_reason: Optional[dict] = None
     response_len: int = 0
+    # Set once; the session is then dropped as soon as no verify of it is launched.
+    drop_reason: Optional[str] = None
 
 
 class TrainingCaptureRecorder:
@@ -307,6 +344,8 @@ class TrainingCaptureRecorder:
         self._values_per_row = len(config.target_layer_ids) * config.values_per_layer
         self._columns = config.block_size + 1
         self._sessions: dict[str, _OpenSession] = {}
+        # Refused requests that have not ended, so a later chunk is not judged again.
+        self._unrecorded: dict[str, Any] = {}
         # The session and chunk end of the prefill step being run.
         self._prefill: Optional[tuple[_OpenSession, int]] = None
         # Reductions of the decode step being run, until take_verify stages them.
@@ -321,7 +360,9 @@ class TrainingCaptureRecorder:
         session = self._session_at_prefill(
             req=req, sampling_info=sampling_info, has_grammar=has_grammar
         )
-        self._prefill = (session, prefix_lens[0] + extend_lens[0])
+        self._prefill = (
+            None if session is None else (session, prefix_lens[0] + extend_lens[0])
+        )
 
     def wrap_target_sample(self, sample: Callable) -> Callable:
         """sample, but reading the first token's raw logits before it overwrites them."""
@@ -368,7 +409,9 @@ class TrainingCaptureRecorder:
         )
 
     def take_draft_probs(self, *, reqs, sampling_info, has_grammar, corrected_logits):
-        if self._only_request(reqs).rid not in self._sessions:
+        if not self._records_step(
+            reqs=reqs, sampling_info=sampling_info, has_grammar=has_grammar
+        ):
             return
         self._step.update(
             reduce_draft_probs(
@@ -379,7 +422,9 @@ class TrainingCaptureRecorder:
     def take_target_logits(
         self, *, reqs, sampling_info, has_grammar, next_token_logits
     ):
-        if self._only_request(reqs).rid not in self._sessions:
+        if not self._records_step(
+            reqs=reqs, sampling_info=sampling_info, has_grammar=has_grammar
+        ):
             return
         self._step.update(
             reduce_target_logits(
@@ -402,7 +447,7 @@ class TrainingCaptureRecorder:
     ):
         session = self._sessions.get(self._only_request(reqs).rid)
         step, self._step = self._step, {}
-        if session is None:
+        if session is None or session.drop_reason is not None:
             self._launched.append(None)
             return
         self._check_row_width(hidden_states)
@@ -424,27 +469,30 @@ class TrainingCaptureRecorder:
         """Hand the oldest launched verify to the writer, keeping its committed rows only."""
         self._writer.raise_if_failed()
         entry = self._launched.popleft()
-        if entry is None:
-            return
-        session, staged = entry
-        arrays = staged.take()
-        num_committed = int(arrays["commit_len"][0])
-        num_correct = int(num_correct_drafts_per_req[0])
-        if num_correct != num_committed - 1:
-            raise RuntimeError(
-                f"training capture: {num_correct} accepted drafts reported for "
-                f"{session.req.rid}, but the verify committed {num_committed} tokens"
-            )
-        self._drain_prefill(session)
-        self._append_verify(
-            session=session, arrays=arrays, num_committed=num_committed
-        )
-        if session.finish_reason is not None and not self._has_launched(session):
-            self._close(session)
+        if entry is not None:
+            session, staged = entry
+            arrays = staged.take()
+            num_committed = int(arrays["commit_len"][0])
+            num_correct = int(num_correct_drafts_per_req[0])
+            if num_correct != num_committed - 1:
+                raise RuntimeError(
+                    f"training capture: {num_correct} accepted drafts reported for "
+                    f"{session.req.rid}, but the verify committed {num_committed} tokens"
+                )
+            if session.drop_reason is None:
+                self._drain_prefill(session)
+                self._append_verify(
+                    session=session, arrays=arrays, num_committed=num_committed
+                )
+            ended = session.finish_reason or session.drop_reason
+            if ended is not None and not self._has_launched(session):
+                self._close(session)
+        self._sweep()
 
     def finish_request(self, *, rid: str):
-        """Publish the request's session, after any verify of it still launched."""
+        """Publish or drop the request's session, after any verify of it still launched."""
         self._writer.raise_if_failed()
+        self._unrecorded.pop(rid, None)
         session = self._sessions.get(rid)
         if session is None or session.finish_reason is not None:
             return
@@ -466,14 +514,74 @@ class TrainingCaptureRecorder:
 
     def _session_at_prefill(
         self, *, req, sampling_info, has_grammar
-    ) -> _OpenSession:
-        """The request's open session, opened at its first prefill chunk."""
+    ) -> Optional[_OpenSession]:
+        """The request's open session, judged and opened at its first prefill chunk."""
+        self._sweep()
         session = self._sessions.get(req.rid)
-        if session is None:
-            self._writer.open_session(session_id=req.rid)
-            session = _OpenSession(req=req, prompt_len=len(req.origin_input_ids))
-            self._sessions[req.rid] = session
+        if session is not None:
+            # Still open after the sweep: a verify of the retracted request is launched.
+            if req.retracted_stain:
+                self._reject(session=session, reason="retraction")
+                return None
+            return session if session.drop_reason is None else None
+        # A retracted request had its line when its session was refused or dropped.
+        if req.retracted_stain or self._unrecorded.get(req.rid) is req:
+            return None
+        reason = self._refusal(
+            rid=req.rid, sampling_info=sampling_info, has_grammar=has_grammar
+        )
+        if reason is not None:
+            self._writer.drop(session_id=req.rid, reason=reason)
+            self._unrecorded[req.rid] = req
+            return None
+        self._writer.open_session(session_id=req.rid)
+        session = _OpenSession(req=req, prompt_len=len(req.origin_input_ids))
+        self._sessions[req.rid] = session
         return session
+
+    def _refusal(self, *, rid: str, sampling_info, has_grammar) -> Optional[str]:
+        """Why a new request is not recorded, or None."""
+        if not is_serving_rid(rid):
+            return "warm-up or health-check request"
+        if _SAFE_SESSION_ID.fullmatch(rid) is None:
+            return "request id is not a safe directory name"
+        reason = _adjustment_reason(
+            sampling_info=sampling_info, has_grammar=has_grammar
+        )
+        if reason is not None:
+            return reason
+        if self._writer.session_exists(session_id=rid):
+            return "a session with this id already exists"
+        return None
+
+    def _records_step(self, *, reqs, sampling_info, has_grammar) -> bool:
+        """Whether this decode step is recorded, judging its request again."""
+        session = self._sessions.get(self._only_request(reqs).rid)
+        if session is None or session.drop_reason is not None:
+            return False
+        reason = _adjustment_reason(
+            sampling_info=sampling_info, has_grammar=has_grammar
+        )
+        if reason is not None:
+            self._reject(session=session, reason=reason)
+        return reason is None
+
+    def _reject(self, *, session: _OpenSession, reason: str):
+        """Drop the session, now or once its launched verifies have settled."""
+        if session.drop_reason is None:
+            session.drop_reason = reason
+        if not self._has_launched(session):
+            self._close(session)
+
+    def _sweep(self):
+        """Drop what ended without a notice: an aborted prefill chunk raises none."""
+        for rid, req in list(self._unrecorded.items()):
+            if req.finished_reason is not None or req.retracted_stain:
+                del self._unrecorded[rid]
+        for session in list(self._sessions.values()):
+            reason = _lost_reason(session.req)
+            if reason is not None and not self._has_launched(session):
+                self._reject(session=session, reason=reason)
 
     def _check_row_width(self, hidden_states: torch.Tensor):
         if hidden_states.shape[-1] != self._values_per_row:
@@ -570,9 +678,16 @@ class TrainingCaptureRecorder:
         session.verifies_without_draft_probs += not has_probs
 
     def _close(self, session: _OpenSession):
-        """Publish a finished session: the one place a finished request is judged."""
-        self._drain_prefill(session)
+        """Publish or drop an ended session; no verify of it may still be launched."""
         del self._sessions[session.req.rid]
+        reason = session.drop_reason or _lost_reason(session.req)
+        if reason is not None:
+            # Taking the staged reads returns their buffers to the pool.
+            for staged in session.prefill:
+                staged.take()
+            self._writer.drop(session_id=session.req.rid, reason=reason)
+            return
+        self._drain_prefill(session)
         self._writer.publish(session_id=session.req.rid, meta=self._meta(session))
 
     def _meta(self, session: _OpenSession) -> dict:

@@ -83,9 +83,12 @@ class _Request:
             output_ids=[],
             finished_reason=None,
             finished_len=None,
+            retracted_stain=False,
             sampling_params=SamplingParams(temperature=0.5, stop_token_ids=[1]),
         )
         self.prompt_len = prompt_len
+        self.sampling_info = None
+        self.has_grammar = False
         self.generated = []
         self.features = {}
         self.target_rows = []
@@ -106,8 +109,8 @@ class _Request:
         recorder = self.harness.recorder
         recorder.begin_prefill(
             reqs=[self.req],
-            sampling_info=None,
-            has_grammar=False,
+            sampling_info=self.sampling_info,
+            has_grammar=self.has_grammar,
             prefix_lens=[start],
             extend_lens=[end - start],
         )
@@ -151,8 +154,8 @@ class _Request:
             corrected = self.logits(BLOCK)
             recorder.take_draft_probs(
                 reqs=[self.req],
-                sampling_info=None,
-                has_grammar=False,
+                sampling_info=self.sampling_info,
+                has_grammar=self.has_grammar,
                 corrected_logits=corrected[None],
             )
             self.draft_rows.append(torch.softmax(corrected, dim=-1))
@@ -160,8 +163,8 @@ class _Request:
             self.draft_rows.append(None)
         recorder.take_target_logits(
             reqs=[self.req],
-            sampling_info=None,
-            has_grammar=False,
+            sampling_info=self.sampling_info,
+            has_grammar=self.has_grammar,
             next_token_logits=target_logits,
         )
         recorder.take_verify(
