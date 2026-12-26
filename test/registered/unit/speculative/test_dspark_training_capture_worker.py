@@ -4,6 +4,7 @@
 read; only the stage that hosts no draft goes through the real constructor, which returns early.
 """
 
+import contextlib
 import sys
 from types import MethodType, SimpleNamespace
 from unittest import mock
@@ -11,7 +12,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.speculative.dspark_components import dspark_worker_v2 as dw
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -59,7 +60,6 @@ def _construction_worker():
         draft_model=SimpleNamespace(stages=[SimpleNamespace(self_attn=attention)]),
         _draft_is_moe=True,
         _verify_planner=SimpleNamespace(mode_value="static"),
-        _target_hidden_projection_enabled=False,
         _greedy_draft=False,
         _simulate_acc_len=0.0,
         gamma=5,
@@ -85,6 +85,7 @@ class TestTrainingCaptureConstruction(CustomTestCase):
         with (
             CAPTURE_DIR.override("/capture"),
             get_parallel().override(tp_size=1, pp_size=1, dp_size=1),
+            get_disagg().override(disaggregation_mode="null"),
             mock.patch.object(
                 dw, "get_schedule", return_value=SimpleNamespace(max_running_requests=max_running_requests)
             ),
@@ -106,7 +107,7 @@ class TestTrainingCaptureConstruction(CustomTestCase):
                 pp_size=1,
                 dp_size=1,
                 verify_mode="static",
-                target_hidden_is_projected=False,
+                disaggregation_mode="null",
                 greedy_draft=False,
                 simulate_acc_len=0.0,
                 vocab_size=129280,
@@ -133,6 +134,36 @@ class TestTrainingCaptureConstruction(CustomTestCase):
         self.assertIsNone(vars(worker)["_training_capture"])
         worker.on_verify_complete_cpu([2])
         worker.note_request_finished(rid="r0", natural_stop=True)
+
+
+class TestProjectedFeaturesRefusal(CustomTestCase):
+    def _init_backends(self, *, recorder):
+        worker = SimpleNamespace(
+            _training_capture=recorder,
+            _hosts_draft=True,
+            _draft_worker=SimpleNamespace(init_attention_backends=lambda: None),
+            _draft_context=contextlib.nullcontext,
+            _draft_is_moe=True,
+            draft_model=None,
+            target_worker=SimpleNamespace(model_runner=SimpleNamespace(model=None)),
+            model_runner=SimpleNamespace(model_config=None, attn_backend=None),
+        )
+        # The V4 draft always configures projection off, so only a stub can turn it on.
+        with (
+            get_parallel().override(tp_rank=1),
+            mock.patch.object(dw, "draft_pp_context", contextlib.nullcontext),
+            mock.patch.object(dw, "mambaish_config", return_value=None),
+            mock.patch.object(dw, "_configure_target_hidden_projection", return_value=True),
+        ):
+            dw.DSparkWorkerV2.init_attention_backends(worker)
+        return worker
+
+    def test_projected_features_are_refused_with_capture_on(self):
+        with self.assertRaisesRegex(ValueError, "cannot record this launch: target features are projected"):
+            self._init_backends(recorder=_LoggingRecorder(log=[]))
+
+    def test_projected_features_launch_with_capture_off(self):
+        self.assertTrue(self._init_backends(recorder=None)._target_hidden_projection_enabled)
 
 
 def _prefill_worker(*, log, recorder):

@@ -723,6 +723,13 @@ class TrainingCaptureRecorder:
         )
 
 
+def launch_refusal(violations: list[str]) -> ValueError:
+    """The one error for a launch capture cannot record, naming every violation."""
+    return ValueError(
+        f"DSPARK training capture cannot record this launch: {'; '.join(violations)}"
+    )
+
+
 def build_training_capture(
     *,
     max_running_requests: int,
@@ -731,7 +738,7 @@ def build_training_capture(
     pp_size: int,
     dp_size: int,
     verify_mode: str,
-    target_hidden_is_projected: bool,
+    disaggregation_mode: str,
     greedy_draft: bool,
     simulate_acc_len: float,
     vocab_size: int,
@@ -750,6 +757,10 @@ def build_training_capture(
     draft_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K.get()
 
     violations = []
+    if disaggregation_mode != "null":
+        violations.append(
+            f"disaggregation_mode={disaggregation_mode} (needs a node that is neither prefill nor decode)"
+        )
     if max_running_requests > 1 and not envs.SGLANG_ENABLE_REQUEST_TURNS.get():
         violations.append(
             f"max_running_requests={max_running_requests} needs SGLANG_ENABLE_REQUEST_TURNS"
@@ -761,8 +772,6 @@ def build_training_capture(
             violations.append(f"{name}={size} (needs 1)")
     if verify_mode != "static":
         violations.append(f"SGLANG_RAGGED_VERIFY_MODE={verify_mode} (needs static)")
-    if target_hidden_is_projected:
-        violations.append("target features are projected")
     if greedy_draft:
         violations.append(
             "SGLANG_DSPARK_USE_GREEDY_DRAFT is on (the draft keeps no step logits)"
@@ -776,9 +785,7 @@ def build_training_capture(
         if not 1 <= top_k <= vocab_size:
             violations.append(f"{field.name}={top_k} (needs 1 to {vocab_size})")
     if violations:
-        raise ValueError(
-            f"DSPARK training capture cannot record this launch: {'; '.join(violations)}"
-        )
+        raise launch_refusal(violations)
 
     try:
         server_commit = subprocess.run(

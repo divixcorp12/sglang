@@ -96,6 +96,7 @@ from sglang.srt.speculative.dspark_components.dspark_top_prob_gate import (
 )
 from sglang.srt.speculative.dspark_components.dspark_training_capture import (
     build_training_capture,
+    launch_refusal,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
@@ -621,7 +622,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             pp_size=parallel.pp_size,
             dp_size=parallel.dp_size,
             verify_mode=self._verify_planner.mode_value,
-            target_hidden_is_projected=self._target_hidden_projection_enabled,
+            disaggregation_mode=get_disagg().disaggregation_mode,
             greedy_draft=self._greedy_draft,
             simulate_acc_len=self._simulate_acc_len,
             vocab_size=model_config.vocab_size,
@@ -780,6 +781,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_model=self.draft_model,
             is_deepseek_v4_draft=self._draft_is_moe,
         )
+        # Capture is refused here rather than at construction: projection is not known until now.
+        if self._training_capture is not None and self._target_hidden_projection_enabled:
+            raise launch_refusal(["target features are projected"])
         if self._target_hidden_projection_enabled and get_parallel().tp_rank == 0:
             logger.info(
                 "DSpark prefill target-hidden projection runs before "
@@ -791,6 +795,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
