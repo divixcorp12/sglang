@@ -95,6 +95,36 @@ def test_published_session_holds_the_appended_bytes_and_their_hashes(tmp_path, w
     assert not (tmp_path / "partial" / "s").exists()
 
 
+def test_probe_appends_publish_one_file_with_its_total_shape(tmp_path, writer):
+    logits = np.arange(18, dtype=np.float32).reshape(3, 2, 3)
+    confidence = np.array([[0.25, 0.5]], dtype=np.float32)
+    writer.open_session(session_id="s")
+    writer.append(session_id="s", arrays={"probe_step_logits.f32": logits[:1]})
+    writer.append(
+        session_id="s",
+        arrays={
+            "probe_step_logits.f32": logits[1:],
+            "probe_confidence.f32": confidence,
+        },
+    )
+    writer.publish(session_id="s", meta={})
+    writer.close()
+
+    session = tmp_path / "sessions" / "s"
+    records = json.loads((session / "meta.json").read_text())["files"]
+    for name, array in (
+        ("probe_step_logits.f32", logits),
+        ("probe_confidence.f32", confidence),
+    ):
+        data = array.tobytes()
+        assert (session / name).read_bytes() == data
+        assert records[name] == {
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "shape": list(array.shape),
+        }
+
+
 def test_array_files_are_the_format_s_fifteen():
     assert {name: d.str for name, d in capture.SESSION_ARRAY_DTYPES.items()} == {
         "features.bf16": "<u2",
@@ -133,6 +163,13 @@ def test_an_array_of_another_dtype_is_refused_not_cast(tmp_path, writer, dtype):
     writer.close()
 
     assert (tmp_path / "partial" / "s" / TOKENS).read_bytes() == b""
+
+
+def test_a_probe_array_of_another_dtype_is_refused_not_cast(writer):
+    writer.open_session(session_id="s")
+    wide = np.zeros((1, 2), dtype=np.float64)
+    with pytest.raises(ValueError, match="probe_confidence.f32"):
+        writer.append(session_id="s", arrays={"probe_confidence.f32": wide})
 
 
 def test_a_full_queue_blocks_the_caller_and_loses_nothing(tmp_path, monkeypatch):
@@ -181,6 +218,8 @@ def test_a_writer_error_wakes_a_blocked_put_and_is_raised_with_its_cause(
 def test_drop_removes_the_partial_directory_and_logs_each_reason(tmp_path, writer):
     writer.open_session(session_id="s")
     writer.append(session_id="s", arrays=_tokens(1))
+    probe = np.zeros((1, 2), dtype=np.float32)
+    writer.append(session_id="s", arrays={"probe_confidence.f32": probe})
     writer.drop(session_id="s", reason="abort")
     writer.drop(session_id="never-opened", reason="grammar")
     writer.close()

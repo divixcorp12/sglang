@@ -21,6 +21,7 @@ CONFIDENCE_CUT_ENV = "SGLANG_DSPARK_CONFIDENCE_CUT"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
 DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
 CAPTURE_DIR_ENV = "SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR"
+PROBE_VERIFIES_ENV = "SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES"
 
 
 def _without(argv, flags):
@@ -180,6 +181,48 @@ def test_the_dfly_arm_refuses_a_capture_directory_before_serving(monkeypatch, tm
     assert exit_info.value.code == 2
     assert not served
 
+
+def test_the_dspark_arm_with_a_probe_count_adds_one_setting_to_the_capture_recipe():
+    capture = arm.dspark_recipe(capture_dir="/captures/a")
+    recipe = arm.dspark_recipe(capture_dir="/captures/a", capture_probe_verifies=3)
+    assert recipe.env == {**capture.env, PROBE_VERIFIES_ENV: "3"}
+    assert recipe.argv == capture.argv
+    assert PROBE_VERIFIES_ENV not in capture.env
+    assert PROBE_VERIFIES_ENV not in arm.dspark_recipe().env
+
+
+def test_a_probe_count_without_a_capture_directory_builds_no_recipe():
+    with pytest.raises(ValueError, match="capture_dir"):
+        arm.dspark_recipe(capture_probe_verifies=3)
+
+
+def test_the_probe_option_reaches_the_served_dspark_recipe(monkeypatch, tmp_path):
+    served = []
+    monkeypatch.setattr(arm, "serve", lambda *, recipe, run_dir: served.append(recipe) or 0)
+    argv = ["arm.py", "DSPARK", "--capture-dir", "/captures/a", "--capture-probe-verifies", "3"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--run-dir", str(tmp_path)])
+    assert arm.main() == 0
+    assert served == [arm.dspark_recipe(capture_dir="/captures/a", capture_probe_verifies=3)]
+
+
+@pytest.mark.parametrize(
+    "options",
+    (
+        ["DSPARK", "--capture-probe-verifies", "3"],
+        ["DFLY", "--capture-probe-verifies", "3"],
+        ["DFLY", "--capture-dir", "/captures/a", "--capture-probe-verifies", "3"],
+        ["DSPARK", "--capture-dir", "/captures/a", "--capture-probe-verifies", "0"],
+        ["DSPARK", "--capture-dir", "/captures/a", "--capture-probe-verifies", "-1"],
+    ),
+)
+def test_an_unusable_probe_option_is_an_argument_error_before_serving(monkeypatch, tmp_path, options):
+    served = []
+    monkeypatch.setattr(arm, "serve", lambda *, recipe, run_dir: served.append(recipe) or 0)
+    monkeypatch.setattr(sys, "argv", ["arm.py", *options, "--run-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as exit_info:
+        arm.main()
+    assert exit_info.value.code == 2
+    assert not served
 
 
 def _without_address(argv):

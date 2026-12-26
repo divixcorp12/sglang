@@ -916,6 +916,9 @@ class Envs:
     # Drafter probabilities kept per draft position of a verify; each one adds to the verify record. No effect while the
     # capture directory is "" (off).
     SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K = EnvInt(16)
+    # Verifies per session whose full step logits and confidence are also stored, about 2.6 MB each. 0 is off;
+    # no effect while the capture directory is "" (off).
+    SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES = EnvInt(0)
 
     # ===================================================================
     # Memory pools and KV-cache sizing

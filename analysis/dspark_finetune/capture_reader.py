@@ -1,8 +1,8 @@
-"""Load and check DSPARK training capture sessions (schema version 1).
+"""Load and check DSPARK training capture sessions (schema versions 1 and 2).
 
 A session is the directory <capture-dir>/sessions/<session-id>/, published by one rename from
 <capture-dir>/partial/<session-id>/. It holds meta.json and exactly the array files below, each
-little-endian, row-major, without a header. N is the number of feature rows, G the committed
+little-endian, row-major, without a header; a version 2 session may add the probe files. N is the number of feature rows, G the committed
 generated tokens, V the verifies, B the block size, Kt and Kd the target and drafter top-K sizes,
 R = len(target_layer_ids) * values_per_layer.
 
@@ -26,9 +26,19 @@ R = len(target_layer_ids) * values_per_layer.
 A width counts the anchor plus the drafts checked. Draft probabilities are the temperature-1
 softmax of the corrected draft logits. Target and draft top-K entries are in descending order.
 
+Version 2 may probe verifies: the first P verifies whose flag is 1. When P > 0 it also holds
+
+    file                            dtype   shape
+    probe_step_logits.f32           float32 P x B x v   the full corrected step logits, v >= Kd
+    probe_confidence.f32            float32 P x B       the confidence head's output, after its STS
+                                                        temperatures and before the cut
+
+probe_confidence.f32 exists only when sts_temperatures is not null. Row j of a probe file belongs
+to the j-th verify whose flag is 1.
+
 meta.json keys:
 
-    schema_version                1
+    schema_version                1 or 2
     session_id                    the request id
     num_rows                      N
     num_generated_tokens          G
@@ -47,19 +57,25 @@ meta.json keys:
     draft_path, draft_config_sha256             the draft and the digest of its config.json
     server_commit                 the server's git commit, or "unknown"
 
+Version 2 adds, and a probe file's entry in files also holds "shape":
+
+    sts_temperatures              B finite positive floats; null without a confidence head
+    num_probed_verifies           P
+
 So G = 1 + sum(num_correct_drafts + 1), and N is the stored prompt rows plus the same sum: the
 last generated token has no feature row.
 """
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
-from typing import Iterator, NamedTuple, NoReturn
+from typing import Iterator, NamedTuple, NoReturn, Optional
 
 import numpy as np
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSIONS = (1, 2)
 META_FILE = "meta.json"
 
 ARRAY_DTYPES = {
@@ -78,6 +94,11 @@ ARRAY_DTYPES = {
     "verify_proposed_tokens.i32": np.dtype("<i4"),
     "draft_topk_ids.i32": np.dtype("<i4"),
     "draft_topk_probs.f32": np.dtype("<f4"),
+}
+# Version 2 only, present when verifies were probed.
+PROBE_DTYPES = {
+    "probe_step_logits.f32": np.dtype("<f4"),
+    "probe_confidence.f32": np.dtype("<f4"),
 }
 
 META_KEYS = frozenset(
@@ -148,6 +169,10 @@ class Session(NamedTuple):
     verify_proposed_tokens: np.ndarray
     draft_topk_ids: np.ndarray
     draft_topk_probs: np.ndarray
+    probe_step_logits: Optional[np.ndarray]
+    probe_confidence: Optional[np.ndarray]
+    # The verify index of each probe row.
+    probed_verifies: np.ndarray
 
 
 def array_shapes(meta: dict) -> dict:
@@ -196,31 +221,75 @@ def load_session(path) -> Session:
         fail(check="meta", detail=repr(error))
 
 
+def _probe_names(*, meta: dict, fail) -> list:
+    """Check the version 2 values and name the probe files they call for."""
+    temperatures, probed = meta["sts_temperatures"], meta["num_probed_verifies"]
+    if temperatures is not None and not (
+        isinstance(temperatures, list)
+        and len(temperatures) == meta["block_size"]
+        and all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in temperatures)
+    ):
+        fail(
+            check="sts_temperatures",
+            detail=f"not {meta['block_size']} finite positive numbers: {temperatures!r}",
+        )
+    if type(probed) is not int or probed < 0:
+        fail(check="num_probed_verifies", detail=f"not a count: {probed!r}")
+    if not probed:
+        return []
+    if temperatures is None:
+        return ["probe_step_logits.f32"]
+    return list(PROBE_DTYPES)
+
+
+def _probe_shape(*, name: str, meta: dict, fail) -> tuple:
+    """A probe file's recorded shape, checked against the counts."""
+    shape = meta["files"][name]["shape"]
+    head = [meta["num_probed_verifies"], meta["block_size"]]
+    if name == "probe_step_logits.f32":
+        valid = (
+            isinstance(shape, list)
+            and len(shape) == 3
+            and shape[:2] == head
+            and type(shape[2]) is int
+            and shape[2] >= meta["draft_top_k"]
+        )
+    else:
+        valid = shape == head
+    if not valid:
+        fail(check="shape", detail=f"{name} records {shape!r} for {head} rows")
+    return tuple(shape)
+
+
+
 def _load_checked(*, path: Path, meta: dict, fail) -> Session:
-    if meta.get("schema_version") != SCHEMA_VERSION:
-        version = meta.get("schema_version")
+    version = meta.get("schema_version")
+    if version not in SCHEMA_VERSIONS:
         fail(check="schema_version", detail=f"unknown version {version!r}")
-    missing = META_KEYS - meta.keys()
+    required = META_KEYS
+    if version == 2:
+        required = META_KEYS | {"sts_temperatures", "num_probed_verifies"}
+    missing = required - meta.keys()
     missing |= ARRAY_DTYPES.keys() - meta.get("files", {}).keys()
     if missing:
         fail(check="meta", detail=f"missing keys {sorted(missing)}")
     wrong = [key for key in _INTEGER_KEYS if type(meta[key]) is not int]
     if wrong:
         fail(check="meta", detail=f"not integers: {wrong}")
+    probe_names = _probe_names(meta=meta, fail=fail) if version == 2 else []
 
     present = set(os.listdir(path))
-    expected = {META_FILE, *ARRAY_DTYPES}
+    expected = {META_FILE, *ARRAY_DTYPES, *probe_names}
     if present != expected:
         fail(
             check="file_set",
             detail=f"missing {sorted(expected - present)}, extra {sorted(present - expected)}",
         )
 
-    shapes = array_shapes(meta)
-    for name, dtype in ARRAY_DTYPES.items():
+    def check_file(*, name: str, shape: tuple, itemsize: int) -> None:
         record = meta["files"][name]
         size = (path / name).stat().st_size
-        wanted = int(np.prod(shapes[name])) * dtype.itemsize
+        wanted = int(np.prod(shape)) * itemsize
         if not size == wanted == record["size"]:
             fail(
                 check="size",
@@ -231,6 +300,10 @@ def _load_checked(*, path: Path, meta: dict, fail) -> Session:
         if digest != record["sha256"]:
             fail(check="sha256", detail=name)
 
+    shapes = array_shapes(meta)
+    for name, dtype in ARRAY_DTYPES.items():
+        check_file(name=name, shape=shapes[name], itemsize=dtype.itemsize)
+
     arrays = {}
     for name, dtype in ARRAY_DTYPES.items():
         if name == "features.bf16" and meta["num_rows"]:
@@ -239,8 +312,25 @@ def _load_checked(*, path: Path, meta: dict, fail) -> Session:
             array = np.fromfile(path / name, dtype=dtype).reshape(shapes[name])
         arrays[name.split(".")[0]] = array
     arrays["features"].flags.writeable = False
-    session = Session(meta=meta, **arrays)
+
+    probes = dict.fromkeys(name.split(".")[0] for name in PROBE_DTYPES)
+    for name in probe_names:
+        dtype = PROBE_DTYPES[name]
+        shape = _probe_shape(name=name, meta=meta, fail=fail)
+        check_file(name=name, shape=shape, itemsize=dtype.itemsize)
+        probes[name.split(".")[0]] = np.memmap(
+            path / name, dtype=dtype, mode="r", shape=shape
+        )
+
+    probed = meta["num_probed_verifies"] if version == 2 else 0
+    flagged = np.flatnonzero(arrays["verify_draft_probs_present"] == 1)
+    session = Session(meta=meta, probed_verifies=flagged[:probed], **arrays, **probes)
     _check_contents(session=session, fail=fail)
+    if probed > len(flagged):
+        fail(
+            check="num_probed_verifies",
+            detail=f"{probed} probes, {len(flagged)} verifies have probabilities",
+        )
     return session
 
 

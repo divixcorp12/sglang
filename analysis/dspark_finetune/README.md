@@ -1,7 +1,9 @@
-# DSPARK drafter training capture
+# DSPARK drafter training capture and parity
 
 A DSPARK arm with `--capture-dir` records, for each request, the target features the drafter reads, the target's
 next-token distributions and the drafter's proposals. These tools run that arm, check what it wrote and time it.
+An offline PyTorch copy of the drafter loads a decoded cache of the served draft and is compared with what serving
+recorded.
 
 **Every served run needs the owner's yes first.** The request for it states the expected card hours and disk use. The
 served run holds `rowimg-disk.lock` and then `cc-gpu.lock`, one server runs at a time, and it listens on port 30061.
@@ -21,6 +23,13 @@ This is the production recipe plus `SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR=DIR
 the server resolves a relative one against the repository root. The arm drops `SGLANG_*` variables from your shell, so
 the top-K sizes are the defaults in `environ.py` (target 128, drafter 16). Capture needs at most one request per engine
 step, which production's request turns give.
+
+`--capture-probe-verifies N` (N at least 1, only with `--capture-dir`) adds only
+`SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES=N`. The setting is 0 by default, which copies nothing extra, and
+a negative value is refused at launch. With N above 0 the recorder also stores, for the first N verifies of each
+session that carry drafter probabilities, the full corrected step logits and, with a confidence head, its outputs.
+That costs a copy off the device, outside the confidence cut's timing brackets, and about 2.6 MB of disk per probed
+verify.
 
 A request with non-trivial logit adjustments (custom logit processor, penalty, logit bias) or a grammar is served as
 without capture, leaves no session, and has its reason written to `DIR/unrecorded.jsonl`.
@@ -62,14 +71,70 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=analysis/dspark_finetune $PY -c \
   'import sys; from capture_reader import iter_sessions; print(sum(1 for _ in iter_sessions(sys.argv[1])))' $CAPTURE
 ```
 
-The session files and `meta.json` are documented in [the reader's docstring](capture_reader.py).
+The session files, `meta.json` and both schema versions are documented in [the reader's docstring](capture_reader.py).
+
+### The decode tool: `dense_cache.py`
+
+```bash
+SGLANG_EXL3_SRC=<exllamav3 checkout> $PY analysis/dspark_finetune/dense_cache.py \
+  --draft-dir $DRAFT --target-dir $TARGET --out $CACHE
+```
+
+It decodes the served draft directory, and the target's input embedding and output head, into a new cache directory.
+The EXL3 decode runs on the GPU with the engine's extension. The source directories are only read. It exits 0 and
+prints `--out`. It exits 2 with the reason when it refuses the input: `--out` exists or lies inside a source directory,
+the draft is not the DeepSeek V4 DSPARK draft, or a drafter tensor is missing, unexpected or wrongly shaped. A
+directory without `manifest.json` is not a cache; after a failed build, use a new `--out`. The cache format is
+documented in [the module's docstring](dense_cache.py).
+
+### The offline drafter: `offline_drafter.py`
+
+It has no command line. `OfflineDrafter(cache=, experts=, device=)` takes an open cache (`dense_cache.open_cache`)
+and a routed-expert provider (`expert_provider.CachedExperts`, with a byte budget). For a batch of verifies it returns
+the corrected step logits of every draft position and the confidence outputs, on the CPU or one GPU, without a server.
+`trainable_tensors()` lists what gets a gradient; the routed experts, the input embedding and the output head do not.
+See [the module](offline_drafter.py).
+
+### The parity tool: `parity_check.py`
+
+```bash
+$PY analysis/dspark_finetune/parity_check.py --capture-dir $CAPTURE --cache $CACHE --out $REPORT \
+  [--device cpu] [--max-verifies-per-session N]
+```
+
+`--device` defaults to `cpu`. `--max-verifies-per-session` takes evenly spaced usable verifies for the top-K
+comparison only; every usable probed verify is compared. It checks the cache's tensor digests and refuses a session of
+another draft, target or block size. A verify without drafter probabilities, or whose context was not fully stored, is
+skipped and counted under that reason.
+
+The report is one JSON file with each bar's limit, value, count and result (`passed`, `failed` or `not evaluated`),
+pooled and per-position figures, and the skip counts.
+
+| Exit | Meaning |
+|---|---|
+| 0 | top-K positions were compared and every evaluated bar passed |
+| 1 | a bar was missed; the report is written |
+| 2 | nothing could be compared, or an input was refused; no report is written, so an older file at `--out` stays |
+
+The bars, fixed before any comparison; only the owner changes one. TV is the total variation distance, one value per
+(verify, draft position). A non-finite value fails its bar.
+
+| Comparison | Bar |
+|---|---|
+| Top-K: TV over the session's K ids plus one bucket for the rest | pooled mean at most 0.02, p99 at most 0.10 |
+| Top-K: offline argmax equals the session's first id | at least 98% of positions |
+| Probe: full-vocabulary TV | pooled mean at most 0.02, p99 at most 0.10 |
+| Probe: absolute confidence difference | pooled mean at most 0.02, p99 at most 0.10 |
+
+A capture without probe arrays can exit 0 on the top-K bars alone; its probe bars are `not evaluated`, which is not a
+pass. No trained result counts until top-K, full-distribution and confidence parity have all passed.
 
 ## Disk use
 
 A feature row is 30.7 KB. Of the prompt, only rows inside the drafter's attention window (128 rows today, read from
 the draft model) are stored; generated tokens add one row each, except the last. A session's features are therefore
 at most 30.7 KB x (window + generated tokens - 1). The other arrays are much smaller. Timing runs on a capture arm
-write sessions too.
+write sessions too. Each probed verify adds about 2.6 MB.
 
 ## Served check
 
@@ -154,6 +219,90 @@ Report it separately from component results.
 
 Component results (recorder, reader, driver and timing client against synthetic data and a fake server, and the
 recipe comparison) are in the check receipts of F223's final gate. They say nothing about the served numbers.
+
+## Parity steps
+
+Three steps, run by the operator on divix01 in a private worktree, never by a task or a check. Read "Before a run" in
+the [arm README](../../benchmarks/dsv41_baseline/dfly/README.md) first. Set the variables of the served check above,
+and:
+
+```bash
+CC=/data/models/slang/nvfp4-work/cc-expert-prediction
+DRAFT=$CC/dsv41-1214-dspark-draft   # arm_env.DSPARK_DRAFT
+TARGET=$CC/dsv41-1214-target        # arm_env.MODEL_PATH
+CACHE=$OUT/dense-cache
+GPU_LOCK=/data/models/slang/nvfp4-work/cc-gpu.lock
+```
+
+The card times below are estimates for the request, not measurements. Check the free space under `$OUT` first.
+
+### 1. Decode
+
+**Needs the card and the owner's yes, with `cc-gpu.lock` held and no server on the card.** State in the request: a few
+minutes of card time and about 30 GB of disk.
+
+```bash
+flock $GPU_LOCK taskset -c 0-27,56-83 env SGLANG_EXL3_SRC=/data/models/slang/nvfp4-work/exllamav3 \
+  $PY $FT/dense_cache.py --draft-dir $DRAFT --target-dir $TARGET --out $CACHE
+```
+
+### 2. Probe capture
+
+**Needs the card and the owner's yes.** `arm.py` takes `rowimg-disk.lock` and then `cc-gpu.lock` itself. State in the
+request: about an hour of card time (one arm start, the smoke check and 20 prompts) and the disk use, which is 2.6 MB
+x N x sessions for the probes plus the ordinary sessions ("Disk use" above). With N = 32 the 20 prompts' probes are
+about 1.7 GB.
+
+```bash
+$PY $DFLY/arm.py DSPARK --capture-dir $OUT/capture-probe --capture-probe-verifies 32 --run-dir $OUT/probe
+# second shell: first the smoke check above with --run-dir $OUT/probe, then
+CUDA_VISIBLE_DEVICES= taskset -c 18-21 $PY $FT/capture_driver.py --url $URL \
+  --capture-dir $OUT/capture-probe --prompts $PROMPTS
+```
+
+The driver must exit 0 with 20 manifest lines. Stop the server, then load every session with the reader command above
+on `$OUT/capture-probe`; it must load them all.
+
+### 3. Parity
+
+Run the tool on the probe capture and on the served check's driver capture, `$OUT/capture-driver`, so the served check
+comes first. That capture has no probe arrays (schema version 1, or version 2 with no probed verify), so only its top-K
+bars are evaluated.
+
+On the CPU with the GPU hidden it needs **neither the card, a lock nor the owner's yes**:
+
+```bash
+for run in probe driver; do
+  CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=8 taskset -c 0-51,56-107 $PY $FT/parity_check.py \
+    --capture-dir $OUT/capture-$run --cache $CACHE --out $OUT/parity-$run.json
+  echo "EXIT=$?"
+done
+```
+
+On the GPU it **needs the card, `cc-gpu.lock` and the owner's yes**: state up to an hour of card time and only the
+report files on disk. Put `flock $GPU_LOCK taskset -c 0-27,56-83` before `$PY` in place of the CPU settings, and add
+`--device cuda`.
+
+### Results
+
+| Step | Result |
+|---|---|
+| Cache build | pending |
+| Probe capture: driver exits 0 and every session loads | pending |
+
+| Parity bar | Limit | Probe capture | Served check capture |
+|---|---|---|---|
+| `topk_distance_mean` | at most 0.02 | pending | pending |
+| `topk_distance_p99` | at most 0.10 | pending | pending |
+| `argmax_match_rate` | at least 0.98 | pending | pending |
+| `full_distance_mean` | at most 0.02 | pending | pending |
+| `full_distance_p99` | at most 0.10 | pending | pending |
+| `confidence_difference_mean` | at most 0.02 | pending | pending |
+| `confidence_difference_p99` | at most 0.10 | pending | pending |
+
+Component results (the probe, the launch refusals, the decode tool with a stand-in decode, the offline drafter and the
+parity tool on small synthetic models) are in the check receipts of F224's final gate. They say nothing about parity
+with the served drafter.
 
 ## When the driver stops
 

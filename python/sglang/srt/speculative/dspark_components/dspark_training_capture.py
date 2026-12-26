@@ -44,6 +44,12 @@ SESSION_ARRAY_DTYPES: dict[str, np.dtype] = {
         ("draft_topk_probs.f32", "<f4"),
     )
 }
+# Optional: a session holds one only once something is appended to it.
+PROBE_ARRAY_DTYPES: dict[str, np.dtype] = {
+    name: np.dtype("<f4")
+    for name in ("probe_step_logits.f32", "probe_confidence.f32")
+}
+_ARRAY_DTYPES = {**SESSION_ARRAY_DTYPES, **PROBE_ARRAY_DTYPES}
 
 
 def reduce_target_logits(
@@ -151,6 +157,9 @@ class _ArrayFile:
     def __init__(self):
         self.size = 0
         self.sha256 = hashlib.sha256()
+        # Set for probe files only, whose shape the metadata records.
+        self.rows = 0
+        self.row_shape: Optional[tuple[int, ...]] = None
 
 
 class SessionWriter:
@@ -182,12 +191,15 @@ class SessionWriter:
         self.raise_if_failed()
         # Bytes are taken here, so the caller may reuse its buffers on return.
         chunks = {}
+        shapes = {}
         for name, array in arrays.items():
-            dtype = SESSION_ARRAY_DTYPES[name]
+            dtype = _ARRAY_DTYPES[name]
             if array.dtype.newbyteorder("<") != dtype:
                 raise ValueError(f"{name} holds {dtype.str}, got {array.dtype.str}")
             chunks[name] = array.astype(dtype, copy=False).tobytes()
-        self._put(self._append, session_id=session_id, chunks=chunks)
+            if name in PROBE_ARRAY_DTYPES:
+                shapes[name] = array.shape
+        self._put(self._append, session_id=session_id, chunks=chunks, shapes=shapes)
 
     def publish(self, *, session_id: str, meta: dict):
         self._put(self._publish, session_id=session_id, meta=dict(meta))
@@ -242,20 +254,33 @@ class SessionWriter:
             name: _ArrayFile() for name in SESSION_ARRAY_DTYPES
         }
 
-    def _append(self, *, session_id: str, chunks: dict[str, bytes]):
+    def _append(
+        self,
+        *,
+        session_id: str,
+        chunks: dict[str, bytes],
+        shapes: dict[str, tuple[int, ...]],
+    ):
         files = self._open_files[session_id]
         for name, chunk in chunks.items():
             with open(self._root / "partial" / session_id / name, "ab") as out:
                 out.write(chunk)
+            if name not in files:
+                files[name] = _ArrayFile()
             files[name].sha256.update(chunk)
             files[name].size += len(chunk)
+            if name in shapes:
+                files[name].rows += shapes[name][0]
+                files[name].row_shape = shapes[name][1:]
 
     def _publish(self, *, session_id: str, meta: dict):
         directory = self._root / "partial" / session_id
-        meta["files"] = {
-            name: {"size": file.size, "sha256": file.sha256.hexdigest()}
-            for name, file in self._open_files.pop(session_id).items()
-        }
+        meta["files"] = {}
+        for name, file in self._open_files.pop(session_id).items():
+            record = {"size": file.size, "sha256": file.sha256.hexdigest()}
+            if file.row_shape is not None:
+                record["shape"] = [file.rows, *file.row_shape]
+            meta["files"][name] = record
         (directory / "meta.json").write_text(json.dumps(meta))
         directory.rename(self._root / "sessions" / session_id)
 
@@ -268,7 +293,7 @@ class SessionWriter:
             log.write(line + "\n")
             log.flush()
 
-SESSION_SCHEMA_VERSION = 1
+SESSION_SCHEMA_VERSION = 2
 
 
 # A session id names a directory; 255 is the file system's name limit.
@@ -304,6 +329,9 @@ class CaptureConfig(msgspec.Struct, frozen=True, kw_only=True):
     block_size: int
     target_top_k: int
     draft_top_k: int
+    probe_verifies: int
+    # One per draft position; None for a launch without a confidence head.
+    sts_temperatures: Optional[tuple[float, ...]]
     target_layer_ids: tuple[int, ...]
     values_per_layer: int
     target_path: str
@@ -323,6 +351,7 @@ class _OpenSession(msgspec.Struct, kw_only=True):
     num_generated_tokens: int = 0
     num_verifies: int = 0
     verifies_without_draft_probs: int = 0
+    num_probed_verifies: int = 0
     # Set by the finish notice; the session closes once no verify of it is launched.
     finish_reason: Optional[dict] = None
     response_len: int = 0
@@ -410,7 +439,9 @@ class TrainingCaptureRecorder:
             )
         )
 
-    def take_draft_probs(self, *, reqs, sampling_info, has_grammar, corrected_logits):
+    def take_draft_probs(
+        self, *, reqs, sampling_info, has_grammar, corrected_logits, confidence
+    ):
         if not self._records_step(
             reqs=reqs, sampling_info=sampling_info, has_grammar=has_grammar
         ):
@@ -420,6 +451,20 @@ class TrainingCaptureRecorder:
                 corrected_logits=corrected_logits, top_k=self._config.draft_top_k
             )
         )
+        session = self._sessions[reqs[0].rid]
+        if session.num_probed_verifies >= self._config.probe_verifies:
+            return
+        has_head = self._config.sts_temperatures is not None
+        if has_head and confidence is None:
+            raise RuntimeError(
+                "training capture: the draft has a confidence head, "
+                "but the proposal carries no confidence to probe"
+            )
+        # Copies: both can be views of the draft sampler's static buffers, which the next step overwrites.
+        self._step["probe_step_logits"] = corrected_logits.to(torch.float32, copy=True)
+        if has_head:
+            self._step["probe_confidence"] = confidence.to(torch.float32, copy=True)
+        session.num_probed_verifies += 1
 
     def take_target_logits(
         self, *, reqs, sampling_info, has_grammar, next_token_logits
@@ -650,6 +695,11 @@ class TrainingCaptureRecorder:
             draft_probs = np.zeros((1, block, draft_k), dtype=np.float32)
         width = arrays["width"] if "width" in arrays else np.array([self._columns])
         rows = slice(num_committed)
+        probes = {
+            f"{name}.f32": arrays[name]
+            for name in ("probe_step_logits", "probe_confidence")
+            if name in arrays
+        }
         self._writer.append(
             session_id=session.req.rid,
             arrays={
@@ -672,6 +722,7 @@ class TrainingCaptureRecorder:
                 "verify_proposed_tokens.i32": verify_ids[1:],
                 "draft_topk_ids.i32": draft_ids,
                 "draft_topk_probs.f32": draft_probs,
+                **probes,
             },
         )
         session.num_rows += num_committed
@@ -708,6 +759,8 @@ class TrainingCaptureRecorder:
                 "window_rows_absent": window_rows - session.num_prompt_rows,
                 "verifies_without_draft_probs": session.verifies_without_draft_probs,
                 "block_size": config.block_size,
+                "sts_temperatures": config.sts_temperatures,
+                "num_probed_verifies": session.num_probed_verifies,
                 "target_top_k": config.target_top_k,
                 "draft_top_k": config.draft_top_k,
                 "target_layer_ids": config.target_layer_ids,
@@ -723,6 +776,13 @@ class TrainingCaptureRecorder:
         )
 
 
+def launch_refusal(violations: list[str]) -> ValueError:
+    """The one error for a launch capture cannot record, naming every violation."""
+    return ValueError(
+        f"DSPARK training capture cannot record this launch: {'; '.join(violations)}"
+    )
+
+
 def build_training_capture(
     *,
     max_running_requests: int,
@@ -731,7 +791,7 @@ def build_training_capture(
     pp_size: int,
     dp_size: int,
     verify_mode: str,
-    target_hidden_is_projected: bool,
+    disaggregation_mode: str,
     greedy_draft: bool,
     simulate_acc_len: float,
     vocab_size: int,
@@ -741,6 +801,7 @@ def build_training_capture(
     values_per_layer: int,
     target_path: str,
     draft_path: str,
+    sts_temperatures: Optional[tuple[float, ...]],
 ) -> Optional[TrainingCaptureRecorder]:
     """The launch's one recorder, or None with capture off. A launch capture cannot record is refused."""
     capture_dir = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR.get()
@@ -748,8 +809,13 @@ def build_training_capture(
         return None
     target_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_TARGET_TOP_K.get()
     draft_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K.get()
+    probe_verifies = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES.get()
 
     violations = []
+    if disaggregation_mode != "null":
+        violations.append(
+            f"disaggregation_mode={disaggregation_mode} (needs a node that is neither prefill nor decode)"
+        )
     if max_running_requests > 1 and not envs.SGLANG_ENABLE_REQUEST_TURNS.get():
         violations.append(
             f"max_running_requests={max_running_requests} needs SGLANG_ENABLE_REQUEST_TURNS"
@@ -761,8 +827,6 @@ def build_training_capture(
             violations.append(f"{name}={size} (needs 1)")
     if verify_mode != "static":
         violations.append(f"SGLANG_RAGGED_VERIFY_MODE={verify_mode} (needs static)")
-    if target_hidden_is_projected:
-        violations.append("target features are projected")
     if greedy_draft:
         violations.append(
             "SGLANG_DSPARK_USE_GREEDY_DRAFT is on (the draft keeps no step logits)"
@@ -775,10 +839,12 @@ def build_training_capture(
     ):
         if not 1 <= top_k <= vocab_size:
             violations.append(f"{field.name}={top_k} (needs 1 to {vocab_size})")
-    if violations:
-        raise ValueError(
-            f"DSPARK training capture cannot record this launch: {'; '.join(violations)}"
+    if probe_verifies < 0:
+        violations.append(
+            f"{envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES.name}={probe_verifies} (needs 0 or more)"
         )
+    if violations:
+        raise launch_refusal(violations)
 
     try:
         server_commit = subprocess.run(
@@ -799,6 +865,8 @@ def build_training_capture(
         block_size=block_size,
         target_top_k=target_top_k,
         draft_top_k=draft_top_k,
+        probe_verifies=probe_verifies,
+        sts_temperatures=sts_temperatures,
         target_layer_ids=target_layer_ids,
         values_per_layer=values_per_layer,
         target_path=target_path,

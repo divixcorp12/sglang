@@ -9,7 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
+from sglang.srt.speculative.dspark_components import (
+    dspark_training_capture as capture,
+)
 from sglang.srt.speculative.dspark_components import dspark_worker_v2 as dw
 from sglang.srt.speculative.dspark_components.dspark_confidence_cut import (
     CALIBRATION_VERIFIES,
@@ -152,12 +156,13 @@ class _Step:
             greedy_mask=None,
             corrected_logits=self.corrected_logits,
         )
+        self.confidence = torch.full((1, GAMMA), 0.99)
         return self._logged(
             "propose",
             SimpleNamespace(
                 draft_block_ids=torch.zeros(1, GAMMA + 1, dtype=torch.int64),
                 draft_block=block,
-                confidence=torch.full((1, GAMMA), 0.99),
+                confidence=self.confidence,
                 confidence_raw=None,
                 confidence_features=None,
                 draft_hidden=None,
@@ -240,7 +245,7 @@ def _assert_no_recorder_call_in_a_bracket(log):
     for start, end in (("begin_draft", "begin_verify"), ("begin_verify", "end_verify")):
         if start in log and end in log:
             inside = log[log.index(start) + 1 : log.index(end)]
-            assert not [entry for entry in inside if entry.startswith("take_")], log
+            assert not [e for e in inside if e.startswith(("take_", "clone"))], log
 
 
 def _calibrate(step):
@@ -294,6 +299,88 @@ def test_without_a_cut_the_draft_probabilities_are_taken_on_every_verify():
             "take_verify",
         ]
     assert step.recorder.calls["take_draft_probs"]["corrected_logits"] is step.corrected_logits
+
+
+class _ProbingRecorder(_Recorder):
+    """The logging recorder, with the real one behind the draft-probabilities tap."""
+
+    def __init__(self, log, *, real):
+        super().__init__(log)
+        self.real = real
+
+    def take_draft_probs(self, **kwargs):
+        super().take_draft_probs(**kwargs)
+        self.real.take_draft_probs(**kwargs)
+
+
+class _LoggedClones(TorchFunctionMode):
+    """Logs each explicit copy of the latest proposal's logits or confidence."""
+
+    def __init__(self, step):
+        super().__init__()
+        self.step = step
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if kwargs.get("copy"):
+            if args[0] is self.step.corrected_logits:
+                self.step.log.append("clone_logits")
+            elif args[0] is self.step.confidence:
+                self.step.log.append("clone_confidence")
+        return func(*args, **kwargs)
+
+
+def test_the_probe_clones_outside_both_brackets_and_calibration_uses_none_up(tmp_path):
+    step = _Step(cut_kwargs={"live_fit_interval": 4})
+    writer = capture.SessionWriter(capture_dir=str(tmp_path), queue_size=8)
+    real = capture.TrainingCaptureRecorder(
+        config=capture.CaptureConfig(
+            window=4,
+            block_size=GAMMA,
+            target_top_k=3,
+            draft_top_k=2,
+            probe_verifies=2,
+            sts_temperatures=(1.0,) * GAMMA,
+            target_layer_ids=(37,),
+            values_per_layer=HIDDEN,
+            target_path="/models/target",
+            target_config_sha256="a" * 64,
+            draft_path="/models/draft",
+            draft_config_sha256="b" * 64,
+            server_commit="unknown",
+        ),
+        writer=writer,
+        staging=capture.StagingPool(),
+    )
+    req = SimpleNamespace(
+        rid="0a1b2c",
+        origin_input_ids=[1, 2, 3],
+        finished_reason=None,
+        retracted_stain=False,
+    )
+    real.begin_prefill(
+        reqs=[req],
+        sampling_info=None,
+        has_grammar=False,
+        prefix_lens=[0],
+        extend_lens=[3],
+    )
+    step.recorder = _ProbingRecorder(step.log, real=real)
+    step.worker._training_capture = step.recorder
+
+    with _LoggedClones(step):
+        calibration = _calibrate(step)
+        probed = [step.run() for _ in range(2)]
+        assert step.recorder.calls["take_draft_probs"]["confidence"] is step.confidence
+        later = step.run()
+    writer.close()
+
+    for log in calibration + [later]:
+        assert not [entry for entry in log if entry.startswith("clone")], log
+    for log in probed:
+        assert log.count("clone_logits") == 1 and log.count("clone_confidence") == 1
+        assert log.index("clone_confidence") < log.index("begin_verify")
+        _assert_no_recorder_call_in_a_bracket(log)
 
 
 def test_without_a_recorder_the_step_runs_and_records_nothing():

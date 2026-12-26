@@ -96,6 +96,7 @@ from sglang.srt.speculative.dspark_components.dspark_top_prob_gate import (
 )
 from sglang.srt.speculative.dspark_components.dspark_training_capture import (
     build_training_capture,
+    launch_refusal,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
@@ -613,6 +614,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self._draft_is_moe
             else 0
         )
+        # The planner has loaded any STS file by now; without one the head holds a scalar 1.0.
+        head = self.draft_model.confidence_head
+        sts_temperatures = (
+            None
+            if head is None
+            else tuple(head.sts_temperatures.expand(self.gamma).tolist())
+        )
         self._training_capture = build_training_capture(
             # Unset here means the memory pool picks the limit later, so it is not known to be 1.
             max_running_requests=get_schedule().max_running_requests or sys.maxsize,
@@ -621,7 +629,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             pp_size=parallel.pp_size,
             dp_size=parallel.dp_size,
             verify_mode=self._verify_planner.mode_value,
-            target_hidden_is_projected=self._target_hidden_projection_enabled,
+            disaggregation_mode=get_disagg().disaggregation_mode,
             greedy_draft=self._greedy_draft,
             simulate_acc_len=self._simulate_acc_len,
             vocab_size=model_config.vocab_size,
@@ -633,6 +641,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             values_per_layer=model_config.hidden_size,
             target_path=model_config.model_path,
             draft_path=self.draft_model_runner.model_config.model_path,
+            sts_temperatures=sts_temperatures,
         )
         if self._training_capture is None:
             return
@@ -780,6 +789,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_model=self.draft_model,
             is_deepseek_v4_draft=self._draft_is_moe,
         )
+        # Capture is refused here rather than at construction: projection is not known until now.
+        if self._training_capture is not None and self._target_hidden_projection_enabled:
+            raise launch_refusal(["target features are projected"])
         if self._target_hidden_projection_enabled and get_parallel().tp_rank == 0:
             logger.info(
                 "DSpark prefill target-hidden projection runs before "
@@ -791,6 +803,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -1292,6 +1305,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=batch.sampling_info,
                 has_grammar=batch.has_grammar,
                 corrected_logits=draft_block.corrected_logits,
+                confidence=proposal.confidence,
             )
 
         confidence = proposal.confidence
