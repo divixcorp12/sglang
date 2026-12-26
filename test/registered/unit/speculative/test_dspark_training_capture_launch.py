@@ -14,6 +14,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 DIR = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR
 TARGET_K = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_TARGET_TOP_K
 DRAFT_K = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K
+PROBES = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES
 TURNS = envs.SGLANG_ENABLE_REQUEST_TURNS
 VOCAB = 1000
 
@@ -39,15 +40,16 @@ def _launch(tmp_path, **changes):
         values_per_layer=5120,
         target_path=str(tmp_path / "target"),
         draft_path=str(tmp_path / "draft"),
+        sts_temperatures=None,
     )
     launch.update(changes)
     return launch
 
 
 def test_default_settings(monkeypatch):
-    for field in (DIR, TARGET_K, DRAFT_K):
+    for field in (DIR, TARGET_K, DRAFT_K, PROBES):
         monkeypatch.delenv(field.name, raising=False)
-    assert (DIR.get(), TARGET_K.get(), DRAFT_K.get()) == ("", 128, 16)
+    assert (DIR.get(), TARGET_K.get(), DRAFT_K.get(), PROBES.get()) == ("", 128, 16, 0)
 
 
 def test_unset_builds_nothing(tmp_path, monkeypatch):
@@ -63,9 +65,9 @@ def test_unset_builds_nothing(tmp_path, monkeypatch):
     assert list(work.iterdir()) == []
 
 
-def _refusal(tmp_path, *, turns=True, target_k=128, draft_k=16, **changes):
+def _refusal(tmp_path, *, turns=True, target_k=128, draft_k=16, probes=0, **changes):
     root = tmp_path / "capture"
-    with DIR.override(str(root)), TURNS.override(turns):
+    with DIR.override(str(root)), TURNS.override(turns), PROBES.override(probes):
         with TARGET_K.override(target_k), DRAFT_K.override(draft_k):
             with pytest.raises(ValueError) as error:
                 capture.build_training_capture(**_launch(tmp_path, **changes))
@@ -90,6 +92,7 @@ def _refusal(tmp_path, *, turns=True, target_k=128, draft_k=16, **changes):
         (dict(target_k=VOCAB + 1), TARGET_K.name),
         (dict(draft_k=0), DRAFT_K.name),
         (dict(draft_k=VOCAB + 1), DRAFT_K.name),
+        (dict(probes=-1), PROBES.name),
     ],
 )
 def test_each_violation_is_refused_alone(tmp_path, changes, named):
@@ -112,13 +115,15 @@ def test_all_violations_are_named_in_one_error(tmp_path):
 )
 def test_accepted_launch_builds_the_recorder(tmp_path, max_running_requests, turns):
     root = tmp_path / "capture"
-    launch = _launch(tmp_path, max_running_requests=max_running_requests)
-    with DIR.override(str(root)), TURNS.override(turns):
+    temperatures = (1.5, 1.25, 1.0, 0.75, 0.5)
+    launch = _launch(tmp_path, max_running_requests=max_running_requests, sts_temperatures=temperatures)
+    with DIR.override(str(root)), TURNS.override(turns), PROBES.override(3):
         with TARGET_K.override(VOCAB), DRAFT_K.override(1):
             recorder = capture.build_training_capture(**launch)
     try:
         config = recorder._config
         assert (config.target_top_k, config.draft_top_k) == (VOCAB, 1)
+        assert (config.probe_verifies, config.sts_temperatures) == (3, temperatures)
         assert (config.window, config.block_size) == (128, 5)
         assert config.target_layer_ids == (37, 38, 39)
         assert config.values_per_layer == 5120

@@ -304,6 +304,9 @@ class CaptureConfig(msgspec.Struct, frozen=True, kw_only=True):
     block_size: int
     target_top_k: int
     draft_top_k: int
+    probe_verifies: int
+    # One per draft position; None for a launch without a confidence head.
+    sts_temperatures: Optional[tuple[float, ...]]
     target_layer_ids: tuple[int, ...]
     values_per_layer: int
     target_path: str
@@ -748,6 +751,7 @@ def build_training_capture(
     values_per_layer: int,
     target_path: str,
     draft_path: str,
+    sts_temperatures: Optional[tuple[float, ...]],
 ) -> Optional[TrainingCaptureRecorder]:
     """The launch's one recorder, or None with capture off. A launch capture cannot record is refused."""
     capture_dir = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR.get()
@@ -755,6 +759,7 @@ def build_training_capture(
         return None
     target_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_TARGET_TOP_K.get()
     draft_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K.get()
+    probe_verifies = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES.get()
 
     violations = []
     if disaggregation_mode != "null":
@@ -784,6 +789,10 @@ def build_training_capture(
     ):
         if not 1 <= top_k <= vocab_size:
             violations.append(f"{field.name}={top_k} (needs 1 to {vocab_size})")
+    if probe_verifies < 0:
+        violations.append(
+            f"{envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES.name}={probe_verifies} (needs 0 or more)"
+        )
     if violations:
         raise launch_refusal(violations)
 
@@ -806,6 +815,8 @@ def build_training_capture(
         block_size=block_size,
         target_top_k=target_top_k,
         draft_top_k=draft_top_k,
+        probe_verifies=probe_verifies,
+        sts_temperatures=sts_temperatures,
         target_layer_ids=target_layer_ids,
         values_per_layer=values_per_layer,
         target_path=target_path,
