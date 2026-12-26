@@ -33,14 +33,16 @@ class _CountingPool(capture.StagingPool):
     def __init__(self):
         super().__init__()
         self.num_staged = 0
+        self.staged_names = set()
 
     def stage(self, tensors):
         self.num_staged += 1
+        self.staged_names.update(tensors)
         return super().stage(tensors)
 
 
 class _Harness:
-    def __init__(self, capture_dir, *, sts_temperatures=None):
+    def __init__(self, capture_dir, *, sts_temperatures=None, probe_verifies=0):
         self.capture_dir = capture_dir
         self.writer = capture.SessionWriter(capture_dir=str(capture_dir), queue_size=64)
         self.staging = _CountingPool()
@@ -50,7 +52,7 @@ class _Harness:
                 block_size=BLOCK,
                 target_top_k=TARGET_K,
                 draft_top_k=DRAFT_K,
-                probe_verifies=0,
+                probe_verifies=probe_verifies,
                 sts_temperatures=sts_temperatures,
                 target_layer_ids=(37, 38, 39),
                 values_per_layer=VALUES_PER_LAYER,
@@ -95,6 +97,8 @@ class _Request:
         self.features = {}
         self.target_rows = []
         self.draft_rows = []
+        # The proposal's own values of each verify whose probabilities were taken.
+        self.proposals = []
 
     def rows(self, start, end, salt=0):
         values = [
@@ -154,13 +158,19 @@ class _Request:
         target_logits = self.logits(COLUMNS)
         if draft:
             corrected = self.logits(BLOCK)
+            confidence = torch.rand(1, BLOCK, generator=self.harness.random)
+            self.proposals.append((corrected.clone(), confidence[0].clone()))
+            self.draft_rows.append(torch.softmax(corrected, dim=-1))
             recorder.take_draft_probs(
                 reqs=[self.req],
                 sampling_info=self.sampling_info,
                 has_grammar=self.has_grammar,
                 corrected_logits=corrected[None],
+                confidence=confidence,
             )
-            self.draft_rows.append(torch.softmax(corrected, dim=-1))
+            # Both can be views of the sampler's static buffers, which the next step overwrites.
+            corrected.fill_(-1.0)
+            confidence.fill_(-1.0)
         else:
             self.draft_rows.append(None)
         recorder.take_target_logits(
@@ -324,6 +334,57 @@ def test_an_unprobed_session_records_the_temperatures(tmp_path, temperatures):
     assert session.meta["num_probed_verifies"] == 0
     # Two for the prefill and one for the verify.
     assert harness.staging.num_staged == 3
+    assert not [name for name in harness.staging.staged_names if "probe" in name]
+
+
+@pytest.mark.parametrize(
+    "temperatures", [(0.75, 1.25), None], ids=["with_head", "no_head"]
+)
+def test_the_first_flagged_verifies_are_probed_with_the_proposals_values(
+    tmp_path, temperatures
+):
+    harness = _Harness(tmp_path, sts_temperatures=temperatures, probe_verifies=2)
+    request = _Request(harness, rid="a", prompt_len=3)
+    request.prefill(0, 3)
+    # An unflagged verify first uses up no probe.
+    request.verify(accepted=1, draft=False)
+    request.settle(1)
+    # Two launched before either settles, then one past the probe count.
+    request.verify(accepted=1)
+    request.verify(accepted=0)
+    request.settle(1)
+    request.verify(accepted=2)
+    request.settle(0)
+    request.settle(2)
+    request.finish()
+
+    session = harness.sessions()["a"]
+    logits, confidence = zip(*request.proposals[:2])
+    assert session.probed_verifies.tolist() == [1, 2]
+    np.testing.assert_array_equal(
+        session.probe_step_logits, torch.stack(logits).numpy()
+    )
+    if temperatures is None:
+        assert session.probe_confidence is None
+    else:
+        np.testing.assert_array_equal(
+            session.probe_confidence, torch.stack(confidence).numpy()
+        )
+
+
+def test_a_due_probe_without_the_heads_confidence_raises(tmp_path):
+    harness = _Harness(tmp_path, sts_temperatures=(1.0, 1.0), probe_verifies=1)
+    request = _Request(harness, rid="a", prompt_len=3)
+    request.prefill(0, 3)
+    with pytest.raises(RuntimeError, match="no confidence"):
+        harness.recorder.take_draft_probs(
+            reqs=[request.req],
+            sampling_info=None,
+            has_grammar=False,
+            corrected_logits=torch.zeros(1, BLOCK, VOCAB),
+            confidence=None,
+        )
+    harness.writer.close()
 
 
 def test_an_accepted_count_that_disagrees_raises(harness):

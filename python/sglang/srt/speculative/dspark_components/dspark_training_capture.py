@@ -439,7 +439,9 @@ class TrainingCaptureRecorder:
             )
         )
 
-    def take_draft_probs(self, *, reqs, sampling_info, has_grammar, corrected_logits):
+    def take_draft_probs(
+        self, *, reqs, sampling_info, has_grammar, corrected_logits, confidence
+    ):
         if not self._records_step(
             reqs=reqs, sampling_info=sampling_info, has_grammar=has_grammar
         ):
@@ -449,6 +451,20 @@ class TrainingCaptureRecorder:
                 corrected_logits=corrected_logits, top_k=self._config.draft_top_k
             )
         )
+        session = self._sessions[reqs[0].rid]
+        if session.num_probed_verifies >= self._config.probe_verifies:
+            return
+        has_head = self._config.sts_temperatures is not None
+        if has_head and confidence is None:
+            raise RuntimeError(
+                "training capture: the draft has a confidence head, "
+                "but the proposal carries no confidence to probe"
+            )
+        # Copies: both can be views of the draft sampler's static buffers, which the next step overwrites.
+        self._step["probe_step_logits"] = corrected_logits.to(torch.float32, copy=True)
+        if has_head:
+            self._step["probe_confidence"] = confidence.to(torch.float32, copy=True)
+        session.num_probed_verifies += 1
 
     def take_target_logits(
         self, *, reqs, sampling_info, has_grammar, next_token_logits
@@ -679,6 +695,11 @@ class TrainingCaptureRecorder:
             draft_probs = np.zeros((1, block, draft_k), dtype=np.float32)
         width = arrays["width"] if "width" in arrays else np.array([self._columns])
         rows = slice(num_committed)
+        probes = {
+            f"{name}.f32": arrays[name]
+            for name in ("probe_step_logits", "probe_confidence")
+            if name in arrays
+        }
         self._writer.append(
             session_id=session.req.rid,
             arrays={
@@ -701,6 +722,7 @@ class TrainingCaptureRecorder:
                 "verify_proposed_tokens.i32": verify_ids[1:],
                 "draft_topk_ids.i32": draft_ids,
                 "draft_topk_probs.f32": draft_probs,
+                **probes,
             },
         )
         session.num_rows += num_committed
