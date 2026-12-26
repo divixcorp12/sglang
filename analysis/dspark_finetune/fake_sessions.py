@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional, Sequence
 
 import numpy as np
-from capture_reader import ARRAY_DTYPES, META_FILE, SCHEMA_VERSION, array_shapes
+from capture_reader import ARRAY_DTYPES, META_FILE, PROBE_DTYPES, array_shapes
 
 
 class Verify(NamedTuple):
@@ -24,12 +24,29 @@ def write_session(
     window: int,
     verifies: Sequence[Verify],
     response_len: int,
+    schema_version: int = 1,
+    sts_temperatures: Optional[Sequence[float]] = None,
+    probe_step_logits: Optional[np.ndarray] = None,
+    probe_confidence: Optional[np.ndarray] = None,
+    arrays: Optional[dict] = None,
     **overrides,
 ) -> Path:
-    """Publish a session. Overrides replace meta.json values, or generated_tokens (G ids)."""
+    """Publish a session. Overrides replace meta.json values, or generated_tokens (G ids).
+
+    arrays replaces whole array files by name; probe files are written when given."""
     generated = overrides.pop("generated_tokens", None)
+    version_2 = {}
+    if schema_version == 2:
+        version_2 = {
+            "sts_temperatures": sts_temperatures,
+            "num_probed_verifies": (
+                0 if probe_step_logits is None else len(probe_step_logits)
+            ),
+        }
+    replaced = arrays or {}
     meta = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_version,
+        **version_2,
         "session_id": session_id,
         "prompt_len": prompt_len,
         "response_len": response_len,
@@ -65,52 +82,62 @@ def write_session(
 
     shapes = array_shapes(meta)
     block = meta["block_size"]
-    arrays = {
+    files = {
         name: np.zeros(shapes[name], dtype=dtype)
         for name, dtype in ARRAY_DTYPES.items()
     }
     # Every uint16 pattern is a valid row value, BF16 NaNs included.
-    arrays["features.bf16"].flat = np.arange(arrays["features.bf16"].size) * 4093 % 65536
+    files["features.bf16"].flat = np.arange(files["features.bf16"].size) * 4093 % 65536
     first = prompt_len - prompt_rows
-    arrays["positions.i32"][:] = np.arange(first, first + meta["num_rows"])
-    arrays["tokens.i32"][:prompt_rows] = 100 + np.arange(first, prompt_len)
-    arrays["tokens.i32"][prompt_rows:] = generated[:-1]
-    arrays["generated_tokens.i32"][:] = generated
+    files["positions.i32"][:] = np.arange(first, first + meta["num_rows"])
+    files["tokens.i32"][:prompt_rows] = 100 + np.arange(first, prompt_len)
+    files["tokens.i32"][prompt_rows:] = generated[:-1]
+    files["generated_tokens.i32"][:] = generated
     for name in ("target_topk_ids.i32", "target_topk_logits.f32"):
-        arrays[name].flat = np.arange(arrays[name].size)
-    arrays["target_logsumexp.f32"][:] = np.arange(len(generated)) + 0.5
+        files[name].flat = np.arange(files[name].size)
+    files["target_logsumexp.f32"][:] = np.arange(len(generated)) + 0.5
 
-    arrays["verify_proposed_tokens.i32"][:] = 7000 + np.arange(block)
-    arrays["draft_topk_ids.i32"][:] = -1
+    files["verify_proposed_tokens.i32"][:] = 7000 + np.arange(block)
+    files["draft_topk_ids.i32"][:] = -1
     done = 1
     for i, verify in enumerate(verifies):
         accepted = verify.num_correct_drafts
-        arrays["verify_anchor_positions.i32"][i] = prompt_len + done - 1
-        arrays["verify_widths.i32"][i] = (
+        files["verify_anchor_positions.i32"][i] = prompt_len + done - 1
+        files["verify_widths.i32"][i] = (
             block + 1 if verify.width is None else verify.width
         )
-        arrays["verify_num_correct_drafts.i32"][i] = accepted
-        arrays["verify_proposed_tokens.i32"][i, :accepted] = generated[
+        files["verify_num_correct_drafts.i32"][i] = accepted
+        files["verify_proposed_tokens.i32"][i, :accepted] = generated[
             done : done + accepted
         ]
-        arrays["verify_bonus_tokens.i32"][i] = generated[done + accepted]
-        arrays["verify_draft_probs_present.u8"][i] = verify.draft_probs_present
+        files["verify_bonus_tokens.i32"][i] = generated[done + accepted]
+        files["verify_draft_probs_present.u8"][i] = verify.draft_probs_present
         if verify.draft_probs_present:
-            arrays["draft_topk_ids.i32"][i] = np.arange(meta["draft_top_k"])
-            arrays["draft_topk_probs.f32"][i] = 0.25
+            files["draft_topk_ids.i32"][i] = np.arange(meta["draft_top_k"])
+            files["draft_topk_probs.f32"][i] = 0.25
         done += accepted + 1
+
+    for name, array in replaced.items():
+        array = np.asarray(array, dtype=ARRAY_DTYPES[name])
+        assert array.shape == shapes[name], f"{name} must have shape {shapes[name]}"
+        files[name] = array
+    for name, probe in zip(PROBE_DTYPES, (probe_step_logits, probe_confidence)):
+        if probe is not None:
+            files[name] = np.asarray(probe, dtype=PROBE_DTYPES[name])
 
     root = Path(capture_dir)
     partial = root / "partial" / session_id
     partial.mkdir(parents=True)
     meta["files"] = {}
-    for name, array in arrays.items():
+    for name, array in files.items():
         data = array.tobytes()
         (partial / name).write_bytes(data)
         meta["files"][name] = {
             "size": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         }
+        if name in PROBE_DTYPES:
+            meta["files"][name]["shape"] = list(array.shape)
     (partial / META_FILE).write_text(json.dumps(meta))
     (root / "sessions").mkdir(exist_ok=True)
     return partial.rename(root / "sessions" / session_id)
