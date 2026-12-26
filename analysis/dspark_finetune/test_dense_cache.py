@@ -1,4 +1,4 @@
-"""The dense cache's draft config, expected tensors and names, and the decode tool."""
+"""The dense cache's draft config, expected tensors and names, the decode tool and the loader."""
 
 import hashlib
 import json
@@ -15,6 +15,7 @@ from dense_cache import (
     cache_name,
     expected_tensors,
     expert_file,
+    open_cache,
     read_draft_model,
 )
 from fake_draft import fake_decode, write_draft_and_target
@@ -270,4 +271,109 @@ def test_the_command_line_builds_the_cache_and_reports_a_refusal(tmp_path, monke
     assert (out / MANIFEST_FILE).exists()
     assert dense_cache.main(argv) != 0
     assert "already exists" in capsys.readouterr().err
+
+
+EXPERT = "stages.1.mlp.experts.2.down_proj"
+
+
+@pytest.fixture
+def cache_dir(tmp_path):
+    draft_dir, target_dir = write_draft_and_target(tmp_path)
+    return build_cache(draft_dir=draft_dir, target_dir=target_dir, out=tmp_path / "cache", decode=fake_decode)
+
+
+def test_an_open_cache_hands_out_the_built_tensors_bit_for_bit(tmp_path, cache_dir):
+    draft_dir, target_dir = tmp_path / "draft", tmp_path / "target"
+    sources = {**load_file(draft_dir / "model.safetensors"), **load_file(target_dir / "model.safetensors")}
+    cache = open_cache(cache_dir, check_digests=True)
+
+    raw = (cache_dir / MANIFEST_FILE).read_bytes()
+    assert (cache.path, cache.manifest) == (cache_dir, json.loads(raw))
+    assert cache.manifest_sha256 == hashlib.sha256(raw).hexdigest()
+    assert cache.model == read_draft_model(draft_dir)
+    skipped = {f"mtp.{stage}.ffn.gate.bias_vl" for stage in range(3)}
+    assert sorted(cache.names()) == sorted(set(expected_tensors(cache.model)) | skipped)
+    for name in cache.names():
+        source = cache.manifest["tensors"][name]["source_name"]
+        if cache.layout(name) == "stored":
+            expected = sources[source]
+        else:
+            group = {suffix: sources[f"{source}.{suffix}"] for suffix in ("trellis", "suh", "svh", "mul1")}
+            expected = fake_decode(**group)
+        tensor = cache.tensor(name)
+        assert (tensor.device.type, tensor.dtype, tensor.shape) == ("cpu", expected.dtype, expected.shape), name
+        assert _bytes(tensor) == _bytes(expected), name
+
+
+def test_opening_a_cache_reads_no_tensor_until_one_is_asked_for(cache_dir, monkeypatch):
+    read = []
+    safe_open = dense_cache.safe_open
+
+    def spy(path, **kwargs):
+        handle = safe_open(path, **kwargs)
+
+        def get_tensor(name):
+            read.append(name)
+            return handle.get_tensor(name)
+
+        return SimpleNamespace(get_tensor=get_tensor)
+
+    monkeypatch.setattr(dense_cache, "safe_open", spy)
+    cache = open_cache(cache_dir)
+    assert read == []
+    cache.tensor(EXPERT)
+    assert read == [EXPERT]
+
+
+def _remove_manifest(cache_dir):
+    (cache_dir / MANIFEST_FILE).unlink()
+
+
+def _other_version(cache_dir):
+    manifest = json.loads((cache_dir / MANIFEST_FILE).read_text())
+    manifest["format_version"] += 1
+    (cache_dir / MANIFEST_FILE).write_text(json.dumps(manifest))
+
+
+def _remove_file(cache_dir):
+    (cache_dir / expert_file(1)).unlink()
+
+
+def _add_file(cache_dir):
+    (cache_dir / expert_file(7)).write_bytes(b"")
+
+
+def _grow_file(cache_dir):
+    with open(cache_dir / DRAFTER_FILE, "ab") as handle:
+        handle.write(b"\0")
+
+
+@pytest.mark.parametrize(
+    "damage, reason",
+    [
+        (_remove_manifest, "not a cache: it has no manifest.json"),
+        (_other_version, "format_version 2"),
+        (_remove_file, "missing file: experts.stage1.safetensors"),
+        (_add_file, "extra file: experts.stage7.safetensors"),
+        (_grow_file, "drafter.safetensors has a wrong size"),
+    ],
+)
+def test_a_damaged_cache_is_refused_by_name(cache_dir, damage, reason):
+    damage(cache_dir)
+    with pytest.raises(CacheError, match=reason):
+        open_cache(cache_dir)
+
+
+def test_a_flipped_byte_is_refused_by_tensor_name_when_digests_are_checked(cache_dir):
+    path = cache_dir / expert_file(1)
+    data = bytearray(path.read_bytes())
+    # safetensors: an 8-byte header length, the JSON header, then the tensors at their data_offsets.
+    start = 8 + int.from_bytes(data[:8], "little")
+    begin, _ = json.loads(data[8:start])[EXPERT]["data_offsets"]
+    data[start + begin] ^= 1
+    path.write_bytes(data)
+
+    open_cache(cache_dir)
+    with pytest.raises(CacheError, match=f"tensor {EXPERT} .* does not match its digest"):
+        open_cache(cache_dir, check_digests=True)
 

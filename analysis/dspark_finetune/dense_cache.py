@@ -1,6 +1,7 @@
-"""The dense weight cache of a DeepSeek V4 DSPARK draft: format, decode tool, draft config and names.
+"""The dense weight cache of a DeepSeek V4 DSPARK draft: format, decode tool, loader, draft config and names.
 
-A cache is a directory; one without its manifest is not a cache.
+A cache is a directory; one without its manifest is not a cache. open_cache also refuses another
+format_version, a missing or extra file, a wrong file size and, on request, a tensor digest mismatch.
 
 Files:
     drafter.safetensors          every drafter tensor outside the routed experts
@@ -492,6 +493,59 @@ def build_cache(*, draft_dir, target_dir, out, decode) -> Path:
     partial.write_text(json.dumps(manifest, indent=1))
     os.replace(partial, out / MANIFEST_FILE)
     return out
+
+
+class DenseCache:
+    """An open cache. Its tensors are memory-mapped views of the cache files: read them, never write them."""
+
+    def __init__(self, *, path: Path, manifest: dict, manifest_sha256: str):
+        self.path = path
+        self.manifest = manifest
+        self.manifest_sha256 = manifest_sha256
+        self.model = DraftModel(**manifest["model"])
+        # Opening a handle reads the file's header only.
+        self._handles = {file: safe_open(path / file, framework="pt") for file in manifest["files"]}
+
+    def names(self) -> list:
+        return list(self.manifest["tensors"])
+
+    def tensor(self, name: str) -> torch.Tensor:
+        return self._handles[self.manifest["tensors"][name]["file"]].get_tensor(name)
+
+    def layout(self, name: str) -> str:
+        return self.manifest["tensors"][name]["layout"]
+
+
+def _check_files(*, path: Path, files: dict) -> None:
+    present = {entry.name for entry in path.iterdir()} - {MANIFEST_FILE}
+    if missing := sorted(set(files) - present):
+        raise CacheError(f"cache {path} has a missing file: {', '.join(missing)}")
+    if extra := sorted(present - set(files)):
+        raise CacheError(f"cache {path} has an extra file: {', '.join(extra)}")
+    for file, size in files.items():
+        actual = (path / file).stat().st_size
+        if actual != size:
+            raise CacheError(f"cache file {file} has a wrong size: {actual} bytes, the manifest says {size}")
+
+
+def open_cache(path, *, check_digests: bool = False) -> DenseCache:
+    """Open the cache at path; check_digests reads every tensor and compares it with the manifest."""
+    path = Path(path)
+    try:
+        raw = (path / MANIFEST_FILE).read_bytes()
+    except FileNotFoundError:
+        raise CacheError(f"{path} is not a cache: it has no {MANIFEST_FILE}") from None
+    manifest = json.loads(raw)
+    version = manifest.get("format_version")
+    if version != FORMAT_VERSION:
+        raise CacheError(f"cache {path} has format_version {version}, this loader reads {FORMAT_VERSION}")
+    _check_files(path=path, files=manifest["files"])
+    cache = DenseCache(path=path, manifest=manifest, manifest_sha256=hashlib.sha256(raw).hexdigest())
+    if check_digests:
+        for name, entry in manifest["tensors"].items():
+            if tensor_sha256(cache.tensor(name)) != entry["sha256"]:
+                raise CacheError(f"tensor {name} in {entry['file']} does not match its digest")
+    return cache
 
 
 def _decode_on_gpu(*, trellis, suh, svh, mul1) -> torch.Tensor:
