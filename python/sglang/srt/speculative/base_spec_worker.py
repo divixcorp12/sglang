@@ -149,6 +149,8 @@ class EagleDraftWorkerBase(ABC):
 
 class BaseSpecWorker(ABC):
     _hicache_draft_plan = HiCacheDraftPlan()
+    # True also sends note_request_finished for requests that finish at prefill.
+    notes_prefill_finish: bool = False
 
     def __init__(self) -> None:
         self._additional_graph_memory_usage: dict[str, float] = {}
