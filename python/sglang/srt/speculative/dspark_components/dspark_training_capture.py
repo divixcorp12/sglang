@@ -44,6 +44,12 @@ SESSION_ARRAY_DTYPES: dict[str, np.dtype] = {
         ("draft_topk_probs.f32", "<f4"),
     )
 }
+# Optional: a session holds one only once something is appended to it.
+PROBE_ARRAY_DTYPES: dict[str, np.dtype] = {
+    name: np.dtype("<f4")
+    for name in ("probe_step_logits.f32", "probe_confidence.f32")
+}
+_ARRAY_DTYPES = {**SESSION_ARRAY_DTYPES, **PROBE_ARRAY_DTYPES}
 
 
 def reduce_target_logits(
@@ -151,6 +157,9 @@ class _ArrayFile:
     def __init__(self):
         self.size = 0
         self.sha256 = hashlib.sha256()
+        # Set for probe files only, whose shape the metadata records.
+        self.rows = 0
+        self.row_shape: Optional[tuple[int, ...]] = None
 
 
 class SessionWriter:
@@ -182,12 +191,15 @@ class SessionWriter:
         self.raise_if_failed()
         # Bytes are taken here, so the caller may reuse its buffers on return.
         chunks = {}
+        shapes = {}
         for name, array in arrays.items():
-            dtype = SESSION_ARRAY_DTYPES[name]
+            dtype = _ARRAY_DTYPES[name]
             if array.dtype.newbyteorder("<") != dtype:
                 raise ValueError(f"{name} holds {dtype.str}, got {array.dtype.str}")
             chunks[name] = array.astype(dtype, copy=False).tobytes()
-        self._put(self._append, session_id=session_id, chunks=chunks)
+            if name in PROBE_ARRAY_DTYPES:
+                shapes[name] = array.shape
+        self._put(self._append, session_id=session_id, chunks=chunks, shapes=shapes)
 
     def publish(self, *, session_id: str, meta: dict):
         self._put(self._publish, session_id=session_id, meta=dict(meta))
@@ -242,20 +254,33 @@ class SessionWriter:
             name: _ArrayFile() for name in SESSION_ARRAY_DTYPES
         }
 
-    def _append(self, *, session_id: str, chunks: dict[str, bytes]):
+    def _append(
+        self,
+        *,
+        session_id: str,
+        chunks: dict[str, bytes],
+        shapes: dict[str, tuple[int, ...]],
+    ):
         files = self._open_files[session_id]
         for name, chunk in chunks.items():
             with open(self._root / "partial" / session_id / name, "ab") as out:
                 out.write(chunk)
+            if name not in files:
+                files[name] = _ArrayFile()
             files[name].sha256.update(chunk)
             files[name].size += len(chunk)
+            if name in shapes:
+                files[name].rows += shapes[name][0]
+                files[name].row_shape = shapes[name][1:]
 
     def _publish(self, *, session_id: str, meta: dict):
         directory = self._root / "partial" / session_id
-        meta["files"] = {
-            name: {"size": file.size, "sha256": file.sha256.hexdigest()}
-            for name, file in self._open_files.pop(session_id).items()
-        }
+        meta["files"] = {}
+        for name, file in self._open_files.pop(session_id).items():
+            record = {"size": file.size, "sha256": file.sha256.hexdigest()}
+            if file.row_shape is not None:
+                record["shape"] = [file.rows, *file.row_shape]
+            meta["files"][name] = record
         (directory / "meta.json").write_text(json.dumps(meta))
         directory.rename(self._root / "sessions" / session_id)
 
