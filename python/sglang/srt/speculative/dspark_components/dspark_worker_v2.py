@@ -1305,6 +1305,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=batch.sampling_info,
                 has_grammar=batch.has_grammar,
                 corrected_logits=draft_block.corrected_logits,
+                confidence=proposal.confidence,
             )
 
         confidence = proposal.confidence
