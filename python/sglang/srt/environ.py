@@ -907,6 +907,15 @@ class Envs:
     # every this many of them, so the table follows the server out of the slow first ~35 s of a run instead of freezing
     # the calibration's. 0 is off: T(w) stays as the calibration fitted it.
     SGLANG_DSPARK_CONFIDENCE_CUT_LIVE_FIT_INTERVAL = EnvInt(0)
+    # Write each request's drafter training capture (30.7 KB a feature row, plus per-step device reductions and host
+    # copies) under this directory; needs at most one request per engine step. "" is off.
+    SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR = EnvStr("")
+    # Target logits kept per generated token; each one adds an id and a float32 logit to the row. No effect while the
+    # capture directory is "" (off).
+    SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_TARGET_TOP_K = EnvInt(128)
+    # Drafter probabilities kept per draft position of a verify; each one adds to the verify record. No effect while the
+    # capture directory is "" (off).
+    SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K = EnvInt(16)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
