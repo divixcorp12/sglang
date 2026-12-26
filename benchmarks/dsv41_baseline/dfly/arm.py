@@ -35,6 +35,7 @@ VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
 DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
 CAPTURE_DIR_ENV = "SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR"
+PROBE_VERIFIES_ENV = "SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_PROBE_VERIFIES"
 
 
 class Recipe(msgspec.Struct, frozen=True, kw_only=True):
@@ -106,12 +107,15 @@ def dspark_recipe(
     victim_lanes: str | None = None,
     confidence_cut: bool = True,
     capture_dir: str | None = None,
+    capture_probe_verifies: int | None = None,
 ) -> Recipe:
     """Production's recipe on a private port.
 
     ``gpu_draft_path`` serves another draft with all its experts on the GPU: only EXL3 draft experts run on the CPU,
     and the drafter then leaves the hot cache about as little room as DFly's released one does.
     """
+    if capture_probe_verifies is not None and capture_dir is None:
+        raise ValueError("capture_probe_verifies needs capture_dir")
     argv = _private_argv(port=port)
     env = dict(arm_env.prod_env())
     if block_size is not None:
@@ -128,6 +132,8 @@ def dspark_recipe(
         env = {key: value for key, value in env.items() if not key.startswith(CONFIDENCE_CUT_ENV)}
     if capture_dir is not None:
         env[CAPTURE_DIR_ENV] = capture_dir
+    if capture_probe_verifies is not None:
+        env[PROBE_VERIFIES_ENV] = str(capture_probe_verifies)
     return Recipe(algorithm="DSPARK", env=env, argv=tuple(argv))
 
 
@@ -210,6 +216,11 @@ def main() -> int:
     )
     parser.add_argument("--capture-dir", help="DSPARK only; record drafter training data into this directory")
     parser.add_argument(
+        "--capture-probe-verifies",
+        type=int,
+        help="with --capture-dir; also record full step logits for this many verifies of each session",
+    )
+    parser.add_argument(
         "--hot-gpu-mb",
         help=f"default {HOT_GPU_MB} for a draft held wholly on the GPU (DFLY without --draft-resident-path, "
         "--dspark-gpu-draft-path), production's otherwise",
@@ -227,6 +238,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.algorithm == "DFLY" and args.capture_dir is not None:
         parser.error("--capture-dir is DSPARK only")
+    if args.capture_probe_verifies is not None:
+        if args.capture_dir is None:
+            parser.error("--capture-probe-verifies needs --capture-dir (DSPARK only)")
+        if args.capture_probe_verifies < 1:
+            parser.error("--capture-probe-verifies must be a positive integer")
     if args.algorithm == "DFLY":
         recipe = dfly_recipe(
             port=args.port,
@@ -246,6 +262,7 @@ def main() -> int:
             victim_lanes=args.victim_lanes,
             confidence_cut=not args.no_confidence_cut,
             capture_dir=args.capture_dir,
+            capture_probe_verifies=args.capture_probe_verifies,
         )
     return serve(recipe=recipe, run_dir=args.run_dir)
 
