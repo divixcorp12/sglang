@@ -283,6 +283,52 @@ def test_a_calibration_without_a_timed_draft_logs_it_and_keeps_t_w_alone():
     assert cut.draft_ms() is None and cut.cost_ms() == pytest.approx([100.0, 120.0, 140.0, 160.0, 180.0, 200.0])
 
 
+def test_the_draft_bracket_is_open_from_begin_draft_to_the_timed_verifys_end():
+    timings = FakeTimings(lambda width: 100.0)
+    cut = ConfidenceCut(gamma=GAMMA, device="cpu", new_event=timings.new_event)
+    assert not cut.draft_timing_open
+    cut.begin_draft()
+    assert cut.draft_timing_open
+    run_verify(cut, timings, torch.full((1, GAMMA), 0.99))
+    assert not cut.draft_timing_open
+
+
+def test_an_untimed_steps_draft_bracket_stays_open_until_t_w_freezes():
+    """The freezing step leaves its event held. Mutant: the query reads the event alone -- red."""
+    timings = FakeTimings(lambda width: 100.0)
+    cut = ConfidenceCut(gamma=GAMMA, device="cpu", new_event=timings.new_event)
+    confident = torch.full((1, GAMMA), 0.99)
+    for _ in range(CALIBRATION_VERIFIES):
+        cut.begin_draft()
+        run_verify(cut, timings, confident)
+    # Every forced verify is issued and none has completed: this step is not timed.
+    cut.begin_draft()
+    run_verify(cut, timings, confident)
+    assert not cut.calibrated and cut.draft_timing_open
+    timings.complete_all()
+    cut.begin_draft()
+    assert cut.draft_timing_open
+    cut.verify_lens(confident)
+    assert cut.calibrated and cut._draft_start_event is not None
+    assert not cut.draft_timing_open
+
+
+def test_a_disabled_cut_holds_no_open_draft_bracket():
+    """Mutant: the query ignores the disable -- red."""
+    timings = FakeTimings(lambda width: -1.0)
+    cut = ConfidenceCut(gamma=GAMMA, device="cpu", new_event=timings.new_event)
+    confident = torch.full((1, GAMMA), 0.99)
+    for _ in range(CALIBRATION_VERIFIES):
+        run_verify(cut, timings, confident)
+    timings.complete_all()
+    cut.begin_draft()
+    assert cut.draft_timing_open
+    cut.verify_lens(confident)
+    assert cut.disabled and cut._draft_start_event is not None
+    assert not cut.draft_timing_open
+
+
+
 def test_serving_rids_exclude_warm_up_and_health_check_requests():
     assert is_serving_rid("0a1b2c")
     assert not is_serving_rid("WARMUP_0a1b2c_0")

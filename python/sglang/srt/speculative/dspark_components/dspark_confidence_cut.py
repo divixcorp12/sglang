@@ -270,6 +270,11 @@ class ConfidenceCut:
         """The median draft ms over the calibration verifies (None before T(w) freezes, or with no draft timed)."""
         return self._draft_ms
 
+    @property
+    def draft_timing_open(self) -> bool:
+        """Whether a draft start event is held and may still be timed: the freeze leaves the last event set."""
+        return self._draft_start_event is not None and self._cost_ms is None and not self._disabled
+
     def applies(self, *, bs: int, sampling_info) -> bool:
         return bs == 1 and (self.cut_sampled or sampling_info is None or sampling_info.is_all_greedy)
 
