@@ -34,6 +34,7 @@ HOT_GPU_MB = "6144"
 VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
 DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
+CAPTURE_DIR_ENV = "SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR"
 
 
 class Recipe(msgspec.Struct, frozen=True, kw_only=True):
@@ -104,6 +105,7 @@ def dspark_recipe(
     hot_gpu_mb: str | None = None,
     victim_lanes: str | None = None,
     confidence_cut: bool = True,
+    capture_dir: str | None = None,
 ) -> Recipe:
     """Production's recipe on a private port.
 
@@ -124,6 +126,8 @@ def dspark_recipe(
     if not confidence_cut:
         # Every verify then checks the whole block, so the acceptance counters measure the drafter alone.
         env = {key: value for key, value in env.items() if not key.startswith(CONFIDENCE_CUT_ENV)}
+    if capture_dir is not None:
+        env[CAPTURE_DIR_ENV] = capture_dir
     return Recipe(algorithm="DSPARK", env=env, argv=tuple(argv))
 
 
@@ -204,6 +208,7 @@ def main() -> int:
     parser.add_argument(
         "--no-confidence-cut", action="store_true", help="DSPARK only; verify every draft token of every block"
     )
+    parser.add_argument("--capture-dir", help="DSPARK only; record drafter training data into this directory")
     parser.add_argument(
         "--hot-gpu-mb",
         help=f"default {HOT_GPU_MB} for a draft held wholly on the GPU (DFLY without --draft-resident-path, "
@@ -220,6 +225,8 @@ def main() -> int:
         help="DFLY only, with --expert-path; keep this file's draft experts on the GPU and run the others on the CPU",
     )
     args = parser.parse_args()
+    if args.algorithm == "DFLY" and args.capture_dir is not None:
+        parser.error("--capture-dir is DSPARK only")
     if args.algorithm == "DFLY":
         recipe = dfly_recipe(
             port=args.port,
@@ -238,6 +245,7 @@ def main() -> int:
             hot_gpu_mb=args.hot_gpu_mb,
             victim_lanes=args.victim_lanes,
             confidence_cut=not args.no_confidence_cut,
+            capture_dir=args.capture_dir,
         )
     return serve(recipe=recipe, run_dir=args.run_dir)
 

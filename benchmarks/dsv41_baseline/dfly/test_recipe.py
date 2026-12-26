@@ -20,6 +20,7 @@ VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
 CONFIDENCE_CUT_ENV = "SGLANG_DSPARK_CONFIDENCE_CUT"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
 DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
+CAPTURE_DIR_ENV = "SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR"
 
 
 def _without(argv, flags):
@@ -153,6 +154,32 @@ def test_the_dspark_arm_without_the_confidence_cut_drops_every_cut_setting():
     kept = {key: value for key, value in production.env.items() if not key.startswith(CONFIDENCE_CUT_ENV)}
     assert recipe.env == kept
     assert recipe.argv == production.argv
+
+
+def test_the_dspark_arm_with_a_capture_directory_adds_only_that_setting():
+    plain = arm.dspark_recipe()
+    recipe = arm.dspark_recipe(capture_dir="/captures/a")
+    assert recipe.env == {**arm_env.prod_env(), CAPTURE_DIR_ENV: "/captures/a"}
+    assert recipe.argv == plain.argv
+
+
+def test_the_capture_option_reaches_the_served_dspark_recipe(monkeypatch, tmp_path):
+    served = []
+    monkeypatch.setattr(arm, "serve", lambda *, recipe, run_dir: served.append(recipe) or 0)
+    monkeypatch.setattr(sys, "argv", ["arm.py", "DSPARK", "--capture-dir", "/captures/a", "--run-dir", str(tmp_path)])
+    assert arm.main() == 0
+    assert served == [arm.dspark_recipe(capture_dir="/captures/a")]
+
+
+def test_the_dfly_arm_refuses_a_capture_directory_before_serving(monkeypatch, tmp_path):
+    served = []
+    monkeypatch.setattr(arm, "serve", lambda *, recipe, run_dir: served.append(recipe) or 0)
+    monkeypatch.setattr(sys, "argv", ["arm.py", "DFLY", "--capture-dir", "/captures/a", "--run-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as exit_info:
+        arm.main()
+    assert exit_info.value.code == 2
+    assert not served
+
 
 
 def _without_address(argv):
