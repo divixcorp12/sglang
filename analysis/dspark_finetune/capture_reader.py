@@ -23,6 +23,9 @@ R = len(target_layer_ids) * values_per_layer.
     draft_topk_ids.i32              int32   V x B x Kd  -1 where the flag is 0
     draft_topk_probs.f32            float32 V x B x Kd  0 where the flag is 0
 
+A width counts the anchor plus the drafts checked. Draft probabilities are the temperature-1
+softmax of the corrected draft logits. Target and draft top-K entries are in descending order.
+
 meta.json keys:
 
     schema_version                1
@@ -52,7 +55,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, NoReturn
 
 import numpy as np
 
@@ -103,6 +106,21 @@ META_KEYS = frozenset(
         "draft_config_sha256",
         "server_commit",
     )
+)
+# A float or a string here would pass some checks and fail in a reader's indexing.
+_INTEGER_KEYS = (
+    "num_rows",
+    "num_generated_tokens",
+    "num_verifies",
+    "prompt_len",
+    "response_len",
+    "window",
+    "window_rows_absent",
+    "verifies_without_draft_probs",
+    "block_size",
+    "target_top_k",
+    "draft_top_k",
+    "values_per_layer",
 )
 
 
@@ -160,7 +178,7 @@ def load_session(path) -> Session:
     """Check a session and return its arrays; features is a read-only memory map."""
     path = Path(path)
 
-    def fail(check: str, detail: str):
+    def fail(check: str, detail: str) -> NoReturn:
         raise SessionError(session=path.name, check=check, detail=detail)
 
     try:
@@ -169,12 +187,25 @@ def load_session(path) -> Session:
         fail("meta", str(error))
     if not isinstance(meta, dict):
         fail("meta", "not a JSON object")
+    # Every shape, size and content check reads meta, so a malformed value can raise in any of them.
+    try:
+        return _load_checked(path=path, meta=meta, fail=fail)
+    except SessionError:
+        raise
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as error:
+        fail("meta", repr(error))
+
+
+def _load_checked(*, path: Path, meta: dict, fail) -> Session:
     if meta.get("schema_version") != SCHEMA_VERSION:
         fail("schema_version", f"unknown version {meta.get('schema_version')!r}")
     missing = META_KEYS - meta.keys()
     missing |= ARRAY_DTYPES.keys() - meta.get("files", {}).keys()
     if missing:
         fail("meta", f"missing keys {sorted(missing)}")
+    wrong = [key for key in _INTEGER_KEYS if type(meta[key]) is not int]
+    if wrong:
+        fail("meta", f"not integers: {wrong}")
 
     present = set(os.listdir(path))
     expected = {META_FILE, *ARRAY_DTYPES}

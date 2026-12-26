@@ -157,7 +157,7 @@ def _compare(*, session: Session, prompt_tokens, response_token_ids) -> None:
             f"the reply counts {prompt_tokens} prompt tokens, "
             f"the session {session.meta['prompt_len']}"
         )
-    captured = session.generated_tokens[: len(response_token_ids)].tolist()
+    captured = session.generated_tokens[: session.meta["response_len"]].tolist()
     if response_token_ids != captured:
         raise ValueError("the response token ids differ from the captured tokens")
 

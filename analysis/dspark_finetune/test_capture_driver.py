@@ -158,8 +158,15 @@ def test_missing_session_without_reason_stops_the_run(tmp_path, capsys):
 
 @pytest.mark.parametrize(
     "bad_reply",
-    [_reply(response_ids=[1000, 7]), _reply(prompt_tokens=PROMPT_LEN + 1)],
-    ids=["response_ids", "prompt_count"],
+    [
+        _reply(response_ids=[1000, 7]),
+        _reply(response_ids=RESPONSE_IDS[:-1]),
+        _reply(response_ids=[]),
+        # The fifth committed token is past the captured response.
+        _reply(response_ids=RESPONSE_IDS + [1004]),
+        _reply(prompt_tokens=PROMPT_LEN + 1),
+    ],
+    ids=["response_ids", "short", "empty", "long", "prompt_count"],
 )
 def test_mismatched_session_is_rejected_and_captured_again(tmp_path, bad_reply):
     capture_dir = tmp_path / "capture"

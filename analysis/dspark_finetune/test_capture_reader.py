@@ -149,6 +149,34 @@ def test_broken_session_is_rejected_by_name(tmp_path, damage, check):
     _assert_rejected(path, check)
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"files": []},
+        {"files": {name: {} for name in ARRAY_DTYPES}},
+        {"files": {name: 1 for name in ARRAY_DTYPES}},
+        {"num_rows": "8"},
+        {"response_len": 2.0},
+        {"target_layer_ids": 3},
+    ],
+    ids=["files_list", "no_size", "record_int", "str_count", "float_count", "layers"],
+)
+def test_malformed_meta_is_rejected_by_name(tmp_path, changes):
+    path = _write(tmp_path)
+    _edit_meta(path, **changes)
+
+    _assert_rejected(path, "meta")
+
+
+@pytest.mark.parametrize("block_size", [-1, 10**30], ids=["negative", "huge"])
+def test_block_size_numpy_cannot_shape_is_rejected_by_name(tmp_path, block_size):
+    # Without verifies the files stay empty, so the size check passes.
+    path = _write(tmp_path, verifies=[])
+    _edit_meta(path, block_size=block_size)
+
+    _assert_rejected(path, "meta")
+
+
 def test_iter_sessions_walks_published_sessions_only(tmp_path):
     assert list(iter_sessions(tmp_path)) == []
     for session_id in ("b.a1", "a.a1"):
