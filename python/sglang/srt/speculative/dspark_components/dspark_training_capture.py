@@ -5,6 +5,7 @@ import json
 import queue
 import re
 import shutil
+import subprocess
 import threading
 from collections import deque
 from pathlib import Path
@@ -14,6 +15,7 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import FINISH_ABORT
 from sglang.srt.speculative.dspark_components.dspark_confidence_cut import (
     is_serving_rid,
@@ -719,4 +721,95 @@ class TrainingCaptureRecorder:
                 "server_commit": config.server_commit,
             }
         )
+
+
+def build_training_capture(
+    *,
+    max_running_requests: int,
+    draft_is_deepseek_v4: bool,
+    tp_size: int,
+    pp_size: int,
+    dp_size: int,
+    verify_mode: str,
+    target_hidden_is_projected: bool,
+    greedy_draft: bool,
+    simulate_acc_len: float,
+    vocab_size: int,
+    window: int,
+    block_size: int,
+    target_layer_ids: tuple[int, ...],
+    values_per_layer: int,
+    target_path: str,
+    draft_path: str,
+) -> Optional[TrainingCaptureRecorder]:
+    """The launch's one recorder, or None with capture off. A launch capture cannot record is refused."""
+    capture_dir = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR.get()
+    if not capture_dir:
+        return None
+    target_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_TARGET_TOP_K.get()
+    draft_top_k = envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K.get()
+
+    violations = []
+    if max_running_requests > 1 and not envs.SGLANG_ENABLE_REQUEST_TURNS.get():
+        violations.append(
+            f"max_running_requests={max_running_requests} needs SGLANG_ENABLE_REQUEST_TURNS"
+        )
+    if not draft_is_deepseek_v4:
+        violations.append("the draft is not the DeepSeek V4 DSPARK draft")
+    for name, size in (("tp_size", tp_size), ("pp_size", pp_size), ("dp_size", dp_size)):
+        if size > 1:
+            violations.append(f"{name}={size} (needs 1)")
+    if verify_mode != "static":
+        violations.append(f"SGLANG_RAGGED_VERIFY_MODE={verify_mode} (needs static)")
+    if target_hidden_is_projected:
+        violations.append("target features are projected")
+    if greedy_draft:
+        violations.append(
+            "SGLANG_DSPARK_USE_GREEDY_DRAFT is on (the draft keeps no step logits)"
+        )
+    if simulate_acc_len > 0:
+        violations.append("SGLANG_SIMULATE_ACC_LEN is on")
+    for field, top_k in (
+        (envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_TARGET_TOP_K, target_top_k),
+        (envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DRAFT_TOP_K, draft_top_k),
+    ):
+        if not 1 <= top_k <= vocab_size:
+            violations.append(f"{field.name}={top_k} (needs 1 to {vocab_size})")
+    if violations:
+        raise ValueError(
+            f"DSPARK training capture cannot record this launch: {'; '.join(violations)}"
+        )
+
+    try:
+        server_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).parent,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        server_commit = "unknown"
+    target_config_sha256, draft_config_sha256 = (
+        hashlib.sha256((Path(path) / "config.json").read_bytes()).hexdigest()
+        for path in (target_path, draft_path)
+    )
+    config = CaptureConfig(
+        window=window,
+        block_size=block_size,
+        target_top_k=target_top_k,
+        draft_top_k=draft_top_k,
+        target_layer_ids=target_layer_ids,
+        values_per_layer=values_per_layer,
+        target_path=target_path,
+        target_config_sha256=target_config_sha256,
+        draft_path=draft_path,
+        draft_config_sha256=draft_config_sha256,
+        server_commit=server_commit,
+    )
+    return TrainingCaptureRecorder(
+        config=config,
+        writer=SessionWriter(capture_dir=capture_dir, queue_size=64),
+        staging=StagingPool(),
+    )
 
