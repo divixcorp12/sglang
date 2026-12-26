@@ -1283,6 +1283,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                     anchor_tokens=draft_block_ids[:, 0],
                     draft_tokens=draft_tokens,
                 )
+        # Ahead of _cut_verify_lens: its verify_lens can freeze T(w), and the freezing step's draft is still timed.
+        if self._training_capture is not None and (
+            self._confidence_cut is None or not self._confidence_cut.draft_timing_open
+        ):
+            self._training_capture.take_draft_probs(
+                reqs=batch.reqs,
+                sampling_info=batch.sampling_info,
+                has_grammar=batch.has_grammar,
+                corrected_logits=draft_block.corrected_logits,
+            )
 
         confidence = proposal.confidence
         # The confidence cut reads this step's own confidence, on the device: the folded proposal's confidence_out,
@@ -1408,6 +1418,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        # After end_verify, so outside the timing bracket, and before the grammar mask writes the logits.
+        if self._training_capture is not None:
+            self._training_capture.take_target_logits(
+                reqs=batch.reqs,
+                sampling_info=batch.sampling_info,
+                has_grammar=batch.has_grammar,
+                next_token_logits=logits_output.next_token_logits,
+            )
         if batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
             # lines up with the logits on both verify paths.
@@ -1502,6 +1520,18 @@ class DSparkWorkerV2(BaseSpecWorker):
                 commit_lens=accept.commit_lens,
                 bs=bs,
                 run_compact=run_compact,
+            )
+        # Queued within the step: the next target forward overwrites these hidden states.
+        if self._training_capture is not None:
+            self._training_capture.take_verify(
+                reqs=batch.reqs,
+                hidden_states=logits_output.hidden_states,
+                verify_ids=verify_ids_2d,
+                prefix_lens=prefix_lens,
+                verify_lens=gate_verify_lens,
+                commit_lens=accept.commit_lens,
+                out_tokens=accept.out_tokens,
+                bonus_tokens=accept.bonus,
             )
         logits_output.hidden_states = None
 
