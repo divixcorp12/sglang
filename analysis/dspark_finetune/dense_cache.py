@@ -1,4 +1,4 @@
-"""The dense weight cache of a DeepSeek V4 DSPARK draft: format, draft config and tensor names.
+"""The dense weight cache of a DeepSeek V4 DSPARK draft: format, decode tool, draft config and names.
 
 A cache is a directory; one without its manifest is not a cache.
 
@@ -14,9 +14,10 @@ manifest.json fields:
     draft_config_sha256, target_config_sha256   digests of their config.json
     model                 the DraftModel fields
     files                 {file name: size in bytes}
-    tensors               {cache name: {source_name, file, shape, dtype, layout, sha256}};
-                          unused_by_serving is true on a tensor the serving loader skips,
-                          which is cached under its source name
+    tensors               {cache name: {source_name, file, shape, dtype, layout, sha256,
+                          unused_by_serving}}; dtype is the torch name without "torch.",
+                          sha256 is tensor_sha256 (the raw bytes), and unused_by_serving is
+                          true on a tensor the serving loader skips, cached under its source name
 
 Tensor names are the serving module's parameter names. An EXL3 group (trellis, suh, svh, mul1 of
 one base, the source_name) is one tensor under that base without a suffix; wo_a keeps one tensor
@@ -30,9 +31,18 @@ The manifest's shape is that of the cached tensor, so an in_out shape is the rev
 TensorSpec shape, which is always the stored orientation.
 """
 
+import argparse
+import hashlib
 import json
+import math
+import os
+import sys
 from pathlib import Path
 from typing import NamedTuple, Optional
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
@@ -268,3 +278,245 @@ def cache_name(source_name: str) -> Optional[str]:
         name = f"stages.{stage}." + rest.replace(".scale", ".weight_scale_inv")
     base, _, suffix = name.rpartition(".")
     return base if suffix in EXL3_SUFFIXES else name
+
+
+# The names the target loader maps to model.embed_tokens and lm_head, and those names themselves.
+TARGET_PREFIXES = {
+    "embed.": "embed_tokens",
+    "model.embed_tokens.": "embed_tokens",
+    "head.": "lm_head",
+    "lm_head.": "lm_head",
+}
+
+
+class _Header(NamedTuple):
+    path: Path
+    shape: tuple
+
+
+class _Source(NamedTuple):
+    """One cache tensor and the source tensors it is made of, keyed by EXL3 suffix, or "" when copied."""
+
+    name: str
+    source_name: str
+    file: str
+    parts: dict
+    unused: bool
+
+
+class _Problems:
+    def __init__(self):
+        self.unexpected = []
+        self.missing = []
+        self.incomplete = []
+        self.misshapen = []
+
+    def check(self) -> None:
+        kinds = (
+            ("unexpected tensors", self.unexpected),
+            ("missing tensors", self.missing),
+            ("incomplete EXL3 groups", self.incomplete),
+            ("wrongly shaped tensors", self.misshapen),
+        )
+        found = [f"{kind}: {', '.join(sorted(names))}" for kind, names in kinds if names]
+        if found:
+            raise CacheError("; ".join(found))
+
+
+def _read_headers(paths) -> dict:
+    headers = {}
+    for path in paths:
+        with safe_open(path, framework="pt") as handle:
+            for name in handle.keys():
+                headers[name] = _Header(path=path, shape=tuple(handle.get_slice(name).get_shape()))
+    return headers
+
+
+def _target_headers(target_dir: Path) -> dict:
+    """The headers of the target's embedding and output head, opening only the shards that hold them."""
+    index = target_dir / "model.safetensors.index.json"
+    if index.exists():
+        weight_map = json.loads(index.read_text())["weight_map"]
+        shards = {shard for name, shard in weight_map.items() if name.startswith(tuple(TARGET_PREFIXES))}
+        paths = [target_dir / shard for shard in sorted(shards)]
+    else:
+        paths = sorted(target_dir.glob("*.safetensors"))
+    headers = _read_headers(paths)
+    return {name: header for name, header in headers.items() if name.startswith(tuple(TARGET_PREFIXES))}
+
+
+def _group(headers: dict) -> dict:
+    """{source name: {suffix: header}}: an EXL3 group under its base, any other tensor under ""."""
+    groups = {}
+    for source, header in headers.items():
+        base, _, suffix = source.rpartition(".")
+        if suffix in EXL3_SUFFIXES:
+            groups.setdefault(base, {})[suffix] = header
+        else:
+            groups.setdefault(source, {})[""] = header
+    return groups
+
+
+def _has_shape(*, parts: dict, shape: tuple) -> bool:
+    """Whether the source tensors hold a tensor of this stored ([out, in]) shape."""
+    if "" in parts:
+        return parts[""].shape == shape
+    if len(shape) != 2:
+        return False
+    out_features, in_features = shape
+    trellis = parts["trellis"].shape
+    return (
+        len(trellis) == 3
+        and (trellis[0] * 16, trellis[1] * 16) == (in_features, out_features)
+        and parts["suh"].shape == (in_features,)
+        and parts["svh"].shape == (out_features,)
+        and math.prod(parts["mul1"].shape) == 1
+    )
+
+
+def _place(*, name: str, source_name: str, parts: dict, specs: dict, placed: dict, problems: _Problems) -> None:
+    if name not in specs or name in placed:
+        problems.unexpected.append(source_name)
+        return
+    spec = specs[name]
+    placed[name] = _Source(name=name, source_name=source_name, file=spec.file, parts=parts, unused=False)
+    if "" not in parts and set(parts) != set(EXL3_SUFFIXES):
+        absent = ", ".join(s for s in EXL3_SUFFIXES if s not in parts)
+        problems.incomplete.append(f"{source_name} (no {absent})")
+    elif "" in parts and len(parts) > 1:
+        problems.unexpected.append(source_name)
+    elif not _has_shape(parts=parts, shape=spec.shape):
+        problems.misshapen.append(source_name)
+
+
+def _place_sources(*, draft_dir: Path, target_dir: Path, specs: dict) -> list:
+    """Every tensor of the cache with its sources; refuses all that is unplaceable or absent."""
+    placed, problems = {}, _Problems()
+    served, skipped = {}, {}
+    for source, header in _read_headers(sorted(draft_dir.glob("*.safetensors"))).items():
+        (skipped if cache_name(source) is None else served)[source] = header
+    for source_name, parts in _group(served).items():
+        suffix = next(iter(parts))
+        # Never None for a served source; the fallback only narrows the type.
+        name = cache_name(f"{source_name}.{suffix}" if suffix else source_name) or source_name
+        # The shared tensors come from the target only.
+        if name in ("embed_tokens", "lm_head"):
+            problems.unexpected.append(source_name)
+            continue
+        _place(name=name, source_name=source_name, parts=parts, specs=specs, placed=placed, problems=problems)
+    for source_name, parts in _group(_target_headers(target_dir)).items():
+        prefix = next(p for p in TARGET_PREFIXES if f"{source_name}.".startswith(p))
+        rest = f"{source_name}."[len(prefix) :]
+        # Only the weight itself: "<prefix>weight", or the EXL3 group "<prefix without dot>".
+        name = TARGET_PREFIXES[prefix] if rest == ("weight." if "" in parts else "") else source_name
+        _place(name=name, source_name=source_name, parts=parts, specs=specs, placed=placed, problems=problems)
+    problems.missing.extend(name for name in specs if name not in placed)
+    problems.check()
+    for source, header in skipped.items():
+        placed[source] = _Source(name=source, source_name=source, file=DRAFTER_FILE, parts={"": header}, unused=True)
+    return list(placed.values())
+
+
+def _read_tensor(*, path: Path, name: str) -> torch.Tensor:
+    with safe_open(path, framework="pt") as handle:
+        # A copy, so no tensor keeps the source file mapped or shares storage with another.
+        return handle.get_tensor(name).clone()
+
+
+def _materialize(*, source: _Source, decode) -> torch.Tensor:
+    if "" in source.parts:
+        return _read_tensor(path=source.parts[""].path, name=source.source_name)
+    group = {
+        suffix: _read_tensor(path=header.path, name=f"{source.source_name}.{suffix}")
+        for suffix, header in source.parts.items()
+    }
+    return decode(**group).cpu().contiguous()
+
+
+def tensor_sha256(tensor: torch.Tensor) -> str:
+    return hashlib.sha256(tensor.contiguous().reshape(-1).view(torch.uint8).numpy()).hexdigest()
+
+
+def _check_out(*, out: Path, sources: tuple) -> None:
+    resolved = out.resolve()
+    for source in sources:
+        if resolved.is_relative_to(source.resolve()):
+            raise CacheError(f"--out {out} is inside the source directory {source}")
+    if out.exists() or out.is_symlink():
+        raise CacheError(f"--out {out} already exists")
+
+
+def _config_sha256(directory: Path) -> str:
+    return hashlib.sha256((directory / "config.json").read_bytes()).hexdigest()
+
+
+def build_cache(*, draft_dir, target_dir, out, decode) -> Path:
+    """Write the dense cache of a draft and its target to the new directory out."""
+    draft_dir, target_dir, out = Path(draft_dir), Path(target_dir), Path(out)
+    _check_out(out=out, sources=(draft_dir, target_dir))
+    model = read_draft_model(draft_dir)
+    sources = _place_sources(draft_dir=draft_dir, target_dir=target_dir, specs=expected_tensors(model))
+    manifest = {
+        "format_version": FORMAT_VERSION,
+        "draft_dir": str(draft_dir.resolve()),
+        "target_dir": str(target_dir.resolve()),
+        "draft_config_sha256": _config_sha256(draft_dir),
+        "target_config_sha256": _config_sha256(target_dir),
+        "model": model._asdict(),
+        "files": {},
+        "tensors": {},
+    }
+
+    out.mkdir(parents=True)
+    # One file at a time, so host memory holds one stage of routed experts.
+    for file in sorted({source.file for source in sources}):
+        tensors = {}
+        for source in sources:
+            if source.file != file:
+                continue
+            tensor = _materialize(source=source, decode=decode)
+            tensors[source.name] = tensor
+            manifest["tensors"][source.name] = {
+                "source_name": source.source_name,
+                "file": file,
+                "shape": list(tensor.shape),
+                "dtype": str(tensor.dtype).removeprefix("torch."),
+                "layout": "stored" if "" in source.parts else "in_out",
+                "sha256": tensor_sha256(tensor),
+                "unused_by_serving": source.unused,
+            }
+        save_file(tensors, out / file)
+        manifest["files"][file] = (out / file).stat().st_size
+
+    partial = out / (MANIFEST_FILE + ".partial")
+    partial.write_text(json.dumps(manifest, indent=1))
+    os.replace(partial, out / MANIFEST_FILE)
+    return out
+
+
+def _decode_on_gpu(*, trellis, suh, svh, mul1) -> torch.Tensor:
+    from sglang.srt.layers.quantization.exl3.ops import Exl3Tensors, exl3_dense_weight
+
+    # Serving reads every group with the mul1 codebook, whatever the stored mul1 tensor holds.
+    group = Exl3Tensors(trellis=trellis.cuda(), suh=suh.cuda(), svh=svh.cuda(), mul1=True)
+    return exl3_dense_weight(group)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Decode a DSPARK draft and its target into a dense cache.")
+    parser.add_argument("--draft-dir", required=True, type=Path)
+    parser.add_argument("--target-dir", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        build_cache(draft_dir=args.draft_dir, target_dir=args.target_dir, out=args.out, decode=_decode_on_gpu)
+    except CacheError as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+    print(args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
