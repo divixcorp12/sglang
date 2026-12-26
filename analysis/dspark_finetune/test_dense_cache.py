@@ -21,7 +21,11 @@ from dense_cache import (
 from fake_draft import fake_decode, write_draft_and_target
 from safetensors.torch import load_file, save_file
 
-from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+from sglang.srt.environ import envs
+from sglang.srt.models.deepseek_v4_dspark import (
+    DeepseekV4ForCausalLMDSpark,
+    build_dspark_v4_confidence_head,
+)
 
 
 @pytest.fixture
@@ -64,6 +68,25 @@ def test_the_draft_holds_exactly_the_expected_tensors(draft):
         assert len(routed) == 4 * 3
         assert all(name.startswith(f"stages.{stage}.mlp.experts.") for name in routed)
     assert specs["stages.0.mlp.shared_experts.gate_proj"].file == DRAFTER_FILE
+
+
+@pytest.mark.parametrize("with_markov", [True, False])
+def test_the_confidence_tensors_are_the_serving_heads_parameters(tmp_path, with_markov):
+    draft_dir, _ = write_draft_and_target(tmp_path, confidence_head_with_markov=with_markov)
+    model = read_draft_model(draft_dir)
+    config = SimpleNamespace(
+        hidden_size=model.hidden_size, enable_confidence_head=True, confidence_head_with_markov=with_markov
+    )
+    # A static launch builds the head only for the confidence cut.
+    with envs.SGLANG_DSPARK_CONFIDENCE_CUT.override(True):
+        head = build_dspark_v4_confidence_head(config=config, markov_rank=model.markov_rank)
+    served = {f"confidence_head.{name}": tuple(p.shape) for name, p in head.named_parameters()}
+
+    tensors = load_file(draft_dir / "model.safetensors")
+    stored = {cache_name(source): tuple(t.shape) for source, t in tensors.items() if ".confidence_head." in source}
+    cached = {n: spec.shape for n, spec in expected_tensors(model).items() if n.startswith("confidence_head.")}
+    assert stored == served
+    assert cached == served
 
 
 def test_read_draft_model_takes_the_dspark_keys_over_text_config(draft):
