@@ -12,7 +12,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dspark_components import dspark_worker_v2 as dw
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -86,7 +86,7 @@ class TestTrainingCaptureConstruction(CustomTestCase):
         with (
             CAPTURE_DIR.override("/capture"),
             get_parallel().override(tp_size=1, pp_size=1, dp_size=1),
-            get_disagg().override(disaggregation_mode="null"),
+            mock.patch.object(dw, "get_disagg", return_value=SimpleNamespace(disaggregation_mode="null")),
             mock.patch.object(
                 dw, "get_schedule", return_value=SimpleNamespace(max_running_requests=max_running_requests)
             ),
