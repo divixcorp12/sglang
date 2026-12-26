@@ -32,7 +32,7 @@ Start the arm in one shell and wait until it answers `/health`:
 $PY $DFLY/arm.py DSPARK --run-dir $OUT/dspark
 ```
 
-`arm.py DSPARK --capture-dir DIR` is the same arm that also records drafter training data into `DIR` (DSPARK only).
+`arm.py DSPARK --capture-dir DIR` is the same arm that also records drafter training data into `DIR` (DSPARK only); adding `--capture-probe-verifies N` also records the drafter's full step logits for the first `N` verifies of each session that carry drafter probabilities.
 
 In a second shell:
 
