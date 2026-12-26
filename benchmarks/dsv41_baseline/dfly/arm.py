@@ -95,11 +95,31 @@ def dfly_recipe(
     return Recipe(algorithm="DFLY", env=env, argv=(*argv, *draft_flags))
 
 
-def dspark_recipe(*, port: int = PORT, block_size: int | None = None) -> Recipe:
+def dspark_recipe(
+    *,
+    port: int = PORT,
+    block_size: int | None = None,
+    gpu_draft_path: str | None = None,
+    hot_gpu_mb: str | None = None,
+    victim_lanes: str | None = None,
+) -> Recipe:
+    """Production's recipe on a private port.
+
+    ``gpu_draft_path`` serves another draft with all its experts on the GPU: only EXL3 draft experts run on the CPU,
+    and the drafter then leaves the hot cache about as little room as DFly's released one does.
+    """
     argv = _private_argv(port=port)
+    env = dict(arm_env.prod_env())
     if block_size is not None:
         argv[argv.index("--speculative-dspark-block-size") + 1] = str(block_size)
-    return Recipe(algorithm="DSPARK", env=arm_env.prod_env(), argv=tuple(argv))
+    if gpu_draft_path is not None:
+        argv[argv.index("--speculative-draft-model-path") + 1] = gpu_draft_path
+        env = {key: value for key, value in env.items() if key not in DSPARK_DRAFT_ENV} | {HOT_CACHE_ENV: HOT_GPU_MB}
+    if hot_gpu_mb is not None:
+        env[HOT_CACHE_ENV] = hot_gpu_mb
+    if victim_lanes is not None:
+        env[VICTIM_LANES_ENV] = victim_lanes
+    return Recipe(algorithm="DSPARK", env=env, argv=tuple(argv))
 
 
 def _private_argv(*, port: int) -> list[str]:
@@ -173,10 +193,15 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--dspark-block-size", type=int, help="DSPARK only; draft tokens a block, default production's")
     parser.add_argument(
-        "--hot-gpu-mb",
-        help=f"DFLY only; default {HOT_GPU_MB}, or production's with --draft-resident-path. DSPARK keeps production's",
+        "--dspark-gpu-draft-path",
+        help="DSPARK only; serve this draft directory with all its experts on the GPU (no draft CPU experts)",
     )
-    parser.add_argument("--victim-lanes", help="DFLY only; fewer than production's lowers the hot cache's floor")
+    parser.add_argument(
+        "--hot-gpu-mb",
+        help=f"default {HOT_GPU_MB} for a draft held wholly on the GPU (DFLY without --draft-resident-path, "
+        "--dspark-gpu-draft-path), production's otherwise",
+    )
+    parser.add_argument("--victim-lanes", help="fewer than production's lowers the hot cache's floor")
     parser.add_argument("--draft-routes-path", help="DFLY only; append the draft's routed expert ids to this file")
     parser.add_argument(
         "--draft-inputs-dir", help="DFLY only; append the draft layers' input rows and expert ids to files here"
@@ -198,7 +223,13 @@ def main() -> int:
             draft_resident_path=args.draft_resident_path,
         )
     else:
-        recipe = dspark_recipe(port=args.port, block_size=args.dspark_block_size)
+        recipe = dspark_recipe(
+            port=args.port,
+            block_size=args.dspark_block_size,
+            gpu_draft_path=args.dspark_gpu_draft_path,
+            hot_gpu_mb=args.hot_gpu_mb,
+            victim_lanes=args.victim_lanes,
+        )
     return serve(recipe=recipe, run_dir=args.run_dir)
 
 

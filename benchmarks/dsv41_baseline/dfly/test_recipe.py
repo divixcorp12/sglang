@@ -128,6 +128,23 @@ def test_the_dspark_arm_changes_only_the_block_size_when_told():
     assert _without(recipe.argv, ()) == _without(production.argv, ())
 
 
+def test_a_gpu_draft_swaps_the_draft_and_drops_the_draft_cpu_experts():
+    production = arm.dspark_recipe()
+    recipe = arm.dspark_recipe(gpu_draft_path="/drafts/official")
+    assert _value(list(recipe.argv), "--speculative-draft-model-path") == "/drafts/official"
+    assert _without(recipe.argv, PER_ARM_FLAGS) == _without(production.argv, PER_ARM_FLAGS)
+    kept = {key: value for key, value in production.env.items() if key not in DSPARK_ONLY_ENV}
+    assert recipe.env == kept | {HOT_CACHE_ENV: arm.HOT_GPU_MB}
+
+
+def test_the_dspark_arm_takes_a_hot_cache_size_and_victim_lanes():
+    production = arm.dspark_recipe()
+    recipe = arm.dspark_recipe(gpu_draft_path="/drafts/official", hot_gpu_mb="7168", victim_lanes="4")
+    assert production.env[VICTIM_LANES_ENV] != "4"
+    assert recipe.env[HOT_CACHE_ENV] == "7168"
+    assert recipe.env[VICTIM_LANES_ENV] == "4"
+
+
 def _without_address(argv):
     kept, skip = [], False
     for word in argv:
