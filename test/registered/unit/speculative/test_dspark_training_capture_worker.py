@@ -57,7 +57,7 @@ def _construction_worker():
         model_runner=runner,
         target_worker=SimpleNamespace(model_runner=runner),
         draft_model_runner=SimpleNamespace(model_config=SimpleNamespace(model_path="/draft")),
-        draft_model=SimpleNamespace(stages=[SimpleNamespace(self_attn=attention)]),
+        draft_model=SimpleNamespace(stages=[SimpleNamespace(self_attn=attention)], confidence_head=None),
         _draft_is_moe=True,
         _verify_planner=SimpleNamespace(mode_value="static"),
         _greedy_draft=False,
@@ -79,8 +79,9 @@ class TestTrainingCaptureConstruction(CustomTestCase):
         self.assertIs(worker.model_runner.sample, sample)
         self.assertFalse(worker.notes_prefill_finish)
 
-    def _build(self, *, max_running_requests):
+    def _build(self, *, max_running_requests, confidence_head=None):
         worker, sample = _construction_worker()
+        worker.draft_model.confidence_head = confidence_head
         recorder = _LoggingRecorder(log=[])
         with (
             CAPTURE_DIR.override("/capture"),
@@ -117,8 +118,19 @@ class TestTrainingCaptureConstruction(CustomTestCase):
                 values_per_layer=5120,
                 target_path="/target",
                 draft_path="/draft",
+                sts_temperatures=None,
             ),
         )
+
+    def test_the_confidence_heads_temperatures_reach_the_builder_one_per_draft_position(self):
+        for held, expected in (
+            (torch.tensor([1.5, 1.25, 1.0, 0.75, 0.5]), (1.5, 1.25, 1.0, 0.75, 0.5)),
+            # A head launched without an STS file holds one scalar for every position.
+            (torch.ones(()), (1.0,) * 5),
+        ):
+            head = SimpleNamespace(sts_temperatures=held)
+            built = self._build(max_running_requests=8, confidence_head=head)
+            self.assertEqual(built["sts_temperatures"], expected)
 
     def test_a_request_limit_left_to_the_memory_pool_is_not_taken_as_one(self):
         self.assertEqual(self._build(max_running_requests=None)["max_running_requests"], sys.maxsize)

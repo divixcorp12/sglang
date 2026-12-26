@@ -50,6 +50,8 @@ class _Harness:
                 block_size=BLOCK,
                 target_top_k=TARGET_K,
                 draft_top_k=DRAFT_K,
+                probe_verifies=0,
+                sts_temperatures=None,
                 target_layer_ids=(37, 38, 39),
                 values_per_layer=VALUES_PER_LAYER,
                 target_path="/models/target",

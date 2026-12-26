@@ -614,6 +614,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self._draft_is_moe
             else 0
         )
+        # The planner has loaded any STS file by now; without one the head holds a scalar 1.0.
+        head = self.draft_model.confidence_head
+        sts_temperatures = (
+            None
+            if head is None
+            else tuple(head.sts_temperatures.expand(self.gamma).tolist())
+        )
         self._training_capture = build_training_capture(
             # Unset here means the memory pool picks the limit later, so it is not known to be 1.
             max_running_requests=get_schedule().max_running_requests or sys.maxsize,
@@ -634,6 +641,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             values_per_layer=model_config.hidden_size,
             target_path=model_config.model_path,
             draft_path=self.draft_model_runner.model_config.model_path,
+            sts_temperatures=sts_temperatures,
         )
         if self._training_capture is None:
             return
