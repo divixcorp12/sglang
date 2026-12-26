@@ -15,6 +15,7 @@ VERIFIES = [
 ]
 # 1 + sum(num_correct_drafts + 1)
 GENERATED = 11
+TEMPERATURES = [1.0, 1.5, 2.0, 1.0, 1.0]
 
 
 def _write(*, capture_dir, session_id="p.a1", verifies=VERIFIES, **overrides):
@@ -118,7 +119,7 @@ def _short_file(path):
         (lambda path: (path / "positions.i32").unlink(), "file_set"),
         (lambda path: (path / "extra").write_bytes(b""), "file_set"),
         (lambda path: (path / "meta.json").write_text("{"), "meta"),
-        (lambda path: _edit_meta(path=path, schema_version=2), "schema_version"),
+        (lambda path: _edit_meta(path=path, schema_version=3), "schema_version"),
         (lambda path: _edit_meta(path=path, num_generated_tokens=GENERATED - 1), "size"),
         (lambda path: _edit_meta(path=path, window_rows_absent=1), "counts"),
         (lambda path: _corrupt(path=path, name="positions.i32", edit=_set(index=3, value=99)), "positions"),
@@ -193,3 +194,129 @@ def test_iter_sessions_walks_published_sessions_only(tmp_path):
     ids = [session.meta["session_id"] for session in iter_sessions(tmp_path)]
 
     assert ids == ["a.a1", "b.a1"]
+
+
+def _probes(*, count, vocabulary=6):
+    logits = np.arange(count * 5 * vocabulary, dtype=np.float32) / 7
+    return {
+        "schema_version": 2,
+        "sts_temperatures": TEMPERATURES,
+        "probe_step_logits": logits.reshape(count, 5, vocabulary),
+        "probe_confidence": np.arange(count * 5, dtype=np.float32).reshape(count, 5),
+    }
+
+
+def test_version_1_session_has_no_probes(tmp_path):
+    session = load_session(_write(capture_dir=tmp_path))
+
+    assert session.probe_step_logits is None and session.probe_confidence is None
+    assert session.probed_verifies.tolist() == []
+
+
+@pytest.mark.parametrize("count, probed", [(1, [0]), (2, [0, 2])])
+def test_probed_session_loads_read_only_with_the_same_bits(tmp_path, count, probed):
+    # Verify 1 has no drafter probabilities, so no probe row belongs to it.
+    path = _write(capture_dir=tmp_path, **_probes(count=count))
+    session = load_session(path)
+
+    _assert_same_bits(session=session, path=path)
+    assert session.probed_verifies.tolist() == probed
+    assert session.probe_step_logits.shape == (count, 5, 6)
+    assert session.probe_confidence.shape == (count, 5)
+    for name in ("probe_step_logits", "probe_confidence"):
+        array = getattr(session, name)
+        assert array.tobytes() == (path / f"{name}.f32").read_bytes(), name
+        assert not array.flags.writeable, name
+
+
+@pytest.mark.parametrize("temperatures", [None, TEMPERATURES])
+def test_version_2_session_without_probes_loads(tmp_path, temperatures):
+    path = _write(capture_dir=tmp_path, schema_version=2, sts_temperatures=temperatures)
+    session = load_session(path)
+
+    _assert_same_bits(session=session, path=path)
+    assert session.meta["sts_temperatures"] == temperatures
+    assert session.probe_step_logits is None and session.probe_confidence is None
+    assert session.probed_verifies.tolist() == []
+
+
+def test_probes_without_a_confidence_head_load_logits_only(tmp_path):
+    probes = {**_probes(count=2), "sts_temperatures": None, "probe_confidence": None}
+    session = load_session(_write(capture_dir=tmp_path, **probes))
+
+    assert session.probe_step_logits.shape == (2, 5, 6)
+    assert session.probe_confidence is None
+    assert session.probed_verifies.tolist() == [0, 2]
+
+
+def _flip_probe(path):
+    data = bytearray((path / "probe_step_logits.f32").read_bytes())
+    data[5] ^= 1
+    (path / "probe_step_logits.f32").write_bytes(bytes(data))
+
+
+def _short_probe(path):
+    data = (path / "probe_confidence.f32").read_bytes()
+    (path / "probe_confidence.f32").write_bytes(data[:-4])
+
+
+def _bad_shape(*, name, shape):
+    def damage(path):
+        meta = json.loads((path / "meta.json").read_text())
+        meta["files"][name]["shape"] = shape
+        (path / "meta.json").write_text(json.dumps(meta))
+
+    return damage
+
+
+def _bad_meta(**changes):
+    return lambda path: _edit_meta(path=path, **changes)
+
+
+@pytest.mark.parametrize(
+    "damage, check",
+    [
+        (_flip_probe, "sha256"),
+        (_short_probe, "size"),
+        (lambda path: (path / "probe_step_logits.f32").unlink(), "file_set"),
+        (lambda path: (path / "probe_confidence.f32").unlink(), "file_set"),
+        (_bad_meta(sts_temperatures=None), "file_set"),
+        (_bad_meta(num_probed_verifies=0), "file_set"),
+        (_bad_shape(name="probe_step_logits.f32", shape=[2, 6, 5]), "shape"),
+        # Fewer values than the drafter top-K cannot be a vocabulary.
+        (_bad_shape(name="probe_step_logits.f32", shape=[2, 5, 1]), "shape"),
+        (_bad_shape(name="probe_step_logits.f32", shape=[2, 30]), "shape"),
+        (_bad_shape(name="probe_confidence.f32", shape=[5, 2]), "shape"),
+        (_bad_shape(name="probe_confidence.f32", shape=10), "shape"),
+        (_bad_meta(sts_temperatures=TEMPERATURES[:4]), "sts_temperatures"),
+        (_bad_meta(sts_temperatures=[0.0, 1, 1, 1, 1]), "sts_temperatures"),
+        (_bad_meta(sts_temperatures=[float("nan"), 1, 1, 1, 1]), "sts_temperatures"),
+        (_bad_meta(sts_temperatures=[float("inf"), 1, 1, 1, 1]), "sts_temperatures"),
+        (_bad_meta(sts_temperatures=["1", 1, 1, 1, 1]), "sts_temperatures"),
+        (_bad_meta(sts_temperatures=1.0), "sts_temperatures"),
+        (_bad_meta(num_probed_verifies=-1), "num_probed_verifies"),
+        (_bad_meta(num_probed_verifies=2.0), "num_probed_verifies"),
+    ],
+)
+def test_broken_probed_session_is_rejected_by_name(tmp_path, damage, check):
+    path = _write(capture_dir=tmp_path, **_probes(count=2))
+    damage(path)
+
+    _assert_rejected(path=path, check=check)
+
+
+def test_more_probes_than_set_flags_is_rejected_by_name(tmp_path):
+    path = _write(capture_dir=tmp_path, **_probes(count=3))
+
+    _assert_rejected(path=path, check="num_probed_verifies")
+
+
+@pytest.mark.parametrize("key", ["sts_temperatures", "num_probed_verifies"])
+def test_version_2_session_without_its_keys_is_rejected(tmp_path, key):
+    path = _write(capture_dir=tmp_path, schema_version=2)
+    meta = json.loads((path / "meta.json").read_text())
+    del meta[key]
+    (path / "meta.json").write_text(json.dumps(meta))
+
+    _assert_rejected(path=path, check="meta")
+
