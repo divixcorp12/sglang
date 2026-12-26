@@ -124,8 +124,8 @@ def write_draft_and_target(root, **config_overrides):
     draft.dense(last + "norm.weight", hidden)
     draft.dense(last + "markov_head.embed.weight", vocab, markov_rank)
     draft.dense(last + "markov_head.head.weight", vocab, markov_rank)
-    draft.dense(last + "confidence_head.proj.weight", 1, hidden + markov_rank, dtype=torch.float32)
-    draft.dense(last + "confidence_head.proj.bias", 1, dtype=torch.float32)
+    confidence_in = hidden + (markov_rank if top.get("confidence_head_with_markov", True) else 0)
+    draft.dense(last + "confidence_head.proj.weight", 1, confidence_in, dtype=torch.float32)
 
     target = _Writer(seed=2)
     target.dense("embed.weight", vocab, hidden)
