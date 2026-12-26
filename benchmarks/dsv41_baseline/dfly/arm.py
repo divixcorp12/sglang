@@ -95,8 +95,11 @@ def dfly_recipe(
     return Recipe(algorithm="DFLY", env=env, argv=(*argv, *draft_flags))
 
 
-def dspark_recipe(*, port: int = PORT) -> Recipe:
-    return Recipe(algorithm="DSPARK", env=arm_env.prod_env(), argv=tuple(_private_argv(port=port)))
+def dspark_recipe(*, port: int = PORT, block_size: int | None = None) -> Recipe:
+    argv = _private_argv(port=port)
+    if block_size is not None:
+        argv[argv.index("--speculative-dspark-block-size") + 1] = str(block_size)
+    return Recipe(algorithm="DSPARK", env=arm_env.prod_env(), argv=tuple(argv))
 
 
 def _private_argv(*, port: int) -> list[str]:
@@ -168,6 +171,7 @@ def main() -> int:
     parser.add_argument("algorithm", choices=("DFLY", "DSPARK"))
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--dspark-block-size", type=int, help="DSPARK only; draft tokens a block, default production's")
     parser.add_argument(
         "--hot-gpu-mb",
         help=f"DFLY only; default {HOT_GPU_MB}, or production's with --draft-resident-path. DSPARK keeps production's",
@@ -194,7 +198,7 @@ def main() -> int:
             draft_resident_path=args.draft_resident_path,
         )
     else:
-        recipe = dspark_recipe(port=args.port)
+        recipe = dspark_recipe(port=args.port, block_size=args.dspark_block_size)
     return serve(recipe=recipe, run_dir=args.run_dir)
 
 

@@ -119,6 +119,15 @@ def test_the_dspark_arm_is_the_production_recipe_on_a_private_port():
     assert _value(list(recipe.argv), "--port") != str(arm_env.PROD_PORT)
 
 
+def test_the_dspark_arm_changes_only_the_block_size_when_told():
+    production = arm.dspark_recipe()
+    recipe = arm.dspark_recipe(block_size=8)
+    assert _value(list(production.argv), "--speculative-dspark-block-size") == "5"
+    assert _value(list(recipe.argv), "--speculative-dspark-block-size") == "8"
+    assert recipe.env == production.env
+    assert _without(recipe.argv, ()) == _without(production.argv, ())
+
+
 def _without_address(argv):
     kept, skip = [], False
     for word in argv:
