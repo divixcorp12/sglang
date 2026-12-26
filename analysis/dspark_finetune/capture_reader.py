@@ -23,6 +23,9 @@ R = len(target_layer_ids) * values_per_layer.
     draft_topk_ids.i32              int32   V x B x Kd  -1 where the flag is 0
     draft_topk_probs.f32            float32 V x B x Kd  0 where the flag is 0
 
+A width counts the anchor plus the drafts checked. Draft probabilities are the temperature-1
+softmax of the corrected draft logits. Target and draft top-K entries are in descending order.
+
 meta.json keys:
 
     schema_version                1
@@ -52,7 +55,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, NoReturn
 
 import numpy as np
 
@@ -103,6 +106,21 @@ META_KEYS = frozenset(
         "draft_config_sha256",
         "server_commit",
     )
+)
+# A float or a string here would pass some checks and fail in a reader's indexing.
+_INTEGER_KEYS = (
+    "num_rows",
+    "num_generated_tokens",
+    "num_verifies",
+    "prompt_len",
+    "response_len",
+    "window",
+    "window_rows_absent",
+    "verifies_without_draft_probs",
+    "block_size",
+    "target_top_k",
+    "draft_top_k",
+    "values_per_layer",
 )
 
 
@@ -160,28 +178,42 @@ def load_session(path) -> Session:
     """Check a session and return its arrays; features is a read-only memory map."""
     path = Path(path)
 
-    def fail(check: str, detail: str):
+    def fail(*, check: str, detail: str) -> NoReturn:
         raise SessionError(session=path.name, check=check, detail=detail)
 
     try:
         meta = json.loads((path / META_FILE).read_bytes())
     except (OSError, ValueError) as error:
-        fail("meta", str(error))
+        fail(check="meta", detail=str(error))
     if not isinstance(meta, dict):
-        fail("meta", "not a JSON object")
+        fail(check="meta", detail="not a JSON object")
+    # Every shape, size and content check reads meta, so a malformed value can raise in any of them.
+    try:
+        return _load_checked(path=path, meta=meta, fail=fail)
+    except SessionError:
+        raise
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as error:
+        fail(check="meta", detail=repr(error))
+
+
+def _load_checked(*, path: Path, meta: dict, fail) -> Session:
     if meta.get("schema_version") != SCHEMA_VERSION:
-        fail("schema_version", f"unknown version {meta.get('schema_version')!r}")
+        version = meta.get("schema_version")
+        fail(check="schema_version", detail=f"unknown version {version!r}")
     missing = META_KEYS - meta.keys()
     missing |= ARRAY_DTYPES.keys() - meta.get("files", {}).keys()
     if missing:
-        fail("meta", f"missing keys {sorted(missing)}")
+        fail(check="meta", detail=f"missing keys {sorted(missing)}")
+    wrong = [key for key in _INTEGER_KEYS if type(meta[key]) is not int]
+    if wrong:
+        fail(check="meta", detail=f"not integers: {wrong}")
 
     present = set(os.listdir(path))
     expected = {META_FILE, *ARRAY_DTYPES}
     if present != expected:
         fail(
-            "file_set",
-            f"missing {sorted(expected - present)}, extra {sorted(present - expected)}",
+            check="file_set",
+            detail=f"missing {sorted(expected - present)}, extra {sorted(present - expected)}",
         )
 
     shapes = array_shapes(meta)
@@ -191,13 +223,13 @@ def load_session(path) -> Session:
         wanted = int(np.prod(shapes[name])) * dtype.itemsize
         if not size == wanted == record["size"]:
             fail(
-                "size",
-                f"{name} has {size} bytes, counts give {wanted}, meta {record['size']}",
+                check="size",
+                detail=f"{name} has {size} bytes, counts give {wanted}, meta {record['size']}",
             )
         with open(path / name, "rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
         if digest != record["sha256"]:
-            fail("sha256", name)
+            fail(check="sha256", detail=name)
 
     arrays = {}
     for name, dtype in ARRAY_DTYPES.items():
@@ -223,33 +255,35 @@ def _check_contents(*, session: Session, fail) -> None:
     prompt_rows = window_rows - absent
 
     if not 0 <= absent <= window_rows:
-        fail("counts", f"{absent} absent rows of a window of {window_rows}")
+        fail(check="counts", detail=f"{absent} absent rows of a window of {window_rows}")
     if g != 1 + committed:
-        fail("counts", f"G is {g}, the verifies give {1 + committed}")
+        fail(check="counts", detail=f"G is {g}, the verifies give {1 + committed}")
     if meta["num_rows"] != prompt_rows + committed:
         fail(
-            "counts", f"N is {meta['num_rows']}, expected {prompt_rows + committed}"
+            check="counts",
+            detail=f"N is {meta['num_rows']}, expected {prompt_rows + committed}",
         )
 
     positions = session.positions.astype(np.int64)
     if len(positions):
         if np.any(np.diff(positions) != 1):
-            fail("positions", "not contiguous")
+            fail(check="positions", detail="not contiguous")
         if positions[-1] != prompt_len + g - 2:
-            fail("positions", f"end at {positions[-1]}, not {prompt_len + g - 2}")
+            end = prompt_len + g - 2
+            fail(check="positions", detail=f"end at {positions[-1]}, not {end}")
     stored = int((positions < prompt_len).sum())
     if stored != prompt_rows:
-        fail("positions", f"{stored} prompt rows, expected {prompt_rows}")
+        fail(check="positions", detail=f"{stored} prompt rows, expected {prompt_rows}")
 
     anchors = prompt_len + np.cumsum(accepted + 1) - (accepted + 1)
     if not np.array_equal(session.verify_anchor_positions, anchors):
-        fail("anchors", "an anchor does not follow the previous verify")
+        fail(check="anchors", detail="an anchor does not follow the previous verify")
 
     widths = session.verify_widths
     if np.any((widths < 1) | (widths > block + 1)):
-        fail("widths", f"outside 1 to {block + 1}")
+        fail(check="widths", detail=f"outside 1 to {block + 1}")
     if np.any((accepted < 0) | (accepted >= widths)):
-        fail("widths", "an accepted count is not below its width")
+        fail(check="widths", detail="an accepted count is not below its width")
 
     generated = session.generated_tokens
     rebuilt = [generated[:1]]
@@ -257,19 +291,22 @@ def _check_contents(*, session: Session, fail) -> None:
         rebuilt.append(session.verify_proposed_tokens[i, : accepted[i]])
         rebuilt.append(session.verify_bonus_tokens[i : i + 1])
     if not np.array_equal(np.concatenate(rebuilt), generated):
-        fail("generated_tokens", "the verify records give a different stream")
+        fail(check="generated_tokens", detail="the verify records give a different stream")
 
     if not np.array_equal(session.tokens[positions >= prompt_len], generated[:-1]):
-        fail("feature_tokens", "feature token ids differ from the generated stream")
+        fail(
+            check="feature_tokens",
+            detail="feature token ids differ from the generated stream",
+        )
 
     if not 1 <= meta["response_len"] <= g:
-        fail("response_len", f"{meta['response_len']} is not within 1 to {g}")
+        fail(check="response_len", detail=f"{meta['response_len']} is not within 1 to {g}")
 
     zero_flags = int((session.verify_draft_probs_present == 0).sum())
     if zero_flags != meta["verifies_without_draft_probs"]:
         fail(
-            "draft_probs_present",
-            f"{zero_flags} zero flags, meta says {meta['verifies_without_draft_probs']}",
+            check="draft_probs_present",
+            detail=f"{zero_flags} zero flags, meta says {meta['verifies_without_draft_probs']}",
         )
 
 

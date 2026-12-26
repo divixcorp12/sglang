@@ -15,7 +15,7 @@ COUNTERS = {
 
 
 def _replies(change=None):
-    """on_chat from COUNTERS; change(prompt_id, one_token, meta_info) may alter one."""
+    """on_chat from COUNTERS; change() may alter a meta_info."""
 
     def on_chat(body):
         prompt_id = body["messages"][0]["content"]
@@ -30,13 +30,13 @@ def _replies(change=None):
                 "spec_verify_ct": verifies,
             }
         if change is not None:
-            change(prompt_id, one_token, meta_info)
+            change(prompt_id=prompt_id, one_token=one_token, meta_info=meta_info)
         return {"choices": [{"meta_info": meta_info}], "usage": {}}
 
     return on_chat
 
 
-def _run(tmp_path, server):
+def _run(*, tmp_path, server):
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text(
         "".join(
@@ -62,7 +62,7 @@ def _run(tmp_path, server):
 
 def test_each_prompt_is_flush_one_token_flush_full(tmp_path):
     with FakeChatServer(on_chat=_replies()) as server:
-        code, _ = _run(tmp_path, server)
+        code, _ = _run(tmp_path=tmp_path, server=server)
 
     assert code == 0
     order = [
@@ -89,7 +89,7 @@ def test_each_prompt_is_flush_one_token_flush_full(tmp_path):
 
 def test_result_lines_and_pooled_summary_are_sums_over_sums(tmp_path):
     with FakeChatServer(on_chat=_replies()) as server:
-        code, lines = _run(tmp_path, server)
+        code, lines = _run(tmp_path=tmp_path, server=server)
 
     assert code == 0
     assert lines == [
@@ -129,7 +129,7 @@ def test_result_lines_and_pooled_summary_are_sums_over_sums(tmp_path):
 def test_failed_flush_stops_with_the_prompt_named(tmp_path, capsys, failing_flush):
     outcomes = iter([True] * (failing_flush - 1) + [False])
     with FakeChatServer(on_chat=_replies(), on_flush=lambda: next(outcomes)) as server:
-        code, lines = _run(tmp_path, server)
+        code, lines = _run(tmp_path=tmp_path, server=server)
 
     assert code != 0
     assert "prompt b: flush" in capsys.readouterr().err
@@ -139,12 +139,12 @@ def test_failed_flush_stops_with_the_prompt_named(tmp_path, capsys, failing_flus
 
 @pytest.mark.parametrize("full_e2e", [0.5, 0.25])
 def test_non_positive_latency_difference_is_an_error(tmp_path, capsys, full_e2e):
-    def change(prompt_id, one_token, meta_info):
+    def change(*, prompt_id, one_token, meta_info):
         if prompt_id == "b" and not one_token:
             meta_info["e2e_latency"] = full_e2e
 
     with FakeChatServer(on_chat=_replies(change)) as server:
-        code, lines = _run(tmp_path, server)
+        code, lines = _run(tmp_path=tmp_path, server=server)
 
     assert code != 0
     assert "prompt b: non-positive" in capsys.readouterr().err
@@ -161,12 +161,12 @@ def test_non_positive_latency_difference_is_an_error(tmp_path, capsys, full_e2e)
     ],
 )
 def test_missing_counter_names_the_prompt_and_key(tmp_path, capsys, in_one_token, key):
-    def change(prompt_id, one_token, meta_info):
+    def change(*, prompt_id, one_token, meta_info):
         if prompt_id == "b" and one_token == in_one_token:
             del meta_info[key]
 
     with FakeChatServer(on_chat=_replies(change)) as server:
-        code, lines = _run(tmp_path, server)
+        code, lines = _run(tmp_path=tmp_path, server=server)
 
     assert code != 0
     assert f"prompt b: meta_info lacks {key}" in capsys.readouterr().err

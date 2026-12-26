@@ -26,7 +26,7 @@ REPLY = {
 }
 
 
-def _write_list(tmp_path, ids, sampling=None):
+def _write_list(*, tmp_path, ids, sampling=None):
     path = tmp_path / "prompts.jsonl"
     lines = [
         json.dumps(
@@ -44,7 +44,7 @@ def _write_list(tmp_path, ids, sampling=None):
 
 
 def test_list_loads_and_hashes(tmp_path):
-    path = _write_list(tmp_path, ["py-1", "rs_2.a"])
+    path = _write_list(tmp_path=tmp_path, ids=["py-1", "rs_2.a"])
 
     assert load_prompts(path) == [PROMPT, PROMPT._replace(id="rs_2.a")]
     assert file_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -52,19 +52,21 @@ def test_list_loads_and_hashes(tmp_path):
 
 def test_duplicate_id_is_refused_by_name(tmp_path):
     with pytest.raises(ClientError, match="duplicate.*'py-1'"):
-        load_prompts(_write_list(tmp_path, ["py-1", "py-1"]))
+        load_prompts(_write_list(tmp_path=tmp_path, ids=["py-1", "py-1"]))
 
 
 @pytest.mark.parametrize("prompt_id", [".hidden", "a/b", "a b", "", "a\n"])
 def test_unsafe_id_is_refused_by_name(tmp_path, prompt_id):
     with pytest.raises(ClientError) as error:
-        load_prompts(_write_list(tmp_path, [prompt_id]))
+        load_prompts(_write_list(tmp_path=tmp_path, ids=[prompt_id]))
     assert repr(prompt_id) in str(error.value)
 
 
 def test_sampling_cannot_override_client_fields(tmp_path):
     with pytest.raises(ClientError, match="stream"):
-        load_prompts(_write_list(tmp_path, ["py-1"], sampling={"stream": True}))
+        load_prompts(
+            _write_list(tmp_path=tmp_path, ids=["py-1"], sampling={"stream": True})
+        )
 
 
 def test_request_carries_settings_unchanged_without_streaming():
