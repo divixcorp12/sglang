@@ -108,6 +108,10 @@ def _run_prefill(*, req: _Req, draft_worker) -> None:
         patch(f"{_MODULE}.release_kv_cache"),
         patch(f"{_MODULE}.checkpoint_kv_cache"),
         patch(
+            f"{_MODULE}.get_server_return_hidden_states_mode",
+            return_value=CaptureHiddenMode.NULL,
+        ),
+        patch(
             f"{_MODULE}.get_memory",
             return_value=SimpleNamespace(enable_hisparse=False),
         ),
