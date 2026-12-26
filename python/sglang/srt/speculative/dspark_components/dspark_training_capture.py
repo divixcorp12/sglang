@@ -293,7 +293,7 @@ class SessionWriter:
             log.write(line + "\n")
             log.flush()
 
-SESSION_SCHEMA_VERSION = 1
+SESSION_SCHEMA_VERSION = 2
 
 
 # A session id names a directory; 255 is the file system's name limit.
@@ -351,6 +351,7 @@ class _OpenSession(msgspec.Struct, kw_only=True):
     num_generated_tokens: int = 0
     num_verifies: int = 0
     verifies_without_draft_probs: int = 0
+    num_probed_verifies: int = 0
     # Set by the finish notice; the session closes once no verify of it is launched.
     finish_reason: Optional[dict] = None
     response_len: int = 0
@@ -736,6 +737,8 @@ class TrainingCaptureRecorder:
                 "window_rows_absent": window_rows - session.num_prompt_rows,
                 "verifies_without_draft_probs": session.verifies_without_draft_probs,
                 "block_size": config.block_size,
+                "sts_temperatures": config.sts_temperatures,
+                "num_probed_verifies": session.num_probed_verifies,
                 "target_top_k": config.target_top_k,
                 "draft_top_k": config.draft_top_k,
                 "target_layer_ids": config.target_layer_ids,

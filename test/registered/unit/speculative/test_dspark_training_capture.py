@@ -40,7 +40,7 @@ class _CountingPool(capture.StagingPool):
 
 
 class _Harness:
-    def __init__(self, capture_dir):
+    def __init__(self, capture_dir, *, sts_temperatures=None):
         self.capture_dir = capture_dir
         self.writer = capture.SessionWriter(capture_dir=str(capture_dir), queue_size=64)
         self.staging = _CountingPool()
@@ -51,7 +51,7 @@ class _Harness:
                 target_top_k=TARGET_K,
                 draft_top_k=DRAFT_K,
                 probe_verifies=0,
-                sts_temperatures=None,
+                sts_temperatures=sts_temperatures,
                 target_layer_ids=(37, 38, 39),
                 values_per_layer=VALUES_PER_LAYER,
                 target_path="/models/target",
@@ -300,6 +300,30 @@ def test_interleaved_requests_and_an_overlapped_verify_stay_paired(harness):
     b.check(sessions["b"])
     assert sessions["a"].meta["num_verifies"] == 2
     assert sessions["a"].meta["response_len"] == 2
+
+
+@pytest.mark.parametrize(
+    "temperatures",
+    [(0.75, 1.25), (1.0, 1.0), None],
+    ids=["sts_file", "no_sts_file", "no_head"],
+)
+def test_an_unprobed_session_records_the_temperatures(tmp_path, temperatures):
+    harness = _Harness(tmp_path, sts_temperatures=temperatures)
+    request = _Request(harness, rid="a", prompt_len=3)
+    request.prefill(0, 3)
+    request.verify(accepted=1)
+    request.settle(1)
+    request.finish()
+
+    # The reader refuses a version 2 session with a probe file it should not have.
+    session = harness.sessions()["a"]
+    assert session.meta["schema_version"] == 2
+    assert session.meta["sts_temperatures"] == (
+        None if temperatures is None else list(temperatures)
+    )
+    assert session.meta["num_probed_verifies"] == 0
+    # Two for the prefill and one for the verify.
+    assert harness.staging.num_staged == 3
 
 
 def test_an_accepted_count_that_disagrees_raises(harness):
