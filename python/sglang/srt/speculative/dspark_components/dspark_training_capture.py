@@ -1,4 +1,4 @@
-"""DSPARK training capture: the thread that writes, publishes and drops captured sessions."""
+"""DSPARK training capture: device reductions, host staging and the session writer thread."""
 
 import hashlib
 import json
@@ -6,8 +6,10 @@ import queue
 import shutil
 import threading
 from pathlib import Path
+from typing import Any, Callable, Optional
 
 import numpy as np
+import torch
 
 SESSION_ARRAY_DTYPES: dict[str, np.dtype] = {
     name: np.dtype(dtype)
@@ -29,6 +31,107 @@ SESSION_ARRAY_DTYPES: dict[str, np.dtype] = {
         ("draft_topk_probs.f32", "<f4"),
     )
 }
+
+
+def reduce_target_logits(
+    *, logits: torch.Tensor, top_k: int
+) -> dict[str, torch.Tensor]:
+    """Each row's top-K ids and logits and its full-vocabulary log-sum-exp, in new tensors."""
+    logits = logits.float()
+    top_logits, top_ids = torch.topk(logits, k=top_k, dim=-1)
+    return {
+        "target_topk_ids": top_ids.to(torch.int32),
+        "target_topk_logits": top_logits,
+        "target_logsumexp": torch.logsumexp(logits, dim=-1),
+    }
+
+
+def reduce_draft_probs(
+    *, corrected_logits: torch.Tensor, top_k: int
+) -> dict[str, torch.Tensor]:
+    """Each draft position's top-K probabilities at temperature 1, in new tensors."""
+    probs = torch.softmax(corrected_logits.float(), dim=-1)
+    top_probs, top_ids = torch.topk(probs, k=top_k, dim=-1)
+    return {
+        "draft_topk_ids": top_ids.to(torch.int32),
+        "draft_topk_probs": top_probs,
+    }
+
+
+class StagedTensors:
+    """One entry's host copies, readable once its event has passed."""
+
+    def __init__(
+        self,
+        *,
+        views: dict[str, torch.Tensor],
+        leases: list[tuple[list[torch.Tensor], torch.Tensor]],
+        event: Optional[Any],
+    ):
+        self._views: Optional[dict[str, torch.Tensor]] = views
+        self._leases = leases
+        self._event = event
+
+    def take(self) -> dict[str, np.ndarray]:
+        """Wait for the copies, return arrays of the caller's own and free the buffers."""
+        if self._views is None:
+            raise RuntimeError("StagedTensors.take() was called twice")
+        if self._event is not None:
+            self._event.synchronize()
+        arrays = {name: view.numpy().copy() for name, view in self._views.items()}
+        for free, buffer in self._leases:
+            free.append(buffer)
+        self._views = None
+        return arrays
+
+
+class StagingPool:
+    """Reusable host byte buffers, filled by non-blocking copies on the current stream.
+
+    BF16 is staged as its uint16 bit patterns; the entry named "features" must be BF16.
+    """
+
+    def __init__(self, *, new_event: Optional[Callable[[], Any]] = None):
+        self._new_event = new_event
+        # Free buffers, keyed by whether they are pinned.
+        self._free: dict[bool, list[torch.Tensor]] = {False: [], True: []}
+
+    def stage(self, tensors: dict[str, torch.Tensor]) -> StagedTensors:
+        features = tensors.get("features")
+        if features is not None and features.dtype != torch.bfloat16:
+            raise ValueError(f"feature rows must be BF16, got {features.dtype}")
+        views = {}
+        leases = []
+        from_cuda = False
+        for name, source in tensors.items():
+            source = source.detach()
+            if source.dtype == torch.bfloat16:
+                source = source.view(torch.uint16)
+            pinned = source.is_cuda
+            from_cuda |= pinned
+            free = self._free[pinned]
+            num_bytes = source.numel() * source.element_size()
+            buffer = self._lease(num_bytes=num_bytes, pinned=pinned)
+            view = buffer[:num_bytes].view(source.dtype).view(source.shape)
+            view.copy_(source, non_blocking=True)
+            views[name] = view
+            leases.append((free, buffer))
+        # A CPU copy has finished on return, so only a CUDA source needs the default event.
+        new_event = self._new_event or (torch.cuda.Event if from_cuda else None)
+        event = None
+        if new_event is not None:
+            event = new_event()
+            event.record()
+        return StagedTensors(views=views, leases=leases, event=event)
+
+    def _lease(self, *, num_bytes: int, pinned: bool) -> torch.Tensor:
+        """The smallest free buffer that holds num_bytes, or a new one."""
+        free = self._free[pinned]
+        fits = [i for i, buffer in enumerate(free) if buffer.numel() >= num_bytes]
+        if fits:
+            return free.pop(min(fits, key=lambda i: free[i].numel()))
+        return torch.empty(num_bytes, dtype=torch.uint8, pin_memory=pinned)
+
 
 
 class _ArrayFile:
