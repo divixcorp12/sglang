@@ -1,4 +1,5 @@
 import logging
+import sys
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -92,6 +93,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 )
 from sglang.srt.speculative.dspark_components.dspark_top_prob_gate import (
     TopProbGate,
+)
+from sglang.srt.speculative.dspark_components.dspark_training_capture import (
+    build_training_capture,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
@@ -263,6 +267,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
         self._hosts_draft = get_parallel().pp_group.is_last_rank
+        # Set before the early return: __getattr__ would send a missing attribute to the target worker.
+        self._training_capture = None
         if not self._hosts_draft:
             return
 
@@ -554,6 +560,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             confidence_cut=self._confidence_cut is not None,
         )
         self._draft_top_prob_log = get_draft_top_prob_log()
+        self._init_training_capture()
 
         if self._is_pd_prefill and not self._draft_is_moe:
             self.draft_model.prune_to_ctx_kv_injection()
@@ -593,6 +600,46 @@ class DSparkWorkerV2(BaseSpecWorker):
                 attached,
             )
         return dead_rows
+
+    def _init_training_capture(self) -> None:
+        """Build the training-capture recorder and tap the target's sample; with capture off, do neither."""
+        if not envs.SGLANG_DEBUG_DSPARK_TRAINING_CAPTURE_DIR.get():
+            return
+        model_config = self.target_worker.model_runner.model_config
+        parallel = get_parallel()
+        # Only the DeepSeek-V4 draft has a window to read; the builder refuses any other draft.
+        window = (
+            self.draft_model.stages[0].self_attn.window_size
+            if self._draft_is_moe
+            else 0
+        )
+        self._training_capture = build_training_capture(
+            # Unset here means the memory pool picks the limit later, so it is not known to be 1.
+            max_running_requests=get_schedule().max_running_requests or sys.maxsize,
+            draft_is_deepseek_v4=self._draft_is_moe,
+            tp_size=parallel.tp_size,
+            pp_size=parallel.pp_size,
+            dp_size=parallel.dp_size,
+            verify_mode=self._verify_planner.mode_value,
+            target_hidden_is_projected=self._target_hidden_projection_enabled,
+            greedy_draft=self._greedy_draft,
+            simulate_acc_len=self._simulate_acc_len,
+            vocab_size=model_config.vocab_size,
+            window=window,
+            block_size=self.gamma,
+            target_layer_ids=tuple(
+                self.model_runner.spec_aux_config.dflash_target_layer_ids
+            ),
+            values_per_layer=model_config.hidden_size,
+            target_path=model_config.model_path,
+            draft_path=self.draft_model_runner.model_config.model_path,
+        )
+        if self._training_capture is None:
+            return
+        self.model_runner.sample = self._training_capture.wrap_target_sample(
+            self.model_runner.sample
+        )
+        self.notes_prefill_finish = True
 
     def _build_confidence_cut(self) -> Optional[ConfidenceCut]:
         """The configured confidence cut, or None. STS collection (SGLANG_DSPARK_STS_COLLECT_PATH) builds the head
@@ -845,6 +892,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         if not self._hosts_draft:
             return
         self._observers.note_request_finished(rid=rid, natural_stop=natural_stop)
+        if self._training_capture is not None:
+            self._training_capture.finish_request(rid=rid)
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
@@ -860,6 +909,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             getattr(self.model_runner, "expert_hot_cache_manager", None),
             num_correct_drafts_per_req,
         )
+        if self._training_capture is not None:
+            self._training_capture.settle_verify(
+                num_correct_drafts_per_req=num_correct_drafts_per_req
+            )
 
     def forward_batch_generation(
         self,
@@ -942,6 +995,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
             return self._decode_idle_result(on_publish=on_publish)
 
+        if self._training_capture is not None:
+            self._training_capture.begin_prefill(
+                reqs=batch.reqs,
+                sampling_info=batch.sampling_info,
+                has_grammar=batch.has_grammar,
+                prefix_lens=batch.prefix_lens,
+                extend_lens=batch.extend_lens,
+            )
         batch_output = self.target_worker.forward_batch_generation(
             batch,
             pp_proxy_tensors=pp_proxy_tensors,
@@ -1040,6 +1101,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
         )
+        if self._training_capture is not None:
+            self._training_capture.take_prefill_rows(
+                hidden_states=logits_output.hidden_states,
+                positions=positions,
+                target_hidden_is_projected=target_hidden_is_projected,
+            )
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
         logits_output.hidden_states_token_indices = None
