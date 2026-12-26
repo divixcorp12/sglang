@@ -9,11 +9,11 @@ from fake_sessions import Verify, write_session
 
 PROMPT_LEN = 10
 # G = 5 committed tokens, the last of them past the response.
-VERIFIES = [Verify(2), Verify(0)]
+VERIFIES = [Verify(num_correct_drafts=2), Verify(num_correct_drafts=0)]
 RESPONSE_IDS = [1000, 1001, 1002, 1003]
 
 
-def _write_list(tmp_path, ids, temperature=0.7):
+def _write_list(*, tmp_path, ids, temperature=0.7):
     path = tmp_path / "prompts.jsonl"
     lines = [
         json.dumps(
@@ -30,9 +30,9 @@ def _write_list(tmp_path, ids, temperature=0.7):
     return path
 
 
-def _write_session(capture_dir, session_id):
+def _write_session(*, capture_dir, session_id):
     return write_session(
-        capture_dir,
+        capture_dir=capture_dir,
         session_id=session_id,
         prompt_len=PROMPT_LEN,
         window=4,
@@ -41,7 +41,7 @@ def _write_session(capture_dir, session_id):
     )
 
 
-def _record_unrecorded(capture_dir, session_id, reason):
+def _record_unrecorded(*, capture_dir, session_id, reason):
     capture_dir.mkdir(exist_ok=True)
     with open(capture_dir / "unrecorded.jsonl", "a") as file:
         file.write(json.dumps({"session_id": session_id, "reason": reason}) + "\n")
@@ -56,13 +56,13 @@ def _reply(response_ids=RESPONSE_IDS, prompt_tokens=PROMPT_LEN):
 
 def _recording_arm(capture_dir):
     def on_chat(body):
-        _write_session(capture_dir, body["rid"])
+        _write_session(capture_dir=capture_dir, session_id=body["rid"])
         return _reply()
 
     return on_chat
 
 
-def _drive(server, capture_dir, prompts_path, session_timeout_s=5.0):
+def _drive(*, server, capture_dir, prompts_path, session_timeout_s=5.0):
     return run(
         url=server.url,
         capture_dir=str(capture_dir),
@@ -88,7 +88,7 @@ def _rids(server):
 
 def test_sigint_then_rerun_gives_one_line_and_session_per_prompt(tmp_path):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1", "p2", "p3"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1", "p2", "p3"])
     record = _recording_arm(capture_dir)
     handler = signal.getsignal(signal.SIGINT)
 
@@ -100,13 +100,13 @@ def test_sigint_then_rerun_gives_one_line_and_session_per_prompt(tmp_path):
         return record(body)
 
     with FakeChatServer(on_chat=on_chat) as server:
-        assert _drive(server, capture_dir, prompts) != 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) != 0
         assert _rids(server) == ["p1.a1"]
         assert [line["session_id"] for line in _manifest(capture_dir)] == ["p1.a1"]
         assert signal.getsignal(signal.SIGINT) is handler
 
-        assert _drive(server, capture_dir, prompts) == 0
-        assert _drive(server, capture_dir, prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
         assert _rids(server) == ["p1.a1", "p2.a1", "p3.a1"]
         body = server.requests[0].body
         assert body is not None
@@ -127,12 +127,16 @@ def test_sigint_then_rerun_gives_one_line_and_session_per_prompt(tmp_path):
 
 def test_recorded_reason_stops_the_run(tmp_path, capsys):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1", "p2"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1", "p2"])
 
     def on_chat(body):
         # The writer thread records after the reply, and may be mid-append.
         def record():
-            _record_unrecorded(capture_dir, body["rid"], "request uses a grammar")
+            _record_unrecorded(
+                capture_dir=capture_dir,
+                session_id=body["rid"],
+                reason="request uses a grammar",
+            )
             with open(capture_dir / "unrecorded.jsonl", "a") as file:
                 file.write('{"session_id": "oth')
 
@@ -140,7 +144,7 @@ def test_recorded_reason_stops_the_run(tmp_path, capsys):
         return _reply()
 
     with FakeChatServer(on_chat=on_chat) as server:
-        assert _drive(server, capture_dir, prompts) != 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) != 0
         assert len(server.requests) == 1
     assert "request uses a grammar" in capsys.readouterr().err
     assert _manifest(capture_dir) == []
@@ -148,9 +152,14 @@ def test_recorded_reason_stops_the_run(tmp_path, capsys):
 
 def test_missing_session_without_reason_stops_the_run(tmp_path, capsys):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1", "p2"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1", "p2"])
     with FakeChatServer(on_chat=lambda body: _reply()) as server:
-        assert _drive(server, capture_dir, prompts, session_timeout_s=0.2) != 0
+        assert _drive(
+            server=server,
+            capture_dir=capture_dir,
+            prompts_path=prompts,
+            session_timeout_s=0.2,
+        ) != 0
         assert len(server.requests) == 1
     assert "no reason was recorded" in capsys.readouterr().err
     assert _manifest(capture_dir) == []
@@ -170,7 +179,7 @@ def test_missing_session_without_reason_stops_the_run(tmp_path, capsys):
 )
 def test_mismatched_session_is_rejected_and_captured_again(tmp_path, bad_reply):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1"])
     record = _recording_arm(capture_dir)
 
     def on_chat(body):
@@ -178,12 +187,12 @@ def test_mismatched_session_is_rejected_and_captured_again(tmp_path, bad_reply):
         return bad_reply if body["rid"] == "p1.a1" else reply
 
     with FakeChatServer(on_chat=on_chat) as server:
-        assert _drive(server, capture_dir, prompts) != 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) != 0
         assert _names(capture_dir / "sessions") == []
         assert _names(capture_dir / "rejected") == ["p1.a1"]
         assert _manifest(capture_dir) == []
 
-        assert _drive(server, capture_dir, prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
         assert _rids(server) == ["p1.a1", "p1.a2"]
     assert [line["session_id"] for line in _manifest(capture_dir)] == ["p1.a2"]
 
@@ -191,24 +200,26 @@ def test_mismatched_session_is_rejected_and_captured_again(tmp_path, bad_reply):
 @pytest.mark.parametrize("source", ["rejected", "partial", "unrecorded"])
 def test_attempt_number_counts_every_earlier_attempt(tmp_path, source):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1"])
     if source == "unrecorded":
-        _record_unrecorded(capture_dir, "p1.a4", "aborted")
+        _record_unrecorded(
+            capture_dir=capture_dir, session_id="p1.a4", reason="aborted"
+        )
     else:
         (capture_dir / source / "p1.a4").mkdir(parents=True)
     with FakeChatServer(on_chat=_recording_arm(capture_dir)) as server:
-        assert _drive(server, capture_dir, prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
         assert _rids(server) == ["p1.a5"]
 
 
 def test_loadable_session_gets_its_line_back_without_a_request(tmp_path):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1"])
-    _write_session(capture_dir, "p1.a3")
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1"])
+    _write_session(capture_dir=capture_dir, session_id="p1.a3")
     # A driver that died mid-append leaves a fragment behind.
     (capture_dir / "manifest.jsonl").write_text('{"prompt_id": "p')
     with FakeChatServer(on_chat=_recording_arm(capture_dir)) as server:
-        assert _drive(server, capture_dir, prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
         assert server.requests == []
     (line,) = _manifest(capture_dir)
     assert line["session_id"] == "p1.a3"
@@ -217,11 +228,11 @@ def test_loadable_session_gets_its_line_back_without_a_request(tmp_path):
 
 def test_broken_session_is_rejected_and_its_line_replaced(tmp_path):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1"])
     with FakeChatServer(on_chat=_recording_arm(capture_dir)) as server:
-        assert _drive(server, capture_dir, prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
         (capture_dir / "sessions" / "p1.a1" / "tokens.i32").write_bytes(b"")
-        assert _drive(server, capture_dir, prompts) == 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
         assert _rids(server) == ["p1.a1", "p1.a2"]
     assert _names(capture_dir / "rejected") == ["p1.a1"]
     assert [line["session_id"] for line in _manifest(capture_dir)] == ["p1.a2"]
@@ -229,9 +240,9 @@ def test_broken_session_is_rejected_and_its_line_replaced(tmp_path):
 
 def test_changed_prompt_list_is_refused(tmp_path):
     capture_dir = tmp_path / "capture"
-    prompts = _write_list(tmp_path, ["p1"])
+    prompts = _write_list(tmp_path=tmp_path, ids=["p1"])
     with FakeChatServer(on_chat=_recording_arm(capture_dir)) as server:
-        assert _drive(server, capture_dir, prompts) == 0
-        _write_list(tmp_path, ["p1", "p2"])
-        assert _drive(server, capture_dir, prompts) != 0
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) == 0
+        _write_list(tmp_path=tmp_path, ids=["p1", "p2"])
+        assert _drive(server=server, capture_dir=capture_dir, prompts_path=prompts) != 0
         assert len(server.requests) == 1

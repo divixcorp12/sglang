@@ -1,9 +1,5 @@
 """Run a frozen prompt list through the DSPARK capture arm, one request at a time.
-
-Each request has rid <prompt id>.a<n> and must leave a session that loads and agrees with the
-reply; manifest.jsonl then gets one line. A rerun skips prompts whose session loads. SIGINT stops
-after the current request. The server is started and stopped by the operator.
-"""
+The operator starts the server; reruns resume and SIGINT stops after the current request."""
 
 import argparse
 import json

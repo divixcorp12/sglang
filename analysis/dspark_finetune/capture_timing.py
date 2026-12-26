@@ -1,10 +1,5 @@
 """Decode tok/s of a running server on a frozen prompt list, from its own counters.
-
-Each prompt is sent as a 1-token request and then in full, each after a cache flush
-so both prefill; the 1-token e2e latency stands for the wait before decoding. The
-output has one JSON line per prompt and a last line pooling them as sums over sums.
-On a capture-on arm these requests publish sessions too: use a separate directory.
-"""
+On a capture-on arm these requests publish sessions too: use a separate directory."""
 
 import argparse
 import http.client

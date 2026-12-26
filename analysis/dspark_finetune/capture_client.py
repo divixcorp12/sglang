@@ -1,8 +1,5 @@
 """Frozen prompt list and one non-streaming chat request, for the capture driver and timing client.
-
-The list is JSONL, one object per line: id, messages, sampling (request fields
-such as temperature and top_p) and max_tokens.
-"""
+The list is JSONL: id, messages, sampling (request fields such as temperature) and max_tokens."""
 
 import hashlib
 import http.client
@@ -105,16 +102,18 @@ def send_chat(
         choice = reply["choices"][0]
         return ChatReply(
             response_token_ids=(
-                _required(choice, "response_token_ids") if return_token_ids else None
+                _required(mapping=choice, name="response_token_ids")
+                if return_token_ids
+                else None
             ),
-            meta_info=_required(choice, "meta_info"),
-            usage=_required(reply, "usage"),
+            meta_info=_required(mapping=choice, name="meta_info"),
+            usage=_required(mapping=reply, name="usage"),
         )
     except (KeyError, IndexError, TypeError) as error:
         raise ClientError(f"prompt {prompt.id}: reply lacks {error}") from error
 
 
-def _required(mapping: dict[str, Any], name: str) -> Any:
+def _required(*, mapping: dict[str, Any], name: str) -> Any:
     value = mapping[name]
     if value is None:
         raise KeyError(name)
