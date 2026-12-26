@@ -17,6 +17,7 @@ DSPARK_ONLY_ENV = (
 )
 HOT_CACHE_ENV = "SGLANG_EXPERT_STREAM_HOT_GPU_MB"
 VICTIM_LANES_ENV = "SGLANG_EXPERT_STREAM_GRAPH_GATHER_VICTIM_LANES"
+CONFIDENCE_CUT_ENV = "SGLANG_DSPARK_CONFIDENCE_CUT"
 DRAFT_ROUTES_ENV = "SGLANG_DEBUG_DFLY_DRAFT_ROUTES_PATH"
 DRAFT_INPUTS_ENV = "SGLANG_DEBUG_DFLY_DRAFT_INPUTS_DIR"
 
@@ -143,6 +144,15 @@ def test_the_dspark_arm_takes_a_hot_cache_size_and_victim_lanes():
     assert production.env[VICTIM_LANES_ENV] != "4"
     assert recipe.env[HOT_CACHE_ENV] == "7168"
     assert recipe.env[VICTIM_LANES_ENV] == "4"
+
+
+def test_the_dspark_arm_without_the_confidence_cut_drops_every_cut_setting():
+    production = arm.dspark_recipe()
+    recipe = arm.dspark_recipe(confidence_cut=False)
+    assert production.env[CONFIDENCE_CUT_ENV] == "1"
+    kept = {key: value for key, value in production.env.items() if not key.startswith(CONFIDENCE_CUT_ENV)}
+    assert recipe.env == kept
+    assert recipe.argv == production.argv
 
 
 def _without_address(argv):

@@ -22,6 +22,7 @@ HOT_CACHE_ENV = "SGLANG_EXPERT_STREAM_HOT_GPU_MB"
 DRAFT_CPU_ENV = "SGLANG_EXPERT_STREAM_ENABLE_DRAFT_CPU_EXPERTS"
 DRAFT_RESIDENT_ENV = "SGLANG_EXPERT_STREAM_DRAFT_RESIDENT_PATH"
 DSPARK_DRAFT_ENV = (DRAFT_CPU_ENV, DRAFT_RESIDENT_ENV)
+CONFIDENCE_CUT_ENV = "SGLANG_DSPARK_CONFIDENCE_CUT"  # the switch, and the prefix of its settings
 SPECULATIVE_FLAGS = ("--speculative-algorithm", "--speculative-draft-model-path")
 PORT = 30061
 DRAFT = "/mnt/nvme0/dsv41-1214/dfly2-b6"
@@ -102,6 +103,7 @@ def dspark_recipe(
     gpu_draft_path: str | None = None,
     hot_gpu_mb: str | None = None,
     victim_lanes: str | None = None,
+    confidence_cut: bool = True,
 ) -> Recipe:
     """Production's recipe on a private port.
 
@@ -119,6 +121,9 @@ def dspark_recipe(
         env[HOT_CACHE_ENV] = hot_gpu_mb
     if victim_lanes is not None:
         env[VICTIM_LANES_ENV] = victim_lanes
+    if not confidence_cut:
+        # Every verify then checks the whole block, so the acceptance counters measure the drafter alone.
+        env = {key: value for key, value in env.items() if not key.startswith(CONFIDENCE_CUT_ENV)}
     return Recipe(algorithm="DSPARK", env=env, argv=tuple(argv))
 
 
@@ -197,6 +202,9 @@ def main() -> int:
         help="DSPARK only; serve this draft directory with all its experts on the GPU (no draft CPU experts)",
     )
     parser.add_argument(
+        "--no-confidence-cut", action="store_true", help="DSPARK only; verify every draft token of every block"
+    )
+    parser.add_argument(
         "--hot-gpu-mb",
         help=f"default {HOT_GPU_MB} for a draft held wholly on the GPU (DFLY without --draft-resident-path, "
         "--dspark-gpu-draft-path), production's otherwise",
@@ -229,6 +237,7 @@ def main() -> int:
             gpu_draft_path=args.dspark_gpu_draft_path,
             hot_gpu_mb=args.hot_gpu_mb,
             victim_lanes=args.victim_lanes,
+            confidence_cut=not args.no_confidence_cut,
         )
     return serve(recipe=recipe, run_dir=args.run_dir)
 
