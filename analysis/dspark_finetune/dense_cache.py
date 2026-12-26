@@ -213,8 +213,8 @@ def expected_tensors(model: DraftModel) -> dict:
         f"stages.{model.num_stages - 1}.norm.weight": (hidden,),
         "markov_head.markov_w1.weight": (vocab, model.markov_rank),
         "markov_head.markov_w2.weight": (vocab, model.markov_rank),
+        # No bias: serving builds the V4 confidence head without one.
         "confidence_head.proj.weight": (1, hidden + (model.markov_rank if model.confidence_with_markov else 0)),
-        "confidence_head.proj.bias": (1,),
     }
     experts = {}
     for stage in range(model.num_stages):
