@@ -34,6 +34,8 @@ $PY $DFLY/arm.py DSPARK --run-dir $OUT/dspark
 
 `arm.py DSPARK --capture-dir DIR` is the same arm that also records drafter training data into `DIR` (DSPARK only); adding `--capture-probe-verifies N` also records the drafter's full step logits for the first `N` verifies of each session that carry drafter probabilities.
 
+`arm.py DSPARK --dspark-draft-path DIR` is the same arm serving the draft directory `DIR` instead of production's: only `--speculative-draft-model-path` changes, so the draft's CPU experts and the hot cache stay as in production. Before serving, the safetensors headers of `DIR` are compared with those of production's draft directory (`arm_env.DSPARK_DRAFT`), and a missing, unexpected, misshapen or differently typed tensor is refused by name; how the tensors are spread over shards does not matter. The option cannot be given with `--dspark-gpu-draft-path`.
+
 In a second shell:
 
 ```bash
