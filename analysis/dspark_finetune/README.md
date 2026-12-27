@@ -152,6 +152,37 @@ they were.
 A capture without probe arrays can exit 0 on the top-K bars alone; its probe bars are `not evaluated`, which is not a
 pass. No trained result counts until top-K, full-distribution, confidence and acceptance parity have all passed.
 
+### The prompt lists: `prompt_sets.py`
+
+```bash
+CUDA_VISIBLE_DEVICES= $PY analysis/dspark_finetune/prompt_sets.py \
+  --magicoder $SOURCES/magicoder-oss-instruct-75k/train-0000.parquet \
+  --strandset $SOURCES/strandset-rust-v1/train-00000-of-00001.parquet \
+  --chat-corpus $CHAT_CORPUS --heldout-seed $SEED_PROMPTS --out $SETS [--seed N]
+```
+
+It builds the frozen lists of a capture and of the held-out measurement from two public datasets (Python and Rust
+problems of Magicoder-OSS-Instruct-75K, Rust tasks of Strandset-Rust-v1), a corpus of rendered chat conversations
+and a seed list. The sources are only read. It writes a new `$SETS`:
+
+| File | Holds |
+|---|---|
+| `capture.jsonl` | the dev prompts (ids `dev-...`), then the fit prompts (ids `fit-...`): the list a capture runs |
+| `heldout-code.jsonl` | the seed list as it is, then held-out Python and Rust prompts |
+| `heldout-chat.jsonl` | held-out chat prompts |
+| `manifest.json` | the seed, quotas, counts, and the path and digest of every input and output |
+
+It exits 0 and prints `$SETS`. It exits 2 with the reason when `$SETS` exists, an input cannot be read or a source
+is too small for a quota; nothing is written then.
+
+No family is in two splits: a Strandset crate, a Magicoder problem and a chat conversation each land in fit, dev or
+held-out by a hash of the seed. A held-out prompt is never captured for training and never picks a checkpoint. A
+prompt id is `<split>-<stratum>-<key>`, with stratum `py-mc`, `rs-mc`, `rs-ss-<category>` or `chat`. Capture prompts
+ask for 1,024 tokens, one in four greedy and the others at temperature 0.6 with top-p 0.95; held-out prompts ask for
+512 tokens, as the seed list does. The dev and the fit prompts are each ordered so that every prefix holds each
+stratum in proportion, so a capture stopped early is a balanced sample of the whole list. The quotas, shares and
+length caps are constants of [the module](prompt_sets.py), whose docstring documents the source formats.
+
 ## Disk use
 
 A feature row is 30.7 KB. Of the prompt, only rows inside the drafter's attention window (128 rows today, read from
