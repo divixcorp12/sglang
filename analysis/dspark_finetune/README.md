@@ -211,11 +211,15 @@ Report it separately from component results.
 
 | Served result | Value |
 |---|---|
-| Baseline 1 decode tok/s | pending |
-| Capture-on decode tok/s | pending |
-| Baseline 2 decode tok/s | pending |
-| Capture against pooled baseline, and noise | pending |
-| Driver run: every session loads | pending |
+| Baseline 1 decode tok/s | 29.98 (4.240 tokens per verify) |
+| Capture-on decode tok/s | 29.06 (4.173 tokens per verify) |
+| Baseline 2 decode tok/s | 28.67 (4.163 tokens per verify) |
+| Capture against pooled baseline, and noise | -0.8% against 29.31; the two baselines differ by 4.5% |
+| Driver run: every session loads | exit 0, 20 manifest lines, all 22 sessions load |
+
+Run on 2026-12-26 at `649c6970c8`, 20 prompts of 512 tokens (10,240 completion tokens per run), in
+`dspark-capture/20261226/run1`. The three runs slowed down in the order they ran and the cause is not known, so an
+overhead below the 4.5% between the baselines cannot be told from this run.
 
 Component results (recorder, reader, driver and timing client against synthetic data and a fake server, and the
 recipe comparison) are in the check receipts of F223's final gate. They say nothing about the served numbers.
@@ -287,18 +291,34 @@ report files on disk. Put `flock $GPU_LOCK taskset -c 0-27,56-83` before `$PY` i
 
 | Step | Result |
 |---|---|
-| Cache build | pending |
-| Probe capture: driver exits 0 and every session loads | pending |
+| Cache build | exit 0, 29 GB, 3 minutes on the card |
+| Probe capture: driver exits 0 and every session loads | exit 0, 20 manifest lines, all 22 sessions load, 2.0 GB |
 
 | Parity bar | Limit | Probe capture | Served check capture |
 |---|---|---|---|
-| `topk_distance_mean` | at most 0.02 | pending | pending |
-| `topk_distance_p99` | at most 0.10 | pending | pending |
-| `argmax_match_rate` | at least 0.98 | pending | pending |
-| `full_distance_mean` | at most 0.02 | pending | pending |
-| `full_distance_p99` | at most 0.10 | pending | pending |
-| `confidence_difference_mean` | at most 0.02 | pending | pending |
-| `confidence_difference_p99` | at most 0.10 | pending | pending |
+| `topk_distance_mean` | at most 0.02 | 0.0113 passed | 0.0104 passed |
+| `topk_distance_p99` | at most 0.10 | **0.1457 failed** | **0.1223 failed** |
+| `argmax_match_rate` | at least 0.98 | 0.9871 passed | 0.9862 passed |
+| `full_distance_mean` | at most 0.02 | 0.0150 passed | not evaluated |
+| `full_distance_p99` | at most 0.10 | **0.1691 failed** | not evaluated |
+| `confidence_difference_mean` | at most 0.02 | 0.0045 passed | not evaluated |
+| `confidence_difference_p99` | at most 0.10 | 0.0371 passed | not evaluated |
+
+Run on 2026-12-26 at `7f1afae758` in `dspark-capture/20261226/parity1`, on the CPU, with
+`--max-verifies-per-session 40`: 840 verifies (4,200 positions) per capture for the top-K bars and 672 probed verifies
+(3,360 positions). Both runs exit 1. **Parity has not passed, so no trained result counts yet.** The bars are unchanged.
+
+What the miss is, from CPU runs on the same captures (scripts and outputs are next to the reports):
+
+- The server keeps the drafter's key and value rows in the paged FP8 store (`KVLayout.V4`: 448 e4m3 values with one
+  power-of-two scale per 64, and 64 bf16 RoPE values), and the offline drafter attends over exact rows.
+- Quantizing the offline rows the same way improves every figure and still misses the p99 bars: probe capture top-K
+  0.0096 mean and 0.127 p99, full 0.0122 and 0.140, argmax 0.9919; served check capture top-K 0.0089 and 0.120.
+- With FP8 rows, 0.1% of noise ahead of the quantizer moves the offline drafter's own output by 0.007 mean and 0.10
+  p99 (0.3%: 0.010 and 0.135), so a copy that is not bit-identical upstream sits at or above the p99 limit.
+- Rounding the offline activations to bf16 and fp16 as serving does changes nothing.
+- Expected acceptance against the recorded target, 1,685 positions: served 0.8305, offline 0.8310, offline with FP8
+  rows 0.8301. Offline minus served is +0.0005, with a 95% interval of 0.0011 that treats positions as independent.
 
 Component results (the probe, the launch refusals, the decode tool with a stand-in decode, the offline drafter and the
 parity tool on small synthetic models) are in the check receipts of F224's final gate. They say nothing about parity
