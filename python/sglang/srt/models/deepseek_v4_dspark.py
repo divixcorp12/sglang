@@ -4,7 +4,7 @@ import copy
 import logging
 import re
 from contextlib import nullcontext
-from typing import Iterable, List, NamedTuple, Optional, Tuple
+from typing import Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 import msgspec
 import torch
@@ -1028,10 +1028,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 dense_on_device,
             )
 
+            entries = _dspark_exl3_expected_entries(self)
+            weights = _dspark_exl3_checked_weights(self, entries, weights)
             weights = adapt_exl3_weights(weights, dense_on_device, self.config.o_groups)
 
         params_dict = dict(self.named_parameters())
         loaded_params = set()
+        handed_over: set[tuple[str, int | str | None, int | None]] = set()
         unexpected_names: list[tuple[str, str]] = []
 
         weights = _dequant_fp8_wo_a_streaming(weights)
@@ -1069,6 +1072,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(candidate)
+                handed_over.add((candidate, shard_id, None))
                 break
             else:
                 for (
@@ -1092,6 +1096,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                         expert_id=expert_id,
                     )
                     loaded_params.add(candidate)
+                    handed_over.add((candidate, shard_id, expert_id))
                     break
                 else:
                     if mapped not in params_dict:
@@ -1111,6 +1116,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
                     loaded_params.add(mapped)
+                    handed_over.add((mapped, None, None))
 
         if unexpected_names:
             raise ValueError(
@@ -1121,6 +1127,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self._assert_confidence_head_loaded(
             params_dict=params_dict, loaded_params=loaded_params
         )
+        if is_exl3:
+            _dspark_exl3_assert_handed_over(entries, handed_over)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
@@ -1409,6 +1417,94 @@ def _dspark_exl3_expected_entries(model: nn.Module) -> dict[str, _DSparkExl3Entr
             add(source_name(loaded_name), param_name, shape, shard_id=shard_id)
 
     return entries
+
+
+
+def _dspark_exl3_fits(
+    expected: tuple[int | None, ...], found: tuple[int, ...]
+) -> bool:
+    return len(found) == len(expected) and all(
+        have > 0 and have % 16 == 0 if want is None else have == want
+        for want, have in zip(expected, found)
+    )
+
+
+def _dspark_exl3_checked_weights(
+    model: nn.Module,
+    entries: dict[str, _DSparkExl3Entry],
+    weights: Iterable[Tuple[str, torch.Tensor]],
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Pass on the raw tensors that fit their entry, and raise for every fault once the stream ends.
+
+    An unexpected or misshapen tensor is withheld, so no loader can broadcast it, index with it or fail on it
+    without its name. The raise at the end of the stream comes before `adapt_exl3_weights` reports an
+    incomplete group.
+    """
+    seen: set[str] = set()
+    # (parameter, suffix) -> the tensor that set the shape, and that shape
+    set_by: dict[tuple[str, str], tuple[str, tuple[int, ...]]] = {}
+    unexpected: list[tuple[str, Optional[str]]] = []
+    misshapen: list[str] = []
+    for name, tensor in weights:
+        entry = entries.get(name)
+        if entry is None:
+            if _dspark_exl3_passes_over(model, name):
+                yield name, tensor
+            else:
+                unexpected.append((name, model._remap_dspark_weight_name(name)))
+            continue
+        seen.add(name)
+        if entry.shape is not None:
+            found = tuple(tensor.shape)
+            if not _dspark_exl3_fits(entry.shape, found):
+                expected = ", ".join(
+                    "depth" if size is None else str(size) for size in entry.shape
+                )
+                misshapen.append(f"{name}: expected ({expected}), found {found}")
+                continue
+            # wo_a slices are decoded one by one, so they never share a stored tensor.
+            if not entry.param_name.endswith(".wo_a.weight"):
+                key = (entry.param_name, name.rpartition(".")[2])
+                setter, shape = set_by.setdefault(key, (name, found))
+                if found != shape:
+                    misshapen.append(
+                        f"{name}: expected {shape} as set by {setter}, found {found}"
+                    )
+                    continue
+        yield name, tensor
+
+    # A missing confidence tensor has its own check and message.
+    missing = sorted(
+        name
+        for name, entry in entries.items()
+        if name not in seen and not entry.param_name.startswith("confidence_head.")
+    )
+    faults = []
+    if unexpected:
+        faults.append(f"unexpected weights not found in the model: {unexpected}")
+    if missing:
+        faults.append(f"missing tensors: {missing}")
+    if misshapen:
+        faults.append(f"tensors of the wrong shape: {misshapen}")
+    if faults:
+        raise ValueError(f"DSpark V4 draft (exl3): {'; '.join(faults)}")
+
+
+def _dspark_exl3_assert_handed_over(
+    entries: dict[str, _DSparkExl3Entry], handed_over: set
+) -> None:
+    """`handed_over` holds the (parameter, shard, expert) of every loader call."""
+    dropped = sorted(
+        name
+        for name, entry in entries.items()
+        if (entry.param_name, entry.shard_id, entry.expert_id) not in handed_over
+        and not entry.param_name.startswith("confidence_head.")
+    )
+    if dropped:
+        raise ValueError(
+            f"DSpark V4 draft (exl3): tensors that reached no parameter's loader: "
+            f"{dropped}"
+        )
 
 
 
