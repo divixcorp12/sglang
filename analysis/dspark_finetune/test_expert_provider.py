@@ -81,6 +81,16 @@ def test_the_least_recently_used_expert_is_evicted_and_read_again(cache, monkeyp
     assert provider.kept_bytes == 2 * _expert_bytes(cache)
 
 
+def test_get_counts_hits_and_misses_as_running_totals(cache):
+    provider = _provider(cache, experts_kept=2)
+    assert (provider.hits, provider.misses) == (0, 0)
+
+    for key in (A, B, A, C, B):
+        _get(provider, key)
+
+    assert (provider.hits, provider.misses) == (1, 4)
+
+
 def test_an_evicted_matrix_the_caller_still_holds_stays_valid(cache):
     provider = _provider(cache, experts_kept=1)
     held = _get(provider, A)

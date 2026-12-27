@@ -21,6 +21,8 @@ class CachedExperts:
         self._device = device
         self._capacity = budget_bytes // expert_bytes
         self._kept = OrderedDict()
+        self.hits = 0
+        self.misses = 0
 
     @property
     def kept_bytes(self) -> int:
@@ -30,8 +32,10 @@ class CachedExperts:
         """(gate, down, up), each fp16 [in, out]."""
         key = (stage, expert)
         if key in self._kept:
+            self.hits += 1
             self._kept.move_to_end(key)
             return self._kept[key]
+        self.misses += 1
         # Evict before reading, so the device never holds one expert over the budget.
         while len(self._kept) >= self._capacity:
             self._kept.popitem(last=False)
