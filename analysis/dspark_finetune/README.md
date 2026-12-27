@@ -317,6 +317,8 @@ report files on disk. Put `flock $GPU_LOCK taskset -c 0-27,56-83` before `$PY` i
 | Cache build | exit 0, 29 GB, 3 minutes on the card |
 | Probe capture: driver exits 0 and every session loads | exit 0, 20 manifest lines, all 22 sessions load, 2.0 GB |
 
+**First run: exact key rows, the bars fixed before it. Parity did not pass.**
+
 | Parity bar | Limit | Probe capture | Served check capture |
 |---|---|---|---|
 | `topk_distance_mean` | at most 0.02 | 0.0113 passed | 0.0104 passed |
@@ -329,7 +331,7 @@ report files on disk. Put `flock $GPU_LOCK taskset -c 0-27,56-83` before `$PY` i
 
 Run on 2026-12-26 at `7f1afae758` in `dspark-capture/20261226/parity1`, on the CPU, with
 `--max-verifies-per-session 40`: 840 verifies (4,200 positions) per capture for the top-K bars and 672 probed verifies
-(3,360 positions). Both runs exit 1. **Parity has not passed, so no trained result counts yet.** The bars are unchanged.
+(3,360 positions). Both runs exit 1.
 
 What the miss is, from CPU runs on the same captures (scripts and outputs are next to the reports):
 
@@ -342,6 +344,34 @@ What the miss is, from CPU runs on the same captures (scripts and outputs are ne
 - Rounding the offline activations to bf16 and fp16 as serving does changes nothing.
 - Expected acceptance against the recorded target, 1,685 positions: served 0.8305, offline 0.8310, offline with FP8
   rows 0.8301. Offline minus served is +0.0005, with a 95% interval of 0.0011 that treats positions as independent.
+
+**Second run: key rows through the FP8 store, the bars the owner set on 2026-12-27. Parity passes.**
+
+| Parity bar | Limit | Probe capture | Served check capture |
+|---|---|---|---|
+| `topk_distance_mean` | at most 0.02 | 0.0096 passed | 0.0089 passed |
+| `topk_distance_p99` | at most 0.20 | 0.1273 passed | 0.1196 passed |
+| `argmax_match_rate` | at least 0.98 | 0.9919 passed | 0.9900 passed |
+| `full_distance_mean` | at most 0.02 | 0.0122 passed | not evaluated |
+| `full_distance_p99` | at most 0.20 | 0.1400 passed | not evaluated |
+| `confidence_difference_mean` | at most 0.02 | 0.0035 passed | not evaluated |
+| `confidence_difference_p99` | at most 0.10 | 0.0320 passed | not evaluated |
+| `expected_acceptance_difference` | at most 0.005 | 0.00025 passed | not evaluated |
+
+Run on 2026-12-27 at `e4fbb9abb7`, on the CPU, with the same captures, cache and `--max-verifies-per-session 40`
+selection as the first run; the reports are `parity2-probe.json` and `parity2-driver.json` beside the first ones, and
+both runs exit 0. Expected acceptance, over 2,327 positions of the 672 probed verifies: offline 0.8499, served 0.8502.
+
+What this pass does and does not say:
+
+- It is a pass under limits that were changed after the first result. Against the first run's 0.10 limits the two
+  distance p99 values, 0.127 and 0.140, would still fail.
+- The bars pool the five draft positions. The fifth position alone has a p99 of 0.24 (top-K) and 0.23
+  (full-vocabulary) on the probe capture; the first has 0.05 and 0.06.
+- The FP8 store's rounding is taken from the kernel source and has not been compared with what the kernel writes on
+  the card.
+- The served check capture has no probe arrays, so its full-distribution, confidence and acceptance bars are not
+  evaluated; they rest on the probe capture alone.
 
 Component results (the probe, the launch refusals, the decode tool with a stand-in decode, the offline drafter and the
 parity tool on small synthetic models) are in the check receipts of F224's final gate. They say nothing about parity
