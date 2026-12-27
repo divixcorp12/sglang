@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import shutil
 import signal
 
@@ -302,7 +303,7 @@ def _assert_resumes_to(run, uninterrupted, cache_path, capture):
 
 
 def test_a_run_interrupted_by_sigint_resumes_to_the_same_weights(
-    tmp_path, uninterrupted, cache_path, capture, monkeypatch
+    tmp_path, uninterrupted, step_losses, cache_path, capture, monkeypatch
 ):
     run = tmp_path / "run"
     handler = signal.getsignal(signal.SIGINT)
@@ -322,29 +323,80 @@ def test_a_run_interrupted_by_sigint_resumes_to_the_same_weights(
     assert _checkpoints(run) == ["step-00000003"]
     _assert_resumes_to(run, uninterrupted, cache_path, capture)
     assert _checkpoints(run) == ["step-00000003", "step-00000005", "step-00000006"]
+    _assert_train_lines_cover(run, step_losses, steps=[2, 3, 4, 5, 6])
 
 
-# Each dev evaluation is 3 batches of one anchor, so batches 1 and 4 open the reports of steps 0 and 2.
-@pytest.mark.parametrize("batch_number, step", [(1, 0), (4, 2)])
-def test_sigint_abandons_a_dev_evaluation_and_the_resume_makes_it(
-    tmp_path, uninterrupted, cache_path, capture, monkeypatch, batch_number, step
+@pytest.fixture(scope="module")
+def step_losses(tmp_path_factory, cache_path, capture):
+    """The total loss of each step of the uninterrupted run."""
+    run = tmp_path_factory.mktemp("runs") / "every-step"
+    assert _train(run, cache_path, capture, log_every=1, **LONG) == 0
+    return [line["loss"]["total"] for line in _of_kind(run, "train")]
+
+
+def _assert_train_lines_cover(run, step_losses, *, steps):
+    """Each train line holds the mean loss of the steps since the one before it."""
+    lines = _of_kind(run, "train")
+    assert [line["step"] for line in lines] == steps
+    for first, line in zip([0, *steps], lines):
+        expected = step_losses[first : line["step"]]
+        assert line["loss"]["total"] == pytest.approx(sum(expected) / len(expected), rel=1e-6)
+
+
+def test_a_run_killed_after_a_checkpoint_between_log_steps_loses_no_step(
+    tmp_path, step_losses, cache_path, capture, monkeypatch
 ):
-    run = tmp_path / "run"
-    original = dev_report.build_batch
-    batches = []
+    class Killed(BaseException):
+        pass
 
-    def interrupted(**kwargs):
-        batches.append(None)
-        if len(batches) == batch_number:
-            signal.raise_signal(signal.SIGINT)
-        return original(**kwargs)
+    run = tmp_path / "run"
+    options = {**LONG, "checkpoint_every": 3}
+    original = train_drafter.save_checkpoint
+
+    def killing(**kwargs):
+        original(**kwargs)
+        raise Killed
 
     with monkeypatch.context() as patch:
-        patch.setattr(dev_report, "BATCH_ANCHORS", 1)
-        patch.setattr(dev_report, "build_batch", interrupted)
+        patch.setattr(train_drafter, "save_checkpoint", killing)
+        with pytest.raises(Killed):
+            _train(run, cache_path, capture, **options)
+
+    assert _checkpoints(run) == ["step-00000003"]
+    assert _train(run, cache_path, capture, **options) == 0
+    _assert_train_lines_cover(run, step_losses, steps=[2, 3, 4, 6])
+
+
+# The dev evaluations of steps 0 and 2 are the first and the second one of a run.
+@pytest.mark.parametrize("evaluation, step", [(1, 0), (2, 2)])
+def test_sigint_abandons_a_dev_evaluation_and_the_resume_makes_it(
+    tmp_path, uninterrupted, cache_path, capture, monkeypatch, evaluation, step
+):
+    run = tmp_path / "run"
+    original_evaluate = train_drafter.evaluate
+    original_build_batch = dev_report.build_batch
+    evaluations, batches = [], []
+
+    def interrupted_batch(**kwargs):
+        batches.append(None)
+        signal.raise_signal(signal.SIGINT)
+        return original_build_batch(**kwargs)
+
+    with monkeypatch.context() as patch:
+        def interrupted(**kwargs):
+            evaluations.append(None)
+            # Only the interrupted evaluation gets batches of one anchor: a report that the run keeps must be
+            # batched as the uninterrupted run batches it, or its figures differ by rounding.
+            if len(evaluations) == evaluation:
+                patch.setattr(dev_report, "BATCH_ANCHORS", 1)
+                patch.setattr(dev_report, "build_batch", interrupted_batch)
+            return original_evaluate(**kwargs)
+
+        patch.setattr(train_drafter, "evaluate", interrupted)
         assert _train(run, cache_path, capture, **LONG) == 130
 
-    assert len(batches) == batch_number
+    # The evaluation has 3 anchors, so a single batch of one anchor means it was abandoned.
+    assert len(batches) == 1
     assert _checkpoints(run) == [f"step-{step:08d}"]
     assert step not in _reports(run)
     _assert_resumes_to(run, uninterrupted, cache_path, capture)
@@ -430,8 +482,67 @@ def test_a_resume_with_other_inputs_is_refused(
     assert _files(run) == before
 
 
+@pytest.mark.parametrize("device", ["no-such-device", "cuda:99", "meta"])
+def test_a_device_that_cannot_be_used_is_refused(tmp_path, cache_path, capture, capsys, device):
+    code = _train(tmp_path / "run", cache_path, capture, device=device)
+
+    _refused(capsys, code, f"--device {device}")
+    assert not (tmp_path / "run").exists()
 
 
+@pytest.fixture
+def read_only():
+    """Take write permission from a path for the length of the test."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes to read-only paths")
+    changed = []
+
+    def take(path):
+        changed.append((path, path.stat().st_mode))
+        path.chmod(path.stat().st_mode & ~0o222)
+
+    yield take
+    for path, mode in changed:
+        path.chmod(mode)
+
+
+@pytest.mark.parametrize("parent", ["file", "read-only", "symlink loop"])
+def test_a_run_directory_that_cannot_be_created_is_refused(tmp_path, cache_path, capture, capsys, read_only, parent):
+    path = tmp_path / "parent"
+    if parent == "file":
+        path.write_text("mine")
+    elif parent == "read-only":
+        path.mkdir()
+        read_only(path)
+    else:
+        path.symlink_to(path)
+
+    code = _train(path / "run", cache_path, capture)
+
+    _refused(capsys, code, str(path))
+
+
+@pytest.mark.parametrize("name", ["checkpoints", "metrics.jsonl"])
+def test_a_resume_that_cannot_write_is_refused_before_a_step(
+    finished, tmp_path, cache_path, capture, capsys, read_only, name
+):
+    run = _copy_run(finished, tmp_path, without_checkpoints=[3])
+    before = _files(run)
+    read_only(run / name)
+
+    code = _train(run, cache_path, capture)
+
+    _refused(capsys, code, name)
+    assert _files(run) == before
+
+
+def test_a_cache_that_is_a_file_is_refused(tmp_path, capture, capsys):
+    (tmp_path / "cache").write_text("not a directory")
+
+    code = _train(tmp_path / "run", tmp_path / "cache", capture)
+
+    _refused(capsys, code, str(tmp_path / "cache"))
+    assert not (tmp_path / "run").exists()
 
 
 @pytest.mark.parametrize("inside", ["capture", "cache"])

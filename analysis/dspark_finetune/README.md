@@ -188,8 +188,8 @@ $PY analysis/dspark_finetune/train_drafter.py --capture-dir $TRAIN_CAPTURE [--ca
 
 The routed experts, the input embedding and the output head are never trained.
 
-Running the same command again continues from the latest checkpoint; after a resume, the first `train` line of
-`metrics.jsonl` averages only the steps run since. A finished run is reported as complete. A `run.json` that differs
+Running the same command again continues from the latest checkpoint. A `train` line is also written before a
+checkpoint of unreported steps, so the `train` lines of `metrics.jsonl` cover every step once. A finished run is reported as complete. A `run.json` that differs
 from this run's record (another cache, capture, group or setting) is refused with the field named, so a capture that
 gained sessions is refused too. SIGINT lets the current step finish and writes a checkpoint. On the CPU a resumed run
 ends with the same weights, bit for bit, as an uninterrupted one. **GPU resumes are not bit-identical.**

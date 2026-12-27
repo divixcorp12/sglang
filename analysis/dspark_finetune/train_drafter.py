@@ -15,7 +15,8 @@ The `data` line comes first:
                                           "masked_draft_positions": n}
      "ignored_sessions": {reason: n}}
 
-A `train` line comes every --log-every steps and at the last step:
+A `train` line comes every --log-every steps and at the last step, and before a checkpoint of steps that no line has
+reported yet, so that the lines of a stopped and resumed run cover every step once:
 
     {"kind": "train", "step": n,
      "loss": {"total": x, "cross_entropy": x, "total_variation": x, "confidence": x},
@@ -40,15 +41,18 @@ a dev line due at that step but missing is made first.
 SIGINT lets the current step finish, abandons a running dev evaluation between batches and writes a checkpoint.
 
 Exit 0: the run reached --steps; 1: a loss or gradient norm was not finite, and the step it names changed no weight;
-2: an input was refused; 130: stopped by SIGINT.
+2: an input was refused (also a --device that cannot be used and a file or --out that cannot be read or written);
+130: stopped by SIGINT.
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import signal
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -108,7 +112,6 @@ class _Metrics:
             os.replace(partial, self._path)
         return keys
 
-
     def data(self, *, data: TrainingData) -> None:
         sessions = {"fit": len(data.fit), "dev": len(data.dev)}
         self._append({"kind": "data", "sessions": sessions, **data.counts})
@@ -128,6 +131,9 @@ class _Interval:
     """The loss terms and time of the steps since the previous train line."""
 
     def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
         self.terms = []
         self.seconds = 0.0
 
@@ -142,6 +148,25 @@ class _Interval:
         return {"loss": means, "anchors_per_second": len(self.terms) * batch_size / self.seconds}
 
 
+@contextlib.contextmanager
+def _refusing_os_errors():
+    """Refuse an input or a run directory that the file system will not serve."""
+    try:
+        yield
+    except OSError as error:
+        raise InputRefused(str(error)) from error
+
+
+def _device(name: str) -> torch.device:
+    try:
+        device = torch.device(name)
+        # A name can parse with no usable device behind it.
+        torch.zeros(1, device=device).item()
+    except (RuntimeError, AssertionError) as error:
+        raise InputRefused(f"--device {name}: {error}") from error
+    return device
+
+
 def _experts(*, cache, device: torch.device, budget_gb: float) -> CachedExperts:
     try:
         return CachedExperts(cache=cache, device=device, budget_bytes=int(budget_gb * (1 << 30)))
@@ -151,14 +176,16 @@ def _experts(*, cache, device: torch.device, budget_gb: float) -> CachedExperts:
 
 def _check_run_dir(*, out: Path, sources: tuple) -> Optional[dict]:
     """The record of the run directory at out, or None when there is nothing at out."""
-    check_outside(out=out, sources=sources)
+    try:
+        check_outside(out=out, sources=sources)
+    except RuntimeError as error:  # a symlink loop, before Python 3.13
+        raise InputRefused(f"--out {out}: {error}") from error
     if not (out.exists() or out.is_symlink()):
         return None
     try:
         return json.loads((out / RUN_FILE).read_bytes())
     except (OSError, ValueError) as error:
         raise InputRefused(f"--out {out} already exists and has no readable {RUN_FILE}: {error}") from error
-
 
 
 def _record(*, args, settings: TrainSettings, cache, data: TrainingData, device: torch.device) -> dict:
@@ -187,6 +214,15 @@ def _create_run_dir(*, out: Path, record: dict) -> None:
     write_json(path=out / RUN_FILE, value=record)
 
 
+def _check_writable(*, run_dir: Path) -> None:
+    """Fail before a step is trained when its metrics line or checkpoint could not be written."""
+    with open(run_dir / METRICS_FILE, "a"):
+        pass
+    (run_dir / CHECKPOINTS_DIR).mkdir(exist_ok=True)
+    with tempfile.TemporaryFile(dir=run_dir / CHECKPOINTS_DIR):
+        pass
+
+
 def _resume(*, run_dir: Path, cache, loop: TrainingLoop) -> Optional[int]:
     """Load the latest checkpoint into loop and return its step; None when the run has no checkpoint."""
     latest = latest_checkpoint(run_dir)
@@ -199,10 +235,11 @@ def _resume(*, run_dir: Path, cache, loop: TrainingLoop) -> Optional[int]:
 
 def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     """Run to --steps and return None, or return the step of the checkpoint written when should_stop says so."""
-    recorded = _check_run_dir(out=args.out, sources=(*args.capture_dir, args.cache))
-    device = torch.device(args.device)
-    cache = open_cache(args.cache, check_digests=True)
-    data = read_training_data(capture_dirs=args.capture_dir, cache=cache, require="fit")
+    with _refusing_os_errors():
+        recorded = _check_run_dir(out=args.out, sources=(*args.capture_dir, args.cache))
+        device = _device(args.device)
+        cache = open_cache(args.cache, check_digests=True)
+        data = read_training_data(capture_dirs=args.capture_dir, cache=cache, require="fit")
     experts = _experts(cache=cache, device=device, budget_gb=args.expert_budget_gb)
     drafter = OfflineDrafter(cache=cache, experts=experts, device=device)
     settings = TrainSettings(
@@ -210,11 +247,12 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     )
     loop = TrainingLoop(drafter=drafter, groups=args.train, settings=settings)
     record = _record(args=args, settings=settings, cache=cache, data=data, device=device)
-    if recorded is None:
-        _create_run_dir(out=args.out, record=record)
-    else:
-        check_record(recorded=recorded, current=record)
-    saved = _resume(run_dir=args.out, cache=cache, loop=loop)
+    with _refusing_os_errors():
+        if recorded is None:
+            _create_run_dir(out=args.out, record=record)
+        else:
+            check_record(recorded=recorded, current=record)
+        saved = _resume(run_dir=args.out, cache=cache, loop=loop)
     done = saved or 0
     if done == settings.steps:
         print(f"{args.out} is already complete at step {done}", file=sys.stderr)
@@ -237,7 +275,18 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
                 return
         metrics.line(kind="dev", step=step, report=section)
 
+    interval = _Interval()
+
+    def train_line(step: int) -> None:
+        if not interval.terms:
+            return
+        lr = learning_rate(step=step - 1, settings=settings)
+        metrics.line(kind="train", step=step, lr=lr, **interval.summary(batch_size=args.batch_size))
+        interval.reset()
+
     def checkpoint(step: int) -> None:
+        # A resume starts here and never trains the earlier steps again, so their line comes first.
+        train_line(step)
         save_checkpoint(
             run_dir=args.out,
             step=step,
@@ -251,13 +300,15 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     def due(step: int, every: int) -> bool:
         return step % every == 0 or step == settings.steps
 
-    written = metrics.resume(step=done)
-    if ("data", None) not in written:
-        metrics.data(data=data)
-    if due(done, args.dev_every) and ("dev", done) not in written:
-        dev_line(done)
+    with _refusing_os_errors():
+        if done < settings.steps:
+            _check_writable(run_dir=args.out)
+        written = metrics.resume(step=done)
+        if ("data", None) not in written:
+            metrics.data(data=data)
+        if due(done, args.dev_every) and ("dev", done) not in written:
+            dev_line(done)
 
-    interval = _Interval()
     for taken in range(done, settings.steps):
         if should_stop():
             break
@@ -271,9 +322,7 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
 
         done = taken + 1
         if due(done, args.log_every):
-            lr = learning_rate(step=taken, settings=settings)
-            metrics.line(kind="train", step=done, lr=lr, **interval.summary(batch_size=args.batch_size))
-            interval = _Interval()
+            train_line(done)
         if due(done, args.checkpoint_every):
             checkpoint(done)
             saved = done
@@ -285,7 +334,6 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     if saved != done:
         checkpoint(done)
     return done
-
 
 
 def _parse(argv) -> argparse.Namespace:
@@ -358,7 +406,6 @@ def main(argv=None) -> int:
         return INTERRUPTED_STATUS
     print(args.out)
     return 0
-
 
 
 if __name__ == "__main__":
