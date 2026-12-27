@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +56,12 @@ class LaunchRecord(msgspec.Struct, frozen=True, kw_only=True):
     draft_path: str
     draft_config_sha256: str
     hot_gpu_mb: str
+
+
+class TensorHeader(msgspec.Struct, frozen=True, kw_only=True):
+    dtype: str
+    shape: tuple[int, ...]
+
 
 
 def dfly_recipe(
@@ -108,18 +116,24 @@ def dspark_recipe(
     confidence_cut: bool = True,
     capture_dir: str | None = None,
     capture_probe_verifies: int | None = None,
+    draft_path: str | None = None,
 ) -> Recipe:
     """Production's recipe on a private port.
 
     ``gpu_draft_path`` serves another draft with all its experts on the GPU: only EXL3 draft experts run on the CPU,
-    and the drafter then leaves the hot cache about as little room as DFly's released one does.
+    and the drafter then leaves the hot cache about as little room as DFly's released one does. ``draft_path`` serves
+    a draft stored like production's, with every other setting unchanged.
     """
     if capture_probe_verifies is not None and capture_dir is None:
         raise ValueError("capture_probe_verifies needs capture_dir")
+    if draft_path is not None and gpu_draft_path is not None:
+        raise ValueError("draft_path and gpu_draft_path both name the draft; give one")
     argv = _private_argv(port=port)
     env = dict(arm_env.prod_env())
     if block_size is not None:
         argv[argv.index("--speculative-dspark-block-size") + 1] = str(block_size)
+    if draft_path is not None:
+        argv[argv.index("--speculative-draft-model-path") + 1] = draft_path
     if gpu_draft_path is not None:
         argv[argv.index("--speculative-draft-model-path") + 1] = gpu_draft_path
         env = {key: value for key, value in env.items() if key not in DSPARK_DRAFT_ENV} | {HOT_CACHE_ENV: HOT_GPU_MB}
@@ -152,6 +166,34 @@ def _without_speculative(argv: list[str]) -> list[str]:
         else:
             kept.append(word)
     return kept
+
+
+def _tensor_headers(draft_dir: str) -> dict[str, TensorHeader]:
+    """Name, dtype and shape of every tensor in the directory's safetensors files, whichever shard holds it."""
+    shards = sorted(Path(draft_dir).glob("*.safetensors"))
+    if not shards:
+        raise ValueError(f"no safetensors files in {draft_dir}")
+    headers = {}
+    for shard in shards:
+        with open(shard, "rb") as file:
+            (length,) = struct.unpack("<Q", file.read(8))
+            entries = json.loads(file.read(length))
+        entries.pop("__metadata__", None)
+        for name, entry in entries.items():
+            headers[name] = TensorHeader(dtype=entry["dtype"], shape=tuple(entry["shape"]))
+    return headers
+
+
+def _header_differences(*, draft_dir: str, reference_dir: str) -> list[str]:
+    draft, reference = _tensor_headers(draft_dir), _tensor_headers(reference_dir)
+    differences = [f"missing {name}" for name in sorted(reference.keys() - draft.keys())]
+    differences += [f"unexpected {name}" for name in sorted(draft.keys() - reference.keys())]
+    for name in sorted(reference.keys() & draft.keys()):
+        got, wanted = draft[name], reference[name]
+        if got != wanted:
+            differences.append(f"{name} is {got.dtype} {list(got.shape)}, not {wanted.dtype} {list(wanted.shape)}")
+    return differences
+
 
 
 def _config_sha256(model_dir: str) -> str:
@@ -208,6 +250,10 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--dspark-block-size", type=int, help="DSPARK only; draft tokens a block, default production's")
     parser.add_argument(
+        "--dspark-draft-path",
+        help="DSPARK only; serve this draft directory, its tensors like production's, with production's settings",
+    )
+    parser.add_argument(
         "--dspark-gpu-draft-path",
         help="DSPARK only; serve this draft directory with all its experts on the GPU (no draft CPU experts)",
     )
@@ -243,6 +289,20 @@ def main() -> int:
             parser.error("--capture-probe-verifies needs --capture-dir (DSPARK only)")
         if args.capture_probe_verifies < 1:
             parser.error("--capture-probe-verifies must be a positive integer")
+    draft_path = args.dspark_draft_path
+    if draft_path is not None:
+        if args.algorithm == "DFLY":
+            parser.error("--dspark-draft-path is DSPARK only")
+        if args.dspark_gpu_draft_path is not None:
+            parser.error("--dspark-draft-path and --dspark-gpu-draft-path both name the draft; give one")
+        # The server starts in REPO, so a relative path would be compared here and served from somewhere else.
+        draft_path = os.path.abspath(draft_path)
+        try:
+            differences = _header_differences(draft_dir=draft_path, reference_dir=arm_env.DSPARK_DRAFT)
+        except (OSError, ValueError, KeyError, struct.error) as error:
+            parser.error(f"--dspark-draft-path: cannot read the safetensors headers: {error}")
+        if differences:
+            parser.error(f"--dspark-draft-path: not a draft like {arm_env.DSPARK_DRAFT}: {'; '.join(differences)}")
     if args.algorithm == "DFLY":
         recipe = dfly_recipe(
             port=args.port,
@@ -263,6 +323,7 @@ def main() -> int:
             confidence_cut=not args.no_confidence_cut,
             capture_dir=args.capture_dir,
             capture_probe_verifies=args.capture_probe_verifies,
+            draft_path=draft_path,
         )
     return serve(recipe=recipe, run_dir=args.run_dir)
 

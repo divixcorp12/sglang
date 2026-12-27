@@ -1,5 +1,9 @@
 """The DFLY arm is production's recipe with only the drafter swapped, and building it leaves production alone."""
 
+import json
+import math
+import re
+import struct
 import sys
 from pathlib import Path
 
@@ -250,3 +254,105 @@ def test_an_arm_refuses_the_production_port():
         arm.dfly_recipe(port=arm_env.PROD_PORT)
     with pytest.raises(ValueError, match="production"):
         arm.dspark_recipe(port=arm_env.PROD_PORT)
+
+
+TRAINED_HEADERS = {"mtp.0.norm.weight": ("BF16", [16]), "mtp.0.attn.wq.trellis": ("I16", [4, 8])}
+
+
+def _write_draft(path, *shards):
+    path.mkdir()
+    for index, tensors in enumerate(shards):
+        header, offset = {"__metadata__": {"format": "pt"}}, 0
+        for name, (dtype, shape) in tensors.items():
+            size = math.prod(shape) * 2
+            header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
+            offset += size
+        encoded = json.dumps(header).encode()
+        (path / f"model-{index}.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(offset))
+    return str(path)
+
+
+def _serve_with(monkeypatch, tmp_path, *options):
+    served = []
+    monkeypatch.setattr(arm, "serve", lambda *, recipe, run_dir: served.append(recipe) or 0)
+    monkeypatch.setattr(sys, "argv", ["arm.py", *options, "--run-dir", str(tmp_path / "run")])
+    return arm.main, served
+
+
+def _with_draft(recipe, draft_path):
+    argv = list(recipe.argv)
+    argv[argv.index("--speculative-draft-model-path") + 1] = draft_path
+    return arm.Recipe(algorithm=recipe.algorithm, env=recipe.env, argv=tuple(argv))
+
+
+def test_the_dspark_arm_with_another_draft_changes_the_draft_path_alone():
+    for options in ({}, {"capture_dir": "/captures/a"}):
+        recipe = arm.dspark_recipe(draft_path="/drafts/finetuned", **options)
+        assert recipe == _with_draft(arm.dspark_recipe(**options), "/drafts/finetuned")
+    assert recipe != arm.dspark_recipe(capture_dir="/captures/a")
+
+
+def test_a_draft_path_together_with_a_gpu_draft_path_builds_no_recipe():
+    with pytest.raises(ValueError, match="gpu_draft_path"):
+        arm.dspark_recipe(draft_path="/drafts/a", gpu_draft_path="/drafts/b")
+
+
+@pytest.mark.parametrize("capture", ([], ["--capture-dir", "/captures/a"]))
+def test_a_draft_with_equal_headers_in_other_shards_is_served(monkeypatch, tmp_path, capture):
+    monkeypatch.setattr(arm_env, "DSPARK_DRAFT", _write_draft(tmp_path / "production", TRAINED_HEADERS))
+    draft = _write_draft(tmp_path / "draft", *({name: header} for name, header in TRAINED_HEADERS.items()))
+    main, served = _serve_with(monkeypatch, tmp_path, "DSPARK", "--dspark-draft-path", draft, *capture)
+    assert main() == 0
+    production = arm.dspark_recipe(capture_dir=capture[1] if capture else None)
+    assert served == [_with_draft(production, draft)]
+
+
+@pytest.mark.parametrize(
+    "tensors, refused",
+    (
+        ({"mtp.0.norm.weight": ("BF16", [16])}, "missing mtp.0.attn.wq.trellis"),
+        (TRAINED_HEADERS | {"mtp.0.extra": ("BF16", [1])}, "unexpected mtp.0.extra"),
+        (TRAINED_HEADERS | {"mtp.0.norm.weight": ("BF16", [8])}, r"mtp.0.norm.weight is BF16 \[8\]"),
+        (TRAINED_HEADERS | {"mtp.0.norm.weight": ("F16", [16])}, r"mtp.0.norm.weight is F16 \[16\]"),
+    ),
+)
+def test_a_draft_whose_tensors_differ_from_productions_is_refused_by_name(
+    monkeypatch, tmp_path, capsys, tensors, refused
+):
+    monkeypatch.setattr(arm_env, "DSPARK_DRAFT", _write_draft(tmp_path / "production", TRAINED_HEADERS))
+    draft = _write_draft(tmp_path / "draft", tensors)
+    main, served = _serve_with(monkeypatch, tmp_path, "DSPARK", "--dspark-draft-path", draft)
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    assert re.search(refused, capsys.readouterr().err)
+    assert not served
+
+
+def test_a_draft_directory_without_weights_is_refused(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(arm_env, "DSPARK_DRAFT", _write_draft(tmp_path / "production", TRAINED_HEADERS))
+    main, served = _serve_with(monkeypatch, tmp_path, "DSPARK", "--dspark-draft-path", str(tmp_path / "absent"))
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    assert "no safetensors files" in capsys.readouterr().err
+    assert not served
+
+
+@pytest.mark.parametrize(
+    "options, refused",
+    (
+        (["DSPARK", "--dspark-gpu-draft-path", "/drafts/b"], "--dspark-gpu-draft-path"),
+        (["DFLY"], "DSPARK only"),
+    ),
+)
+def test_a_draft_path_the_arm_cannot_take_is_an_argument_error(monkeypatch, tmp_path, capsys, options, refused):
+    draft = _write_draft(tmp_path / "production", TRAINED_HEADERS)
+    monkeypatch.setattr(arm_env, "DSPARK_DRAFT", draft)
+    main, served = _serve_with(monkeypatch, tmp_path, *options, "--dspark-draft-path", draft)
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 2
+    assert refused in capsys.readouterr().err
+    assert not served
+
