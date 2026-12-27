@@ -3,10 +3,12 @@
 The gate weight is [experts, hidden]; every expert and shared matrix is [in, out].
 """
 
+from functools import partial
 from typing import NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from sglang.srt.layers.moe.topk import _RENORMALIZE_SUM_EPSILON
 
@@ -34,22 +36,21 @@ def draft_moe(
     shape: MoeShape,
     experts,
 ) -> torch.Tensor:
-    """x [b, B, h] -> [b, B, h]; `experts.get(stage=, expert=)` returns (gate, down, up)."""
+    """x [b, B, h] -> [b, B, h]; `experts.get(stage=, expert=)` returns (gate, down, up).
+
+    With gradients enabled, backward fetches each expert again and recomputes it, so the graph holds no expert.
+    """
     rows = x.reshape(-1, x.shape[-1])
     route_weights, route_ids = _route(rows=rows, weights=weights, shape=shape)
     routed = torch.zeros_like(rows)
     for expert in torch.unique(route_ids).tolist():
-        gate, down, up = experts.get(stage=stage, expert=expert)
         token, slot = torch.where(route_ids == expert)
-        # Routed experts are frozen, whatever the provider hands out.
-        out = _swiglu(
-            x=rows[token],
-            gate=gate.detach(),
-            down=down.detach(),
-            up=up.detach(),
-            limit=shape.swiglu_limit,
-            scale=route_weights[token, slot].unsqueeze(-1),
-        )
+        contribution = partial(_expert, experts=experts, stage=stage, expert=expert, limit=shape.swiglu_limit)
+        inputs = {"x": rows[token], "scale": route_weights[token, slot].unsqueeze(-1)}
+        if torch.is_grad_enabled():
+            out = checkpoint(contribution, use_reentrant=False, **inputs)
+        else:
+            out = contribution(**inputs)
         routed.index_add_(0, token, out)
     shared = _swiglu(
         x=rows,
@@ -60,6 +61,21 @@ def draft_moe(
         scale=None,
     )
     return (routed + shared).reshape(x.shape)
+
+
+def _expert(
+    *,
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    experts,
+    stage: int,
+    expert: int,
+    limit: Optional[float],
+) -> torch.Tensor:
+    gate, down, up = experts.get(stage=stage, expert=expert)
+    # Routed experts are frozen, whatever the provider hands out.
+    return _swiglu(x=x, gate=gate.detach(), down=down.detach(), up=up.detach(), limit=limit, scale=scale)
+
 
 
 def _route(
