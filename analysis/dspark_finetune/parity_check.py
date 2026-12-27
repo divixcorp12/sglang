@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Union
 
 import numpy as np
 import torch
@@ -97,15 +97,25 @@ def confidence_difference(
 
 
 def expected_acceptance(
-    *, step_logits: torch.Tensor, target_ids: torch.Tensor, target_logits: torch.Tensor, temperature: float
+    *,
+    step_logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    target_logits: torch.Tensor,
+    temperature: Union[float, torch.Tensor],
 ) -> torch.Tensor:
     """Chance [n, B] that the target accepts a token drawn from the drafter, both at the request temperature.
 
-    The sum of min(target, drafter) over the target's recorded ids [n, B, Kt]; top_p and top_k are not applied."""
-    temperature = max(temperature, MIN_TEMPERATURE)
+    The sum of min(target, drafter) over the target's recorded ids [n, B, Kt]; top_p and top_k are not applied.
+    A tensor temperature holds one value per row [n]."""
+    if isinstance(temperature, (int, float)):
+        temperature = max(temperature, MIN_TEMPERATURE)
+    else:
+        # In double before the clamp: float32 would move the floor away from the float's.
+        temperature = temperature.to(step_logits.device, torch.float64).clamp(min=MIN_TEMPERATURE)[:, None, None]
     target = _probs(target_logits.double() / temperature)
     drafter = _probs(step_logits.double() / temperature).gather(-1, target_ids.long())
     return torch.minimum(target, drafter).sum(-1)
+
 
 
 def _figures(values: np.ndarray) -> dict:

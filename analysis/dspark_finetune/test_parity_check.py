@@ -12,6 +12,7 @@ from fake_draft import fake_decode, write_draft_and_target
 from fake_sessions import Verify, write_session
 from offline_drafter import OfflineDrafter
 from parity_check import (
+    MIN_TEMPERATURE,
     argmax_matches,
     confidence_difference,
     evaluate_bars,
@@ -134,6 +135,57 @@ def test_expected_acceptance_is_the_overlap_at_the_request_temperature(temperatu
 
     assert acceptance.shape == (1, 1)
     assert acceptance.item() == pytest.approx(expected)
+
+
+def _acceptance_batch():
+    """Three rows of two draft positions over six ids, the target recording three of them."""
+    generator = torch.Generator().manual_seed(0)
+    step_logits = 3 * torch.randn((3, 2, 6), generator=generator)
+    target_logits = 3 * torch.randn((3, 2, 3), generator=generator)
+    target_ids = torch.tensor([0, 2, 5], dtype=torch.int32).expand(3, 2, 3)
+    return {"step_logits": step_logits, "target_ids": target_ids, "target_logits": target_logits}
+
+
+def _acceptance_of_row(batch, row, temperature):
+    one = {name: tensor[row : row + 1] for name, tensor in batch.items()}
+    return expected_acceptance(**one, temperature=temperature)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_a_temperature_per_row_equals_the_rows_one_by_one(dtype):
+    batch = _acceptance_batch()
+    temperatures = torch.tensor([1.0, 0.25, 2.0], dtype=dtype)
+
+    acceptance = expected_acceptance(**batch, temperature=temperatures)
+
+    rows = [_acceptance_of_row(batch, row, value) for row, value in enumerate([1.0, 0.25, 2.0])]
+    assert torch.equal(acceptance, torch.cat(rows))
+
+
+def test_a_zero_temperature_in_a_row_is_clamped_like_the_float():
+    batch = _acceptance_batch()
+    # float32, where the clamp itself could round away from the float's.
+    temperatures = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32)
+
+    acceptance = expected_acceptance(**batch, temperature=temperatures)
+
+    for row, value in enumerate([0.0, 1.0, 0.0]):
+        assert torch.equal(acceptance[row : row + 1], _acceptance_of_row(batch, row, value))
+    assert torch.isfinite(acceptance).all()
+    assert torch.equal(_acceptance_of_row(batch, 0, 0.0), _acceptance_of_row(batch, 0, MIN_TEMPERATURE))
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7, 1.0])
+def test_a_float_temperature_divides_every_row_by_the_same_number(temperature):
+    batch = _acceptance_batch()
+    clamped = max(temperature, MIN_TEMPERATURE)
+    target = torch.softmax(batch["target_logits"].double() / clamped, dim=-1)
+    drafter = torch.softmax(batch["step_logits"].double() / clamped, dim=-1)
+
+    acceptance = expected_acceptance(**batch, temperature=temperature)
+
+    assert torch.equal(acceptance, torch.minimum(target, drafter.gather(-1, batch["target_ids"].long())).sum(-1))
+
 
 
 def test_the_argmax_rate_is_a_floor():
