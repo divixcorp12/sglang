@@ -25,13 +25,15 @@ Exit 0: the report is written; 2: an input was refused.
 """
 
 import argparse
+import math
 import sys
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 import torch
 from capture_reader import SessionError
-from dense_cache import CacheError, check_out, open_cache
+from command_inputs import check_new_output, device_or_refuse, refusing_os_errors
+from dense_cache import CacheError, open_cache
 from expert_provider import CachedExperts
 from offline_drafter import OfflineDrafter
 from parity_check import expected_acceptance
@@ -106,10 +108,13 @@ def evaluate(
     }
 
 
+@refusing_os_errors()
 def _run(args) -> None:
     sources = (*args.capture_dir, args.cache, *([args.checkpoint] if args.checkpoint else []))
-    check_out(out=args.out, sources=sources)
-    device = torch.device(args.device)
+    check_new_output(out=args.out, sources=sources)
+    device = device_or_refuse(args.device)
+    if not math.isfinite(args.expert_budget_gb * (1 << 30)):
+        raise InputRefused(f"--expert-budget-gb {args.expert_budget_gb} is not a finite number of bytes")
     cache = open_cache(args.cache, check_digests=True)
     # Opened before the start weights are evaluated, so that a refused checkpoint costs no evaluation.
     checkpoint = open_checkpoint(args.checkpoint, cache=cache) if args.checkpoint else None
@@ -147,7 +152,6 @@ def _run(args) -> None:
             "record": checkpoint.record,
             **section(),
         }
-    args.out.parent.mkdir(parents=True, exist_ok=True)
     write_json(path=args.out, value=report)
 
 

@@ -490,6 +490,13 @@ def test_a_device_that_cannot_be_used_is_refused(tmp_path, cache_path, capture, 
     assert not (tmp_path / "run").exists()
 
 
+def test_a_budget_that_is_not_a_finite_number_of_bytes_is_refused(tmp_path, cache_path, capture, capsys):
+    code = _train(tmp_path / "run", cache_path, capture, expert_budget_gb="1e300")
+
+    _refused(capsys, code, "--expert-budget-gb")
+    assert not (tmp_path / "run").exists()
+
+
 @pytest.fixture
 def read_only():
     """Take write permission from a path for the length of the test."""

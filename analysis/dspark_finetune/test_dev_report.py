@@ -1,8 +1,10 @@
 """The dev report: expected acceptance and tokens per verify on dev sessions, and its command."""
 
 import json
+import os
 from types import SimpleNamespace
 
+import dev_report
 import drafter_attention
 import numpy as np
 import pytest
@@ -328,3 +330,73 @@ def test_an_expert_budget_below_one_expert_is_refused(tmp_path, cache_path, capt
 
     _refused(capsys, code, "budget")
     assert not out.exists()
+
+
+@pytest.fixture
+def read_only():
+    """Take write permission from a path for the length of the test."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes to read-only paths")
+    changed = []
+
+    def take(path):
+        changed.append((path, path.stat().st_mode))
+        path.chmod(path.stat().st_mode & ~0o222)
+
+    yield take
+    for path, mode in changed:
+        path.chmod(mode)
+
+
+def _never(*args, **kwargs):
+    raise AssertionError("refused only after the capture was read")
+
+
+@pytest.mark.parametrize("parent", ["file", "read-only", "symlink loop"])
+def test_an_output_that_cannot_be_written_is_refused_before_the_capture_is_read(
+    tmp_path, cache_path, capture, capsys, monkeypatch, read_only, parent
+):
+    monkeypatch.setattr(dev_report, "read_training_data", _never)
+    path = tmp_path / "parent"
+    if parent == "file":
+        path.write_text("mine")
+    elif parent == "read-only":
+        path.mkdir()
+        read_only(path)
+    else:
+        path.symlink_to(path)
+
+    code, _ = _report(path, cache_path, capture)
+
+    _refused(capsys, code, str(path))
+
+
+@pytest.mark.parametrize("device", ["no-such-device", "cuda:99", "meta"])
+def test_a_device_that_cannot_be_used_is_refused(tmp_path, cache_path, capture, capsys, monkeypatch, device):
+    monkeypatch.setattr(dev_report, "read_training_data", _never)
+
+    code, out = _report(tmp_path, cache_path, capture, extra=("--device", device))
+
+    _refused(capsys, code, f"--device {device}")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("budget", ["nan", "inf", "1e300"])
+def test_a_budget_that_is_not_a_finite_number_of_bytes_is_refused(tmp_path, cache_path, capture, capsys, budget):
+    code, out = _report(tmp_path, cache_path, capture, extra=("--expert-budget-gb", budget))
+
+    _refused(capsys, code, "--expert-budget-gb")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("option", ["--cache", "--checkpoint"])
+def test_an_input_that_is_a_file_is_refused(tmp_path, cache_path, capture, capsys, option):
+    path = tmp_path / "file"
+    path.write_text("not a directory")
+
+    # The later occurrence of an option wins.
+    code, out = _report(tmp_path, cache_path, capture, extra=(option, str(path)))
+
+    _refused(capsys, code, str(path))
+    assert not out.exists()
+

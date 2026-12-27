@@ -46,7 +46,6 @@ Exit 0: the run reached --steps; 1: a loss or gradient norm was not finite, and 
 """
 
 import argparse
-import contextlib
 import json
 import math
 import os
@@ -59,6 +58,7 @@ from typing import Callable, Optional
 
 import torch
 from capture_reader import SessionError
+from command_inputs import device_or_refuse, refusing_os_errors
 from dense_cache import CacheError, check_outside, open_cache
 from dev_report import DEFAULT_EXPERT_BUDGET_GB, evaluate
 from expert_provider import CachedExperts
@@ -148,30 +148,11 @@ class _Interval:
         return {"loss": means, "anchors_per_second": len(self.terms) * batch_size / self.seconds}
 
 
-@contextlib.contextmanager
-def _refusing_os_errors():
-    """Refuse an input or a run directory that the file system will not serve."""
-    try:
-        yield
-    except OSError as error:
-        raise InputRefused(str(error)) from error
-
-
-def _device(name: str) -> torch.device:
-    try:
-        device = torch.device(name)
-        # A name can parse with no usable device behind it.
-        torch.zeros(1, device=device).item()
-    except (RuntimeError, AssertionError) as error:
-        raise InputRefused(f"--device {name}: {error}") from error
-    return device
-
-
 def _experts(*, cache, device: torch.device, budget_gb: float) -> CachedExperts:
     try:
         return CachedExperts(cache=cache, device=device, budget_bytes=int(budget_gb * (1 << 30)))
-    except ValueError as error:
-        raise InputRefused(str(error)) from error
+    except (ValueError, OverflowError) as error:  # OverflowError: the budget in bytes is not finite
+        raise InputRefused(f"--expert-budget-gb {budget_gb}: {error}") from error
 
 
 def _check_run_dir(*, out: Path, sources: tuple) -> Optional[dict]:
@@ -235,9 +216,9 @@ def _resume(*, run_dir: Path, cache, loop: TrainingLoop) -> Optional[int]:
 
 def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     """Run to --steps and return None, or return the step of the checkpoint written when should_stop says so."""
-    with _refusing_os_errors():
+    with refusing_os_errors():
         recorded = _check_run_dir(out=args.out, sources=(*args.capture_dir, args.cache))
-        device = _device(args.device)
+        device = device_or_refuse(args.device)
         cache = open_cache(args.cache, check_digests=True)
         data = read_training_data(capture_dirs=args.capture_dir, cache=cache, require="fit")
     experts = _experts(cache=cache, device=device, budget_gb=args.expert_budget_gb)
@@ -247,7 +228,7 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     )
     loop = TrainingLoop(drafter=drafter, groups=args.train, settings=settings)
     record = _record(args=args, settings=settings, cache=cache, data=data, device=device)
-    with _refusing_os_errors():
+    with refusing_os_errors():
         if recorded is None:
             _create_run_dir(out=args.out, record=record)
         else:
@@ -300,7 +281,7 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     def due(step: int, every: int) -> bool:
         return step % every == 0 or step == settings.steps
 
-    with _refusing_os_errors():
+    with refusing_os_errors():
         if done < settings.steps:
             _check_writable(run_dir=args.out)
         written = metrics.resume(step=done)

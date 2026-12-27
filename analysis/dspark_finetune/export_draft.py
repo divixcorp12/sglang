@@ -18,6 +18,7 @@ Exit 0: --out is written and verified; 1: verification failed; 2: an input was r
 """
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -25,7 +26,8 @@ from pathlib import Path
 import torch
 from calibration import CALIBRATION_SEED, CalibrationError, calibration_indices, collect_hessians
 from capture_reader import SessionError
-from dense_cache import CacheError, check_out, check_source_draft, open_cache
+from command_inputs import check_new_output, device_or_refuse, refusing_os_errors
+from dense_cache import CacheError, check_source_draft, open_cache
 from dev_report import DEFAULT_EXPERT_BUDGET_GB
 from draft_files import (
     REPORT_FILE,
@@ -54,8 +56,8 @@ def _partial(out: Path) -> Path:
 
 def _check_paths(*, out: Path, draft_dir, cache_path, checkpoint_path, capture_dirs) -> None:
     sources = tuple(Path(source) for source in (draft_dir, cache_path, checkpoint_path, *capture_dirs))
-    check_out(out=out, sources=sources)
-    check_out(out=_partial(out), sources=sources)
+    check_new_output(out=out, sources=sources)
+    check_new_output(out=_partial(out), sources=sources)
 
 
 def _exl3_names(*, cache, checkpoint) -> list[str]:
@@ -104,6 +106,7 @@ def _calibrate(*, cache, checkpoint, capture_dirs, names, device, calibration_an
     return hessians, sample
 
 
+@refusing_os_errors()
 def export_draft(
     *,
     draft_dir,
@@ -185,6 +188,7 @@ def export_draft(
     return out
 
 
+@refusing_os_errors()
 def _run(args) -> None:
     # Everything up to export_draft reads only headers and the checkpoint.
     _check_paths(
@@ -194,13 +198,15 @@ def _run(args) -> None:
         checkpoint_path=args.checkpoint,
         capture_dirs=args.capture_dir,
     )
+    device = device_or_refuse(args.device)
+    if not math.isfinite(args.expert_budget_gb * (1 << 30)):
+        raise ExportError(f"--expert-budget-gb {args.expert_budget_gb} is not a finite number of bytes")
     cache = open_cache(args.cache)
     checkpoint = open_checkpoint(args.checkpoint, cache=cache)
     exl3_names = _exl3_names(cache=cache, checkpoint=checkpoint)
     if not exl3_names and args.exllamav3_dir is not None:
         raise ExportError("--exllamav3-dir is given, but the checkpoint's groups hold no EXL3 matrix")
 
-    device = torch.device(args.device)
     quantizers = {}
     if exl3_names:
         if args.exllamav3_dir is None:
@@ -208,7 +214,10 @@ def _run(args) -> None:
         if not args.exllamav3_dir.is_dir():
             raise ExportError(f"--exllamav3-dir {args.exllamav3_dir} is not a directory")
         rates = _source_bit_rates(draft_dir=args.draft_dir, cache=cache, names=exl3_names)
-        quantizers = load_quantizers(exllamav3_dir=args.exllamav3_dir, bits=set(rates.values()), device=device)
+        try:
+            quantizers = load_quantizers(exllamav3_dir=args.exllamav3_dir, bits=set(rates.values()), device=device)
+        except ImportError as error:
+            raise ExportError(f"--exllamav3-dir {args.exllamav3_dir} is not a usable checkout: {error}") from error
     export_draft(
         draft_dir=args.draft_dir,
         cache_path=args.cache,

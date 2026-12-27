@@ -1,6 +1,7 @@
 """The export command: a new draft directory from a source draft and a checkpoint, verified, with its report."""
 
 import json
+import os
 import shutil
 
 import export_draft as export_module
@@ -245,6 +246,92 @@ def test_a_checkpoint_of_another_cache_is_refused(tmp_path, root, capsys):
     _refused(capsys, _main(root, checkpoint, tmp_path / "out"), "cache_sha256")
 
     assert _nothing_written(tmp_path)
+
+
+@pytest.fixture
+def read_only():
+    """Take write permission from a path for the length of the test."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes to read-only paths")
+    changed = []
+
+    def take(path):
+        changed.append((path, path.stat().st_mode))
+        path.chmod(path.stat().st_mode & ~0o222)
+
+    yield take
+    for path, mode in changed:
+        path.chmod(mode)
+
+
+@pytest.mark.parametrize("parent", ["file", "read-only", "symlink loop"])
+def test_an_output_that_cannot_be_written_is_refused_before_the_capture_is_read(
+    tmp_path, root, capsys, monkeypatch, read_only, parent
+):
+    checkpoint = _checkpoint(tmp_path / "run", root, groups=["main_proj"])
+    monkeypatch.setattr(export_module, "load_quantizers", lambda **kwargs: QUANTIZERS)
+    monkeypatch.setattr(export_module, "read_training_data", _never)
+    path = tmp_path / "parent"
+    if parent == "file":
+        path.write_text("mine")
+    elif parent == "read-only":
+        path.mkdir()
+        read_only(path)
+    else:
+        path.symlink_to(path)
+
+    code = _main(root, checkpoint, path / "out", "--exllamav3-dir", str(tmp_path))
+
+    _refused(capsys, code, str(path))
+
+
+@pytest.mark.parametrize("device", ["no-such-device", "cuda:99", "meta"])
+def test_a_device_that_cannot_be_used_is_refused(tmp_path, root, capsys, monkeypatch, device):
+    checkpoint = _checkpoint(tmp_path / "run", root, groups=["plain"])
+    monkeypatch.setattr(export_module, "open_cache", _never)
+
+    code = _main(root, checkpoint, tmp_path / "out", "--device", device)
+
+    _refused(capsys, code, f"--device {device}")
+    assert _nothing_written(tmp_path)
+
+
+@pytest.mark.parametrize("budget", ["nan", "inf", "1e300"])
+def test_a_budget_that_is_not_a_finite_number_of_bytes_is_refused(tmp_path, root, capsys, budget):
+    checkpoint = _checkpoint(tmp_path / "run", root, groups=["plain"])
+
+    code = _main(root, checkpoint, tmp_path / "out", "--expert-budget-gb", budget)
+
+    _refused(capsys, code, "--expert-budget-gb")
+    assert _nothing_written(tmp_path)
+
+
+@pytest.mark.parametrize("option", ["--cache", "--checkpoint"])
+def test_an_input_that_is_a_file_is_refused(tmp_path, root, capsys, option):
+    checkpoint = _checkpoint(tmp_path / "run", root, groups=["plain"])
+    path = tmp_path / "file"
+    path.write_text("not a directory")
+
+    # The later occurrence of an option wins.
+    code = _main(root, checkpoint, tmp_path / "out", option, str(path))
+
+    _refused(capsys, code, str(path))
+    assert _nothing_written(tmp_path)
+
+
+def test_an_exllamav3_directory_that_cannot_be_imported_is_refused(tmp_path, root, capsys, monkeypatch):
+    checkpoint = _checkpoint(tmp_path / "run", root, groups=["main_proj"])
+
+    def load(**kwargs):
+        raise ImportError("No module named 'exllamav3'")
+
+    monkeypatch.setattr(export_module, "load_quantizers", load)
+
+    code = _main(root, checkpoint, tmp_path / "out", "--exllamav3-dir", str(tmp_path))
+
+    _refused(capsys, code, "No module named 'exllamav3'")
+    assert _nothing_written(tmp_path)
+
 
 
 @pytest.mark.parametrize("groups, extra", [(["main_proj"], False), (["plain"], True)])
