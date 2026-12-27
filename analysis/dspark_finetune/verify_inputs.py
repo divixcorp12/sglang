@@ -61,22 +61,30 @@ def has_confidence(session) -> bool:
     return session.meta["schema_version"] == 2 and session.meta["sts_temperatures"] is not None
 
 
+def context_rows(*, features, positions, anchors, window) -> tuple:
+    """Rows [n, window, values], their positions and validity for the stored rows of [anchor - window, anchor - 1]."""
+    batch = len(anchors)
+    # The rows are BF16 bit patterns, so they stay integers until torch views them.
+    rows = np.zeros((batch, window, features.shape[1]), dtype=np.uint16)
+    row_positions = np.zeros((batch, window), dtype=np.int64)
+    valid = np.zeros((batch, window), dtype=bool)
+    for row, anchor in enumerate(anchors.tolist()):
+        start, stop = np.searchsorted(positions, [anchor - window, anchor])
+        length = stop - start
+        rows[row, :length] = features[start:stop]
+        row_positions[row, :length] = positions[start:stop]
+        valid[row, :length] = True
+    return rows, row_positions, valid
+
+
 def batch_inputs(*, session, verifies, device) -> dict:
     """OfflineDrafter.forward's arguments; short contexts are padded at the end and masked."""
     meta = session.meta
-    window = meta["window"]
     batch = len(verifies)
-    # The rows are BF16 bit patterns, so they stay integers until torch views them.
-    features = np.zeros((batch, window, session.features.shape[1]), dtype=np.uint16)
-    positions = np.zeros((batch, window), dtype=np.int64)
-    valid = np.zeros((batch, window), dtype=bool)
     anchors = session.verify_anchor_positions[verifies].astype(np.int64)
-    for row, anchor in enumerate(anchors.tolist()):
-        start, stop = np.searchsorted(session.positions, [anchor - window, anchor])
-        length = stop - start
-        features[row, :length] = session.features[start:stop]
-        positions[row, :length] = session.positions[start:stop]
-        valid[row, :length] = True
+    features, positions, valid = context_rows(
+        features=session.features, positions=session.positions, anchors=anchors, window=meta["window"]
+    )
 
     # Without recorded temperatures the confidence is not compared; ones keep the forward defined.
     temperatures = meta["sts_temperatures"] if has_confidence(session) else [1.0] * meta["block_size"]
@@ -90,3 +98,4 @@ def batch_inputs(*, session, verifies, device) -> dict:
         "sts_temperatures": torch.tensor(temperatures, dtype=torch.float32).repeat(batch, 1),
     }
     return {name: tensor.to(device) for name, tensor in inputs.items()}
+
