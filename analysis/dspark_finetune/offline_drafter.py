@@ -21,6 +21,8 @@ from sglang.srt.models.deepseek_v4_dspark import fit_fp16_rows
 class DrafterOutput(NamedTuple):
     step_logits: torch.Tensor
     confidence: torch.Tensor
+    # The confidence head's output before the STS temperatures and the sigmoid.
+    raw_confidence: torch.Tensor
 
 
 class OfflineDrafter(nn.Module):
@@ -95,11 +97,16 @@ class OfflineDrafter(nn.Module):
         anchor_positions: torch.Tensor,
         proposed_tokens: torch.Tensor,
         sts_temperatures: torch.Tensor,
+        fp8_key_store: Optional[bool] = None,
     ) -> DrafterOutput:
         """Corrected step logits [b, B, vocab] and confidence [b, B] of b verifies, teacher-forced on proposed_tokens.
 
         features are BF16 [b, W, values]; only valid rows at positions [anchor - window, anchor - 1] are attended.
+        fp8_key_store overrides the constructor's setting for this call.
         """
+        attention_shape = self._attention_shape
+        if fp8_key_store is not None:
+            attention_shape = attention_shape._replace(fp8_key_store=fp8_key_store)
         age = anchor_positions[:, None] - feature_positions
         context_valid = feature_valid & (age >= 1) & (age <= self.model.window)
         block_offsets = torch.arange(self.model.block_size, device=anchor_positions.device)
@@ -109,12 +116,15 @@ class OfflineDrafter(nn.Module):
             context=self._project_features(features=features, valid=context_valid),
             context_positions=feature_positions,
             context_valid=context_valid,
+            attention_shape=attention_shape,
         )
         prev_tokens = torch.cat([anchor_tokens[:, None], proposed_tokens[:, :-1]], dim=1)
         prev_emb = F.embedding(prev_tokens, self.get_parameter("markov_head.markov_w1.weight"))
+        raw_confidence = self._raw_confidence(x=x, prev_emb=prev_emb)
         return DrafterOutput(
             step_logits=self._step_logits(x=x, prev_emb=prev_emb),
-            confidence=self._confidence(x=x, prev_emb=prev_emb, sts_temperatures=sts_temperatures),
+            confidence=torch.sigmoid(raw_confidence / sts_temperatures.float()),
+            raw_confidence=raw_confidence,
         )
 
     def _project_features(self, *, features: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -138,6 +148,7 @@ class OfflineDrafter(nn.Module):
         context: torch.Tensor,
         context_positions: torch.Tensor,
         context_valid: torch.Tensor,
+        attention_shape: AttentionShape,
     ) -> torch.Tensor:
         """The stages' sublayers in order, then the last pre's mix of the streams: [b, B, h]."""
         pre: Optional[torch.Tensor] = None
@@ -150,7 +161,7 @@ class OfflineDrafter(nn.Module):
                 context_positions=context_positions,
                 context_valid=context_valid,
                 weights=self._attention_weights(prefix),
-                shape=self._attention_shape,
+                shape=attention_shape,
                 freqs_cis=self.get_buffer("_freqs_cis"),
             )
             moe = partial(
@@ -209,10 +220,9 @@ class OfflineDrafter(nn.Module):
         base = normed @ self._in_out(name="lm_head", value=self.get_buffer("lm_head"))
         return base + prev_emb @ self._matrix("markov_head.markov_w2.weight")
 
-    def _confidence(self, *, x: torch.Tensor, prev_emb: torch.Tensor, sts_temperatures: torch.Tensor) -> torch.Tensor:
+    def _raw_confidence(self, *, x: torch.Tensor, prev_emb: torch.Tensor) -> torch.Tensor:
         inputs = torch.cat([x, prev_emb], dim=-1) if self.model.confidence_with_markov else x
-        raw = F.linear(inputs, self.get_parameter("confidence_head.proj.weight")).squeeze(-1)
-        return torch.sigmoid(raw / sts_temperatures.float())
+        return F.linear(inputs, self.get_parameter("confidence_head.proj.weight")).squeeze(-1)
 
     def _rms_norm(self, *, x: torch.Tensor, name: str) -> torch.Tensor:
         return F.rms_norm(x, (self.model.hidden_size,), self.get_parameter(name), self.model.rms_norm_eps)

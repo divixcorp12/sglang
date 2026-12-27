@@ -273,3 +273,51 @@ def test_one_backward_pass_reaches_exactly_the_trainable_set(cache):
     assert all(value.grad is None for value in drafter.fixed_tensors().values())
     assert routed and all(value.grad is None for value in routed)
 
+
+def test_raw_confidence_is_the_head_output_before_temperature_and_sigmoid(cache):
+    inputs = _verifies(cache.model)
+    output = _runnable(cache)(**inputs)
+
+    assert output.raw_confidence.shape == output.confidence.shape
+    assert torch.equal(torch.sigmoid(output.raw_confidence / inputs["sts_temperatures"]), output.confidence)
+
+
+@pytest.fixture(scope="module")
+def stored_cache(tmp_path_factory):
+    # 64 values of each key lie outside RoPE: one tile of the served store.
+    return _build(tmp_path_factory.mktemp("stored_drafter"), head_dim=80, qk_rope_head_dim=16)
+
+
+@pytest.mark.parametrize("built", [True, False])
+def test_the_key_store_can_be_chosen_per_call(stored_cache, built):
+    cache = stored_cache
+    inputs = _verifies(cache.model)
+
+    def drafter(fp8_key_store):
+        return OfflineDrafter(
+            cache=cache, experts=_experts(cache), device=torch.device("cpu"), fp8_key_store=fp8_key_store
+        )
+
+    one, other = drafter(built), drafter(not built)
+    own = one(**inputs)
+    overridden = one(**inputs, fp8_key_store=not built)
+
+    assert not torch.equal(own.step_logits, overridden.step_logits)
+    _assert_same(overridden, other(**inputs))
+    # The override lasts one call.
+    _assert_same(one(**inputs), own)
+    _assert_same(one(**inputs, fp8_key_store=None), own)
+
+
+def test_a_call_with_the_store_off_reaches_every_trainable_tensor(stored_cache):
+    cache = stored_cache
+    drafter = OfflineDrafter(cache=cache, experts=_experts(cache), device=torch.device("cpu"), fp8_key_store=True)
+    output = drafter(**_verifies(cache.model, count=4), fp8_key_store=False)
+    generator = torch.Generator().manual_seed(1)
+    weighted = output.step_logits * torch.randn(output.step_logits.shape, generator=generator)
+    (weighted.sum() + output.raw_confidence.sum()).backward()
+
+    for name, value in drafter.trainable_tensors().items():
+        assert value.grad is not None and value.grad.abs().sum() > 0, name
+
+
