@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, NamedTuple, Optional, Tuple
 
 import msgspec
 import torch
@@ -1232,6 +1233,183 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if mapped_rest.endswith(".scale"):
             mapped_rest = mapped_rest.removesuffix(".scale") + ".weight_scale_inv"
         return f"stages.{stage_id}.{mapped_rest}"
+
+
+# Checkpoint names the EXL3 loader passes over, each with its reason. `{last}` is the last draft stage, and an entry
+# marked True applies only when no confidence head is built.
+_DSPARK_EXL3_PASSED_OVER: tuple[tuple[str, str, bool], ...] = (
+    (r"mtp\.\d+\.ffn\.gate\.bias_vl", "vision router bias, used by nothing", False),
+    (r"(embed|embed_tokens|head|lm_head)\..*", "shared with the target", False),
+    (r".*rotary_emb\.inv_freq.*", "computed, not loaded", False),
+    (r"mtp\.{last}\.confidence_head\..*", "no confidence head is built", True),
+)
+
+# Model parameters the draft directory never supplies, each with its reason.
+_DSPARK_EXL3_NEVER_SUPPLIED: tuple[tuple[str, str], ...] = (
+    (r"embed_tokens\..*", "the target's input embedding, attached to the draft"),
+    (r"lm_head\..*", "the target's output head, attached to the draft"),
+)
+
+# Model-side name parts and what the checkpoint calls them: `_remap_dspark_weight_name` read backwards.
+_DSPARK_CHECKPOINT_RENAMES: tuple[tuple[str, str], ...] = (
+    ("self_attn.", "attn."),
+    ("mlp.", "ffn."),
+    ("input_layernorm.", "attn_norm."),
+    ("post_attention_layernorm.", "ffn_norm."),
+    (".gate_proj.", ".w1."),
+    (".down_proj.", ".w2."),
+    (".up_proj.", ".w3."),
+    (".topk.tid2eid", ".gate.tid2eid"),
+    (".gate.e_score_correction_bias", ".gate.bias"),
+    (".weight_scale_inv", ".scale"),
+)
+
+
+class _DSparkExl3Entry(NamedTuple):
+    """One tensor an EXL3 draft directory must supply."""
+
+    name: str
+    param_name: str
+    shard_id: int | str | None  # what the parameter's loader takes
+    expert_id: int | None  # likewise
+    # None in place of the tuple: the parameter has no shape to compare with. None inside it (the trellis depth):
+    # any positive multiple of 16. (): a single value.
+    shape: tuple[int | None, ...] | None
+
+
+def _dspark_checkpoint_name(model: nn.Module, name: str) -> str:
+    """The checkpoint name `_remap_dspark_weight_name` turns into `name`."""
+    for loaded, stored in (
+        ("markov_head.markov_w1.", "markov_head.embed."),
+        ("markov_head.markov_w2.", "markov_head.head."),
+        ("confidence_head.", "confidence_head."),
+    ):
+        if name.startswith(loaded):
+            return f"mtp.{model.num_stages - 1}.{stored}{name[len(loaded):]}"
+    if not name.startswith("stages."):
+        raise ValueError(f"DSpark V4 draft: no checkpoint name maps to {name!r}")
+    _, stage_id, rest = name.split(".", 2)
+    for loaded, stored in _DSPARK_CHECKPOINT_RENAMES:
+        rest = rest.replace(loaded, stored, 1)
+    return f"mtp.{stage_id}.{rest}"
+
+
+def _dspark_exl3_passes_over(model: nn.Module, name: str) -> bool:
+    for pattern, _reason, headless_only in _DSPARK_EXL3_PASSED_OVER:
+        if headless_only:
+            if model.confidence_head is not None:
+                continue
+            pattern = pattern.replace("{last}", str(model.num_stages - 1))
+        if re.fullmatch(pattern, name):
+            return True
+    return False
+
+
+def _dspark_exl3_shape(
+    suffix: str, in_features: int, out_features: int
+) -> tuple[int | None, ...]:
+    return {
+        "suh": (in_features,),
+        "svh": (out_features,),
+        "trellis": (in_features // 16, out_features // 16, None),
+        "mul1": (),
+    }[suffix]
+
+
+def _dspark_exl3_expected_entries(model: nn.Module) -> dict[str, _DSparkExl3Entry]:
+    """`{checkpoint name: entry}` for every tensor the built draft takes from its EXL3 directory."""
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+    from sglang.srt.models.deepseek_v4_exl3_weights import EXL3_SUFFIXES
+
+    entries: dict[str, _DSparkExl3Entry] = {}
+
+    def source_name(loaded_name: str) -> str:
+        name = _dspark_checkpoint_name(model, loaded_name)
+        mapped = DeepseekV4ForCausalLMDSpark._remap_dspark_weight_name(model, name)
+        if mapped != loaded_name:
+            raise ValueError(
+                f"DSpark V4 draft: {name!r} maps to {mapped!r}, not to {loaded_name!r}"
+            )
+        return name
+
+    def add(name, param_name, shape, *, shard_id=None, expert_id=None):
+        entries[name] = _DSparkExl3Entry(name, param_name, shard_id, expert_id, shape)
+
+    for param_name, param in model.named_parameters():
+        if any(
+            re.fullmatch(pattern, param_name)
+            for pattern, _reason in _DSPARK_EXL3_NEVER_SUPPLIED
+        ):
+            continue
+        prefix, _, leaf = param_name.rpartition(".")
+        shape = tuple(param.shape) if hasattr(param, "shape") else None
+
+        if ".experts.w13_" in param_name or ".experts.w2_" in param_name:
+            num_routed = _dspark_stage_config(model.config).n_routed_experts
+            suffix = leaf.partition("_")[2]
+            layer = model.get_submodule(prefix) if suffix in EXL3_SUFFIXES else None
+            for stacked, weight_name, expert_id, shard_id in (
+                FusedMoE.make_expert_params_mapping(
+                    ckpt_gate_proj_name="gate_proj",
+                    ckpt_down_proj_name="down_proj",
+                    ckpt_up_proj_name="up_proj",
+                    num_experts=num_routed + model.num_fused_shared_experts,
+                )
+            ):
+                if stacked not in param_name:
+                    continue
+                if expert_id >= num_routed:
+                    proj = weight_name.split(".")[2]
+                    loaded_name = param_name.replace(stacked, f"shared_experts.{proj}.")
+                    # The id load_weights hands the fused slot.
+                    expert_id = model.config.n_routed_experts
+                else:
+                    loaded_name = param_name.replace(stacked, weight_name)
+                expected = None
+                if layer is not None:
+                    sizes = (layer.exl3_hidden, layer.exl3_inter)
+                    if shard_id == "w2":
+                        sizes = sizes[::-1]
+                    expected = _dspark_exl3_shape(suffix, *sizes)
+                add(
+                    source_name(loaded_name),
+                    param_name,
+                    expected,
+                    shard_id=shard_id,
+                    expert_id=expert_id,
+                )
+            continue
+
+        if param_name.endswith(".self_attn.wo_a.weight"):
+            # Stored as o_groups EXL3 slices, which adapt_exl3_weights decodes and concatenates.
+            base = source_name(param_name).removesuffix(".weight")
+            num_groups = model.config.o_groups
+            for group in range(num_groups):
+                for suffix in EXL3_SUFFIXES:
+                    expected = None
+                    if shape is not None:
+                        expected = _dspark_exl3_shape(
+                            suffix, shape[1], shape[0] // num_groups
+                        )
+                    add(f"{base}.slice.{group}.{suffix}", param_name, expected)
+            continue
+
+        stacked_parts = [
+            (param_name.replace(stacked, weight_name), shard_id)
+            for stacked, weight_name, shard_id in DEEPSEEK_V4_STACKED_PARAMS_MAPPING
+            if f".{stacked}." in param_name
+        ]
+        if leaf in EXL3_SUFFIXES:
+            layer = model.get_submodule(prefix)
+            shape = _dspark_exl3_shape(leaf, layer.exl3_in, layer.exl3_out_part)
+        elif param_name == "markov_head.markov_w1.weight" and shape is not None:
+            embedding = model.markov_head.markov_w1
+            shape = (embedding.num_embeddings, embedding.embedding_dim)
+        for loaded_name, shard_id in stacked_parts or [(param_name, None)]:
+            add(source_name(loaded_name), param_name, shape, shard_id=shard_id)
+
+    return entries
+
 
 
 EntryClass = [DeepseekV4ForCausalLMDSpark]
