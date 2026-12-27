@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+import shutil
+import signal
 
 import dev_report
 import pytest
@@ -242,13 +244,194 @@ def _refused(capsys, code, match):
     assert error.startswith("refused: ") and match in error
 
 
-def test_an_existing_run_directory_is_refused_and_kept(tmp_path, cache_path, capture, capsys):
+@pytest.mark.parametrize("run_file", [None, "not json"])
+def test_an_existing_directory_without_a_run_record_is_refused_and_kept(
+    tmp_path, cache_path, capture, capsys, run_file
+):
     (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "notes").write_text("mine")
+    if run_file is not None:
+        (tmp_path / "run" / "run.json").write_text(run_file)
+    before = _files(tmp_path / "run")
 
     code = _train(tmp_path / "run", cache_path, capture)
 
     _refused(capsys, code, "already exists")
-    assert list((tmp_path / "run").iterdir()) == []
+    assert _files(tmp_path / "run") == before
+    assert not (tmp_path / "run" / "checkpoints").exists()
+
+
+# 14 fit anchors in batches of 4: the batch of the fourth step spans the first two epochs.
+LONG = {"steps": 6, "checkpoint_every": 5}
+
+
+@pytest.fixture(scope="module")
+def uninterrupted(tmp_path_factory, cache_path, capture):
+    run = tmp_path_factory.mktemp("runs") / "uninterrupted"
+    assert _train(run, cache_path, capture, **LONG) == 0
+    return run
+
+
+def _assert_same_checkpoint(first, second, step):
+    directory = f"checkpoints/step-{step:08d}"
+    for name in ("weights.safetensors", "optimizer.safetensors"):
+        expected, found = load_file(first / directory / name), load_file(second / directory / name)
+        assert sorted(found) == sorted(expected) and expected
+        for key, value in expected.items():
+            assert torch.equal(value.reshape(-1).view(torch.uint8), found[key].reshape(-1).view(torch.uint8)), key
+    header = f"{directory}/checkpoint.json"
+    assert json.loads((second / header).read_text()) == json.loads((first / header).read_text())
+
+
+def _line_keys(run):
+    return [(line["kind"], line.get("step")) for line in _metrics(run)]
+
+
+def _reports(run):
+    return {line["step"]: line["report"] for line in _of_kind(run, "dev")}
+
+
+def _assert_resumes_to(run, uninterrupted, cache_path, capture):
+    assert _train(run, cache_path, capture, **LONG) == 0
+
+    _assert_same_checkpoint(uninterrupted, run, 6)
+    assert _reports(run) == _reports(uninterrupted)
+    keys = _line_keys(run)
+    assert len(keys) == len(set(keys))
+    assert [step for kind, step in keys if kind == "dev"] == [0, 2, 4, 6]
+
+
+def test_a_run_interrupted_by_sigint_resumes_to_the_same_weights(
+    tmp_path, uninterrupted, cache_path, capture, monkeypatch
+):
+    run = tmp_path / "run"
+    handler = signal.getsignal(signal.SIGINT)
+    original = training_loop.TrainingLoop.run_step
+
+    def interrupted(self, *, batch, step):
+        terms = original(self, batch=batch, step=step)
+        if step == 2:
+            signal.raise_signal(signal.SIGINT)
+        return terms
+
+    with monkeypatch.context() as patch:
+        patch.setattr(training_loop.TrainingLoop, "run_step", interrupted)
+        assert _train(run, cache_path, capture, **LONG) == 130
+
+    assert signal.getsignal(signal.SIGINT) is handler
+    assert _checkpoints(run) == ["step-00000003"]
+    _assert_resumes_to(run, uninterrupted, cache_path, capture)
+    assert _checkpoints(run) == ["step-00000003", "step-00000005", "step-00000006"]
+
+
+# Each dev evaluation is 3 batches of one anchor, so batches 1 and 4 open the reports of steps 0 and 2.
+@pytest.mark.parametrize("batch_number, step", [(1, 0), (4, 2)])
+def test_sigint_abandons_a_dev_evaluation_and_the_resume_makes_it(
+    tmp_path, uninterrupted, cache_path, capture, monkeypatch, batch_number, step
+):
+    run = tmp_path / "run"
+    original = dev_report.build_batch
+    batches = []
+
+    def interrupted(**kwargs):
+        batches.append(None)
+        if len(batches) == batch_number:
+            signal.raise_signal(signal.SIGINT)
+        return original(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dev_report, "BATCH_ANCHORS", 1)
+        patch.setattr(dev_report, "build_batch", interrupted)
+        assert _train(run, cache_path, capture, **LONG) == 130
+
+    assert len(batches) == batch_number
+    assert _checkpoints(run) == [f"step-{step:08d}"]
+    assert step not in _reports(run)
+    _assert_resumes_to(run, uninterrupted, cache_path, capture)
+
+
+def _copy_run(finished, tmp_path, *, without_checkpoints=()):
+    run = tmp_path / "run"
+    shutil.copytree(finished[0], run)
+    for step in without_checkpoints:
+        shutil.rmtree(run / "checkpoints" / f"step-{step:08d}")
+    return run
+
+
+def _drop_dev_line(run, step):
+    kept = [line for line in _metrics(run) if not (line["kind"] == "dev" and line["step"] == step)]
+    (run / "metrics.jsonl").write_text("".join(json.dumps(line) + "\n" for line in kept))
+
+
+def test_a_resume_trims_the_metrics_and_makes_the_missing_dev_report(finished, tmp_path, cache_path, capture):
+    run = _copy_run(finished, tmp_path, without_checkpoints=[3])
+    _drop_dev_line(run, 2)
+    with open(run / "metrics.jsonl", "a") as file:
+        file.write('{"kind": "train", "st')
+
+    assert _train(run, cache_path, capture) == 0
+
+    assert _line_keys(run) == _line_keys(finished[0])
+    assert _reports(run) == _reports(finished[0])
+    _assert_same_checkpoint(finished[0], run, 3)
+
+
+def test_a_run_without_a_checkpoint_starts_at_step_0(finished, tmp_path, cache_path, capture):
+    run = _copy_run(finished, tmp_path, without_checkpoints=[2, 3])
+
+    assert _train(run, cache_path, capture) == 0
+
+    assert _line_keys(run) == _line_keys(finished[0])
+    _assert_same_checkpoint(finished[0], run, 3)
+
+
+def test_a_finished_run_is_reported_and_left_as_it_is(finished, tmp_path, cache_path, capture, capsys):
+    run = _copy_run(finished, tmp_path)
+    before = _files(run)
+
+    assert _train(run, cache_path, capture) == 0
+
+    assert "already complete" in capsys.readouterr().err
+    assert _files(run) == before
+
+
+def test_paths_intervals_and_memory_limits_may_change(finished, tmp_path, cache_path, capture):
+    run = _copy_run(finished, tmp_path, without_checkpoints=[3])
+    moved_cache = shutil.copytree(cache_path, tmp_path / "moved-cache")
+    moved_capture = shutil.copytree(capture, tmp_path / "moved-capture")
+    changed = {"checkpoint_every": 1, "dev_every": 1, "log_every": 1, "max_anchors_per_session": 2}
+
+    assert _train(run, moved_cache, moved_capture, expert_budget_gb=4, **changed) == 0
+
+    _assert_same_checkpoint(finished[0], run, 3)
+
+
+@pytest.mark.parametrize(
+    "change, field",
+    [("setting", "settings.lr"), ("cache", "cache_sha256"), ("capture", "captures[0].fit_sessions_sha256")],
+)
+def test_a_resume_with_other_inputs_is_refused(
+    finished, tmp_path, cache, cache_path, capture, capsys, change, field
+):
+    run = _copy_run(finished, tmp_path, without_checkpoints=[3])
+    options = {}
+    if change == "setting":
+        options["lr"] = 2e-3
+    elif change == "cache":
+        cache_path = build_training_cache(tmp_path / "other")
+    else:
+        capture = shutil.copytree(capture, tmp_path / "grown")
+        write_capture(capture, cache=cache, sessions=[CaptureSession("fit-py-2", VERIFIES, seed=3)])
+    before = _files(run)
+
+    code = _train(run, cache_path, capture, **options)
+
+    _refused(capsys, code, f"{field} differs")
+    assert _files(run) == before
+
+
+
+
 
 
 @pytest.mark.parametrize("inside", ["capture", "cache"])

@@ -1,6 +1,6 @@
 """Fit the chosen weight groups of the offline drafter on the fit sessions of capture directories.
 
-The run directory --out is created by the trainer and must not exist. It holds
+The run directory --out is created by the trainer. It holds
 
 - `run.json`: the provenance record (see training_checkpoint) of the inputs and settings.
 - `checkpoints/`: one checkpoint directory every --checkpoint-every steps and at the last step (see
@@ -33,17 +33,25 @@ A `dev` line comes at step 0, every --dev-every steps and at the last step:
 `expert_hits` and `expert_misses` count the routed-expert fetches since the previous line. On a step that has them,
 the train line is written first, then the checkpoint, then the dev line.
 
+An existing --out is accepted only when its run.json equals this run's record. The run then continues from the latest
+checkpoint, or from step 0 when there is none; metrics lines past that step and an unterminated line are dropped, and
+a dev line due at that step but missing is made first.
+
+SIGINT lets the current step finish, abandons a running dev evaluation between batches and writes a checkpoint.
+
 Exit 0: the run reached --steps; 1: a loss or gradient norm was not finite, and the step it names changed no weight;
-2: an input was refused.
+2: an input was refused; 130: stopped by SIGINT.
 """
 
 import argparse
 import json
 import math
+import os
+import signal
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from capture_reader import SessionError
@@ -52,7 +60,17 @@ from dev_report import DEFAULT_EXPERT_BUDGET_GB, evaluate
 from expert_provider import CachedExperts
 from offline_drafter import OfflineDrafter
 from training_batches import AnchorList, build_batch, stream_indices
-from training_checkpoint import CHECKPOINTS_DIR, CheckpointError, provenance_record, save_checkpoint, write_json
+from training_checkpoint import (
+    CHECKPOINTS_DIR,
+    CheckpointError,
+    check_record,
+    latest_checkpoint,
+    load_optimizer_state,
+    open_checkpoint,
+    provenance_record,
+    save_checkpoint,
+    write_json,
+)
 from training_data import TrainingData, read_training_data
 from training_loop import GRAD_CLIP, NonFiniteStep, TrainingLoop, TrainSettings, learning_rate
 from training_loss import CE_WEIGHT, CONFIDENCE_WEIGHT, TV_WEIGHT, LossTerms
@@ -61,6 +79,7 @@ from weight_groups import GROUPS, parse_groups
 
 RUN_FILE = "run.json"
 METRICS_FILE = "metrics.jsonl"
+INTERRUPTED_STATUS = 130
 
 
 class _Metrics:
@@ -71,6 +90,24 @@ class _Metrics:
         self._experts = experts
         self._hits = 0
         self._misses = 0
+
+    def resume(self, *, step: int) -> set:
+        """Drop the lines past step and an unterminated line; return the (kind, step) of each line kept."""
+        content = self._path.read_bytes() if self._path.exists() else b""
+        kept, keys = [], set()
+        for line in content.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                continue
+            entry = json.loads(line)
+            if entry.get("step", 0) <= step:
+                kept.append(line)
+                keys.add((entry["kind"], entry.get("step")))
+        if b"".join(kept) != content:
+            partial = self._path.with_name(self._path.name + ".partial")
+            partial.write_bytes(b"".join(kept))
+            os.replace(partial, self._path)
+        return keys
+
 
     def data(self, *, data: TrainingData) -> None:
         sessions = {"fit": len(data.fit), "dev": len(data.dev)}
@@ -112,10 +149,16 @@ def _experts(*, cache, device: torch.device, budget_gb: float) -> CachedExperts:
         raise InputRefused(str(error)) from error
 
 
-def _check_run_dir(*, out: Path, sources: tuple) -> None:
+def _check_run_dir(*, out: Path, sources: tuple) -> Optional[dict]:
+    """The record of the run directory at out, or None when there is nothing at out."""
     check_outside(out=out, sources=sources)
-    if out.exists() or out.is_symlink():
-        raise InputRefused(f"--out {out} already exists")
+    if not (out.exists() or out.is_symlink()):
+        return None
+    try:
+        return json.loads((out / RUN_FILE).read_bytes())
+    except (OSError, ValueError) as error:
+        raise InputRefused(f"--out {out} already exists and has no readable {RUN_FILE}: {error}") from error
+
 
 
 def _record(*, args, settings: TrainSettings, cache, data: TrainingData, device: torch.device) -> dict:
@@ -144,8 +187,19 @@ def _create_run_dir(*, out: Path, record: dict) -> None:
     write_json(path=out / RUN_FILE, value=record)
 
 
-def _train(args) -> None:
-    _check_run_dir(out=args.out, sources=(*args.capture_dir, args.cache))
+def _resume(*, run_dir: Path, cache, loop: TrainingLoop) -> Optional[int]:
+    """Load the latest checkpoint into loop and return its step; None when the run has no checkpoint."""
+    latest = latest_checkpoint(run_dir)
+    if latest is None:
+        return None
+    checkpoint = open_checkpoint(latest, cache=cache)
+    loop.restore(weights=checkpoint.weights, optimizer_state=load_optimizer_state(latest))
+    return checkpoint.step
+
+
+def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
+    """Run to --steps and return None, or return the step of the checkpoint written when should_stop says so."""
+    recorded = _check_run_dir(out=args.out, sources=(*args.capture_dir, args.cache))
     device = torch.device(args.device)
     cache = open_cache(args.cache, check_digests=True)
     data = read_training_data(capture_dirs=args.capture_dir, cache=cache, require="fit")
@@ -156,18 +210,32 @@ def _train(args) -> None:
     )
     loop = TrainingLoop(drafter=drafter, groups=args.train, settings=settings)
     record = _record(args=args, settings=settings, cache=cache, data=data, device=device)
-    _create_run_dir(out=args.out, record=record)
-    metrics = _Metrics(path=args.out / METRICS_FILE, experts=experts)
-    metrics.data(data=data)
+    if recorded is None:
+        _create_run_dir(out=args.out, record=record)
+    else:
+        check_record(recorded=recorded, current=record)
+    saved = _resume(run_dir=args.out, cache=cache, loop=loop)
+    done = saved or 0
+    if done == settings.steps:
+        print(f"{args.out} is already complete at step {done}", file=sys.stderr)
 
     anchors = AnchorList(data.fit)
+    metrics = _Metrics(path=args.out / METRICS_FILE, experts=experts)
 
-    def dev_section() -> Optional[dict]:
-        if not data.counts["dev"]["used"]:
-            return None
-        return evaluate(
-            drafter=drafter, sessions=data.dev, device=device, max_anchors_per_session=args.max_anchors_per_session
-        )
+    def dev_line(step: int) -> None:
+        section = None
+        if data.counts["dev"]["used"]:
+            section = evaluate(
+                drafter=drafter,
+                sessions=data.dev,
+                device=device,
+                max_anchors_per_session=args.max_anchors_per_session,
+                should_stop=should_stop,
+            )
+            # Stopped before the end: the resume finds the line missing and makes it.
+            if section is None:
+                return
+        metrics.line(kind="dev", step=step, report=section)
 
     def checkpoint(step: int) -> None:
         save_checkpoint(
@@ -183,9 +251,16 @@ def _train(args) -> None:
     def due(step: int, every: int) -> bool:
         return step % every == 0 or step == settings.steps
 
-    metrics.line(kind="dev", step=0, report=dev_section())
+    written = metrics.resume(step=done)
+    if ("data", None) not in written:
+        metrics.data(data=data)
+    if due(done, args.dev_every) and ("dev", done) not in written:
+        dev_line(done)
+
     interval = _Interval()
-    for taken in range(settings.steps):
+    for taken in range(done, settings.steps):
+        if should_stop():
+            break
         started = time.perf_counter()
         indices = stream_indices(
             count=len(anchors), seed=args.seed, position=taken * args.batch_size, batch_size=args.batch_size
@@ -194,15 +269,23 @@ def _train(args) -> None:
         terms = loop.run_step(batch=batch, step=taken)
         interval.add(terms=terms, seconds=time.perf_counter() - started)
 
-        step = taken + 1
-        if due(step, args.log_every):
+        done = taken + 1
+        if due(done, args.log_every):
             lr = learning_rate(step=taken, settings=settings)
-            metrics.line(kind="train", step=step, lr=lr, **interval.summary(batch_size=args.batch_size))
+            metrics.line(kind="train", step=done, lr=lr, **interval.summary(batch_size=args.batch_size))
             interval = _Interval()
-        if due(step, args.checkpoint_every):
-            checkpoint(step)
-        if due(step, args.dev_every):
-            metrics.line(kind="dev", step=step, report=dev_section())
+        if due(done, args.checkpoint_every):
+            checkpoint(done)
+            saved = done
+        if due(done, args.dev_every):
+            dev_line(done)
+
+    if not should_stop():
+        return None
+    if saved != done:
+        checkpoint(done)
+    return done
+
 
 
 def _parse(argv) -> argparse.Namespace:
@@ -253,16 +336,29 @@ def _parse(argv) -> argparse.Namespace:
 
 def main(argv=None) -> int:
     args = _parse(argv)
+    interrupted = False
+
+    def on_sigint(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = signal.signal(signal.SIGINT, on_sigint)
     try:
-        _train(args)
+        stopped_at = _train(args, should_stop=lambda: interrupted)
     except (CacheError, InputRefused, SessionError, CheckpointError) as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2
     except NonFiniteStep as error:
         print(f"stopped: {error}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if stopped_at is not None:
+        print(f"train_drafter: stopped on SIGINT at step {stopped_at}", file=sys.stderr)
+        return INTERRUPTED_STATUS
     print(args.out)
     return 0
+
 
 
 if __name__ == "__main__":
