@@ -43,10 +43,10 @@ def _bce(raw, label):
     return -(label * math.log(p) + (1 - label) * math.log(1 - p))
 
 
-# Row 0 at temperature 1; row 1 at 0.5, where the drafter is its squares over 0.32.
+# Row 0 at temperature 1; row 1 at 0.5, where the target and the drafter are their squares, renormalised.
 LABEL_00 = min(2 / 3, 0.5) + min(1 / 3, 0.2)
 LABEL_01 = min(0.5, 0.5) + min(0.5, 0.2)
-LABEL_10 = min(2 / 3, 0.25 / 0.32) + min(1 / 3, 0.04 / 0.32)
+LABEL_10 = min(0.8, 0.25 / 0.32) + min(0.2, 0.04 / 0.32)
 
 
 def test_position_weights_decay_and_average_one():
