@@ -183,6 +183,57 @@ ask for 1,024 tokens, one in four greedy and the others at temperature 0.6 with 
 stratum in proportion, so a capture stopped early is a balanced sample of the whole list. The quotas, shares and
 length caps are constants of [the module](prompt_sets.py), whose docstring documents the source formats.
 
+## The prompt lists of 2026-12-27
+
+Built on divix01 from tree `7937b30ee9` with the default seed 20261227, into
+`/data/models/slang/nvfp4-work/dspark-prompts/sets-20261227` (read-only). No capture has run on them. The owner
+chose the public sources and approved their download that day; they are in `dspark-prompts/sources/`, with
+`SHA256SUMS` and `SOURCE.txt`.
+
+| Source | Licence | Revision | Used for |
+|---|---|---|---|
+| `ise-uiuc/Magicoder-OSS-Instruct-75K`, parquet conversion | MIT | `3af5a10e86` of main `5f839b1f36` | Python and Rust problems |
+| `Fortytwo-Network/Strandset-Rust-v1`, train split | Apache-2.0 | `0a8d223302` | Rust tasks of 2,383 crates |
+| `acceptance1017-capture-20261025/corpus1017.jsonl` (already on the box) | WildChat-1M rows | | chat conversations |
+| `dspark-capture/20261226/prompts.jsonl` (already on the box) | written here | | the 20 seed prompts |
+
+| List | Prompts | sha256 |
+|---|---|---|
+| `capture.jsonl` | 16,134: 134 dev, then 16,000 fit | `374afb7a5095...` |
+| `heldout-code.jsonl` | 60: the 20 seed prompts, 20 Python, 20 Rust | `c5d6bc66ee37...` |
+| `heldout-chat.jsonl` | 14 | `f90955c56d93...` |
+
+| Stratum | Fit | Dev | Held out |
+|---|---|---|---|
+| Python, Magicoder (`py-mc`) | 8,000 | 60 | 20 |
+| Rust, Magicoder (`rs-mc`) | 3,000 | 22 | 8 |
+| Rust, Strandset: write a function | 2,000 | 15 | 6 |
+| Rust, Strandset: refactor | 700 | 5 | 2 |
+| Rust, Strandset: find and fix a bug | 700 | 5 | 2 |
+| Rust, Strandset: write tests | 600 | 5 | 2 |
+| Rust, Strandset: optimize | 500 | 4 | 0 |
+| Rust, Strandset: review | 250 | 2 | 0 |
+| Rust, Strandset: explain | 250 | 2 | 0 |
+| Chat | 0 | 14 | 14 |
+
+The fit list is half Python and half Rust, and so is every prefix of it. Left out: 32,554 rows of other languages
+or domains, 99,650 Strandset tasks of categories without a template (naming, comments, summaries, completions of a
+few characters), 9,241 prompts over the length cap (2,400 characters for code, 8,000 for a conversation), 972
+repeats and 2 unreadable tasks.
+
+What the lists do not have:
+
+- **No chat prompts to fit on.** Only 45 of the corpus's 112 conversations are under the length cap, and they are
+  split between dev and held-out. Chat can be measured, not trained on; protecting it during training would need
+  another source.
+- **A fit prompt is about 290 tokens and asks for 1,024.** At the capture rate of the served check (22 tokens a
+  second end to end at 512 tokens a prompt) that is about 1,700 prompts and 1.7 M generated tokens a day, so the
+  whole fit list is about nine days and a one-day capture reaches about a tenth of it. These rates are estimates:
+  no capture has run on prompts of this length.
+- **Some Strandset tasks hold `\n` as two characters** where the source code had a line break: at most 79 of the
+  5,000 in the fit list (the count includes code that writes `\n` in a string). They are passed on as the dataset
+  has them.
+
 ## Disk use
 
 A feature row is 30.7 KB. Of the prompt, only rows inside the drafter's attention window (128 rows today, read from
