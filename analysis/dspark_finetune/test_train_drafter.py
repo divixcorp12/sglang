@@ -324,30 +324,41 @@ def test_a_run_interrupted_by_sigint_resumes_to_the_same_weights(
     assert _checkpoints(run) == ["step-00000003", "step-00000005", "step-00000006"]
 
 
-# Each dev evaluation is 3 batches of one anchor, so batches 1 and 4 open the reports of steps 0 and 2.
-@pytest.mark.parametrize("batch_number, step", [(1, 0), (4, 2)])
+# The dev evaluations of steps 0 and 2 are the first and the second one of a run.
+@pytest.mark.parametrize("evaluation, step", [(1, 0), (2, 2)])
 def test_sigint_abandons_a_dev_evaluation_and_the_resume_makes_it(
-    tmp_path, uninterrupted, cache_path, capture, monkeypatch, batch_number, step
+    tmp_path, uninterrupted, cache_path, capture, monkeypatch, evaluation, step
 ):
     run = tmp_path / "run"
-    original = dev_report.build_batch
-    batches = []
+    original_evaluate = train_drafter.evaluate
+    original_build_batch = dev_report.build_batch
+    evaluations, batches = [], []
 
-    def interrupted(**kwargs):
+    def interrupted_batch(**kwargs):
         batches.append(None)
-        if len(batches) == batch_number:
-            signal.raise_signal(signal.SIGINT)
-        return original(**kwargs)
+        signal.raise_signal(signal.SIGINT)
+        return original_build_batch(**kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(dev_report, "BATCH_ANCHORS", 1)
-        patch.setattr(dev_report, "build_batch", interrupted)
+
+        def interrupted(**kwargs):
+            evaluations.append(None)
+            # Only the interrupted evaluation gets batches of one anchor: a report that the run keeps must be
+            # batched as the uninterrupted run batches it, or its figures differ by rounding.
+            if len(evaluations) == evaluation:
+                patch.setattr(dev_report, "BATCH_ANCHORS", 1)
+                patch.setattr(dev_report, "build_batch", interrupted_batch)
+            return original_evaluate(**kwargs)
+
+        patch.setattr(train_drafter, "evaluate", interrupted)
         assert _train(run, cache_path, capture, **LONG) == 130
 
-    assert len(batches) == batch_number
+    # The evaluation has 3 anchors, so a single batch of one anchor means it was abandoned.
+    assert len(batches) == 1
     assert _checkpoints(run) == [f"step-{step:08d}"]
     assert step not in _reports(run)
     _assert_resumes_to(run, uninterrupted, cache_path, capture)
+
 
 
 def _copy_run(finished, tmp_path, *, without_checkpoints=()):
