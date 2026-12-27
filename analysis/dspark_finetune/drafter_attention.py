@@ -5,6 +5,13 @@ from typing import NamedTuple
 import torch
 from torch.nn.functional import rms_norm
 
+from sglang.kernels.ops.attention.dsv4.torch_quant import ceil_pow2
+
+# Serving's paged store of the drafter's key rows (KVLayout.V4, written by main_norm_rope.cuh).
+STORE_TILE = 64
+STORE_PEAK_FLOOR = 1e-4
+E4M3_MAX = 448.0
+
 
 class AttentionWeights(NamedTuple):
     wkv: torch.Tensor
@@ -23,6 +30,8 @@ class AttentionShape(NamedTuple):
     rope_head_dim: int
     eps: float
     q_head_norm: bool
+    # Read the key rows back from serving's FP8 store, to compare with serving.
+    fp8_key_store: bool = False
 
 
 def rotate_rope_tail(
@@ -44,6 +53,19 @@ def rotate_rope_tail(
     return torch.cat([head, rotated], dim=-1)
 
 
+def fp8_key_store(*, keys: torch.Tensor, rope_head_dim: int) -> torch.Tensor:
+    """Key rows [..., head_dim] in fp32 as serving reads them back from its paged FP8 store.
+
+    Outside RoPE every tile of 64 values is e4m3 at one power-of-two scale, the smallest that holds the tile's
+    peak; the RoPE tail is bf16."""
+    head, tail = keys.split([keys.shape[-1] - rope_head_dim, rope_head_dim], dim=-1)
+    tiles = head.unflatten(-1, (-1, STORE_TILE))
+    peak = tiles.abs().amax(dim=-1, keepdim=True).clamp_min(STORE_PEAK_FLOOR)
+    scale = ceil_pow2(peak / E4M3_MAX)
+    stored = (tiles / scale).to(torch.float8_e4m3fn).to(keys.dtype) * scale
+    return torch.cat([stored.flatten(-2), tail.to(torch.bfloat16).to(keys.dtype)], dim=-1)
+
+
 def draft_keys(
     *,
     rows: torch.Tensor,
@@ -54,12 +76,15 @@ def draft_keys(
 ) -> torch.Tensor:
     """Key rows, which are also the value rows: [b, N, h] -> [b, N, head_dim]."""
     kv = rms_norm(rows @ weights.wkv, (shape.head_dim,), weights.kv_norm, shape.eps)
-    return rotate_rope_tail(
+    kv = rotate_rope_tail(
         x=kv,
         positions=positions,
         freqs_cis=freqs_cis,
         rope_head_dim=shape.rope_head_dim,
     )
+    if shape.fp8_key_store:
+        kv = fp8_key_store(keys=kv, rope_head_dim=shape.rope_head_dim)
+    return kv
 
 
 def draft_queries(

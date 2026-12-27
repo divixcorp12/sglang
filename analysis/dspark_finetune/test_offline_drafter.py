@@ -137,6 +137,22 @@ def test_output_shapes_and_two_runs_agree(cache):
     _assert_same(second, first)
 
 
+def test_the_fp8_key_store_changes_the_output_only_when_asked(tmp_path):
+    # 64 values of each key lie outside RoPE: one tile of the served store.
+    cache = _build(tmp_path, head_dim=80, qk_rope_head_dim=16)
+    inputs = _verifies(cache.model)
+
+    def run(**options):
+        drafter = OfflineDrafter(cache=cache, experts=_experts(cache), device=torch.device("cpu"), **options)
+        return drafter(**inputs)
+
+    exact, stored = run(), run(fp8_key_store=True)
+
+    _assert_same(run(fp8_key_store=False), exact)
+    assert torch.isfinite(stored.step_logits).all()
+    assert not torch.allclose(stored.step_logits, exact.step_logits)
+
+
 def test_batch_equals_single_verifies_with_padding(cache):
     drafter = _runnable(cache)
     inputs = _verifies(cache.model, count=3)

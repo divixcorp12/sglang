@@ -24,7 +24,7 @@ class DrafterOutput(NamedTuple):
 
 
 class OfflineDrafter(nn.Module):
-    def __init__(self, *, cache: DenseCache, experts, device: torch.device):
+    def __init__(self, *, cache: DenseCache, experts, device: torch.device, fp8_key_store: bool = False):
         super().__init__()
         self.model = cache.model
         # The routed experts' provider: read-only, never a parameter or a buffer.
@@ -58,6 +58,7 @@ class OfflineDrafter(nn.Module):
             rope_head_dim=model.rope_dim,
             eps=model.rms_norm_eps,
             q_head_norm=model.q_head_norm,
+            fp8_key_store=fp8_key_store,
         )
         self._hc_shape = HcShape(
             mult=model.hc_mult,

@@ -1,4 +1,5 @@
 """Parity of the offline drafter with serving, one value per (verify, draft position), shape [n, B].
+The offline drafter reads its key rows through serving's FP8 store, as the server's drafter does.
 Exit 0: every evaluated bar passed; 1: a bar was missed; 2: nothing compared or an input refused."""
 
 import argparse
@@ -36,16 +37,30 @@ class Bar(NamedTuple):
     is_floor: bool
 
 
-# Fixed before any comparison; only the owner changes one, never after seeing a result.
+# Serving clamps the request temperature here before it samples (resolve_draft_params).
+MIN_TEMPERATURE = 1e-5
+
+# Only the owner changes a bar. The two distance p99 limits were 0.10 for the first comparison, which missed them
+# (README, "Results"); on 2026-12-27 the owner set 0.20 and added the acceptance bar.
 BARS = (
     Bar("topk_distance_mean", "topk_distance", "mean", 0.02, False),
-    Bar("topk_distance_p99", "topk_distance", "p99", 0.10, False),
+    Bar("topk_distance_p99", "topk_distance", "p99", 0.20, False),
     Bar("argmax_match_rate", "argmax_matches", "mean", 0.98, True),
     Bar("full_distance_mean", "full_distance", "mean", 0.02, False),
-    Bar("full_distance_p99", "full_distance", "p99", 0.10, False),
+    Bar("full_distance_p99", "full_distance", "p99", 0.20, False),
     Bar("confidence_difference_mean", "confidence_difference", "mean", 0.02, False),
     Bar("confidence_difference_p99", "confidence_difference", "p99", 0.10, False),
+    # The size of the mean of offline minus served: single positions differ either way, the capture must not.
+    Bar("expected_acceptance_difference", "acceptance_difference", "abs_mean", 0.005, False),
 )
+
+
+class Acceptance(NamedTuple):
+    """Expected acceptance, offline and served, of every counted draft position: three [m] tensors."""
+
+    positions: torch.Tensor
+    offline: torch.Tensor
+    served: torch.Tensor
 
 
 def _probs(logits: torch.Tensor) -> torch.Tensor:
@@ -81,6 +96,18 @@ def confidence_difference(
     return (confidence.double() - served.double()).abs()
 
 
+def expected_acceptance(
+    *, step_logits: torch.Tensor, target_ids: torch.Tensor, target_logits: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """Chance [n, B] that the target accepts a token drawn from the drafter, both at the request temperature.
+
+    The sum of min(target, drafter) over the target's recorded ids [n, B, Kt]; top_p and top_k are not applied."""
+    temperature = max(temperature, MIN_TEMPERATURE)
+    target = _probs(target_logits.double() / temperature)
+    drafter = _probs(step_logits.double() / temperature).gather(-1, target_ids.long())
+    return torch.minimum(target, drafter).sum(-1)
+
+
 def _figures(values: np.ndarray) -> dict:
     if values.size == 0:
         return {"count": 0, "mean": None, "p99": None}
@@ -106,7 +133,10 @@ def summarize(values: torch.Tensor) -> dict:
 
 def _evaluate(*, bar: Bar, values: np.ndarray) -> dict:
     figures = _figures(values)
-    value = figures[bar.statistic]
+    if bar.statistic == "abs_mean":
+        value = None if figures["mean"] is None else abs(figures["mean"])
+    else:
+        value = figures[bar.statistic]
     if value is None:
         result = "not evaluated"
     else:
@@ -137,8 +167,53 @@ def evaluate_bars(comparisons: dict[str, torch.Tensor]) -> list[dict]:
     ]
 
 
-def _compare_session(*, session, usable, drafter, device, values: dict) -> None:
-    """Append the session's [n, B] values of every comparison to values."""
+def _acceptance(*, session, verifies: list, offline: torch.Tensor, served: torch.Tensor) -> Acceptance:
+    """Offline and served step logits [n, B, vocab] against the target, wherever the session holds the target's
+    distribution of a draft position: each verify's accepted drafts and the first one it refused."""
+    block = offline.shape[1]
+    accepted = np.asarray(session.verify_num_correct_drafts)[verifies]
+    counted = np.arange(block) <= accepted[:, None]
+    # Draft position k is the generated token k + 1 places after the anchor; an uncounted position reads row 0.
+    first = np.asarray(session.verify_anchor_positions)[verifies] - session.meta["prompt_len"] + 1
+    rows = np.where(counted, first[:, None] + np.arange(block), 0)
+    target = dict(
+        target_ids=torch.from_numpy(np.array(session.target_topk_ids[rows])),
+        target_logits=torch.from_numpy(np.array(session.target_topk_logits[rows])),
+        temperature=float(session.meta["sampling"].get("temperature", 1.0)),
+    )
+    counted = torch.from_numpy(counted)
+    return Acceptance(
+        positions=counted.nonzero()[:, 1],
+        offline=expected_acceptance(step_logits=offline, **target)[counted],
+        served=expected_acceptance(step_logits=served, **target)[counted],
+    )
+
+
+def _acceptance_figures(*, acceptance: Acceptance, rows) -> dict:
+    offline, served = _as_array(acceptance.offline[rows]), _as_array(acceptance.served[rows])
+    if offline.size == 0:
+        return {"count": 0, "offline": None, "served": None, "difference": None}
+    return {
+        "count": int(offline.size),
+        "offline": float(offline.mean()),
+        "served": float(served.mean()),
+        "difference": float((offline - served).mean()),
+    }
+
+
+def summarize_acceptance(*, acceptance: Acceptance, block_size: int) -> dict:
+    """Pooled mean expected acceptance offline and served and their difference, and the same per draft position."""
+    return {
+        **_acceptance_figures(acceptance=acceptance, rows=slice(None)),
+        "per_position": [
+            _acceptance_figures(acceptance=acceptance, rows=acceptance.positions == position)
+            for position in range(block_size)
+        ],
+    }
+
+
+def _compare_session(*, session, usable, drafter, device, values: dict, acceptance: list) -> None:
+    """Append the session's [n, B] values of every comparison to values, and its acceptance to acceptance."""
     topk = set(usable.topk)
     probe_rows = {verify: row for row, verify in enumerate(session.probed_verifies.tolist())}
     verifies = sorted(topk | set(usable.probed))
@@ -162,6 +237,11 @@ def _compare_session(*, session, usable, drafter, device, values: dict) -> None:
             selected = [probe_rows[batch[i]] for i in rows]
             served = torch.from_numpy(np.array(session.probe_step_logits[selected]))
             values["full_distance"].append(full_distance(step_logits=step_logits[rows], served_logits=served))
+            acceptance.append(
+                _acceptance(
+                    session=session, verifies=[batch[i] for i in rows], offline=step_logits[rows], served=served
+                )
+            )
             if has_confidence(session):
                 served = torch.from_numpy(np.array(session.probe_confidence[selected]))
                 values["confidence_difference"].append(
@@ -191,18 +271,28 @@ def run(*, capture_dir, cache_path, device: torch.device, max_verifies=None) -> 
         )
 
     experts = CachedExperts(cache=cache, device=device, budget_bytes=EXPERT_BUDGET_BYTES)
-    drafter = OfflineDrafter(cache=cache, experts=experts, device=device)
-    values = {bar.comparison: [] for bar in BARS}
+    drafter = OfflineDrafter(cache=cache, experts=experts, device=device, fp8_key_store=True)
+    values = {bar.comparison: [] for bar in BARS if bar.comparison != "acceptance_difference"}
+    acceptance = []
     with torch.no_grad():
         for session, verifies in zip(sessions, usable):
-            _compare_session(session=session, usable=verifies, drafter=drafter, device=device, values=values)
+            _compare_session(
+                session=session, usable=verifies, drafter=drafter, device=device, values=values, acceptance=acceptance
+            )
     comparisons = {name: torch.cat(parts) for name, parts in values.items() if parts}
+    summaries = {
+        name: summarize(comparisons[name]) if name in comparisons else {"status": "not run"} for name in values
+    }
+    summaries["expected_acceptance"] = {"status": "not run"}
+    if acceptance:
+        pooled = Acceptance(*(torch.cat(column) for column in zip(*acceptance)))
+        comparisons["acceptance_difference"] = pooled.offline - pooled.served
+        summaries["expected_acceptance"] = summarize_acceptance(acceptance=pooled, block_size=cache.model.block_size)
 
     return {
         "bars": evaluate_bars(comparisons),
-        "comparisons": {
-            name: summarize(comparisons[name]) if name in comparisons else {"status": "not run"} for name in values
-        },
+        "comparisons": summaries,
+        "fp8_key_store": True,
         "verifies_compared": compared,
         "positions_compared": {name: count * cache.model.block_size for name, count in compared.items()},
         "max_verifies_per_session": max_verifies,

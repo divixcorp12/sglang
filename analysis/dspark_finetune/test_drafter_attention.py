@@ -7,7 +7,9 @@ from drafter_attention import (
     AttentionShape,
     AttentionWeights,
     draft_attention,
+    draft_keys,
     draft_queries,
+    fp8_key_store,
     rotate_rope_tail,
 )
 
@@ -24,6 +26,8 @@ GROUPS = 2
 O_RANK = 6
 EPS = 1e-6
 BATCH, BLOCK, WINDOW = 2, 3, 5
+# The served store keeps the values outside RoPE in tiles of 64.
+TILE = 64
 
 
 def _freqs_cis():
@@ -243,3 +247,79 @@ def test_every_weight_gets_a_gradient():
         assert leaf.grad is not None
         assert torch.isfinite(leaf.grad).all()
         assert leaf.grad.abs().sum() > 0
+
+
+def _key_row(*tiles, tail=(0.0,) * ROPE_DIM):
+    """One key row [1, 1, 64 * len(tiles) + ROPE_DIM]: each tile's leading values, the rest of it zero."""
+    row = torch.zeros(TILE * len(tiles) + ROPE_DIM)
+    for i, values in enumerate(tiles):
+        row[TILE * i : TILE * i + len(values)] = torch.tensor(values)
+    row[TILE * len(tiles) :] = torch.tensor(tail)
+    return row.view(1, 1, -1)
+
+
+def test_the_store_rounds_a_tile_onto_the_e4m3_grid():
+    # The peak of 448 gives the scale 1. -100 is a tie between -96 and -104, which goes to the even code.
+    keys = _key_row([448.0, 3.3, 0.3, -100.0])
+
+    stored = fp8_key_store(keys=keys, rope_head_dim=ROPE_DIM)
+
+    assert stored.shape == keys.shape
+    assert stored[0, 0, :4].tolist() == [448.0, 3.25, 0.3125, -96.0]
+    assert stored[0, 0, 4:].abs().sum() == 0
+
+
+def test_the_scale_is_a_power_of_two_that_holds_the_peak():
+    # 500 / 448 rounds up to the scale 2, so the peak is stored as 256 * 2 and is not cut at 448.
+    stored = fp8_key_store(keys=_key_row([500.0, 3.3, -0.07]), rope_head_dim=ROPE_DIM)
+
+    assert stored[0, 0, :3].tolist() == [512.0, 3.25, -0.0703125]
+
+
+def test_each_tile_has_its_own_scale():
+    # Next to 448 the small value is below half of the smallest code; alone in a tile it keeps three bits.
+    stored = fp8_key_store(
+        keys=_key_row([448.0, 0.0005], [0.0005], []), rope_head_dim=ROPE_DIM
+    )
+
+    assert stored[0, 0, 1].item() == 0.0
+    assert stored[0, 0, TILE].item() == 2.0**-11
+    assert stored[0, 0, 2 * TILE :].abs().sum() == 0
+    assert torch.isfinite(stored).all()
+
+
+def test_the_rope_tail_is_rounded_to_bf16_and_not_scaled():
+    tail = [1000.0, 3.3, 1 + 2.0**-10, -(1 + 2.0**-7)]
+
+    stored = fp8_key_store(keys=_key_row([448.0], tail=tail), rope_head_dim=ROPE_DIM)
+
+    assert stored[0, 0, TILE:].tolist() == [1000.0, 3.296875, 1.0, -(1 + 2.0**-7)]
+
+
+def test_keys_go_through_the_store_only_when_asked():
+    head_dim = TILE + ROPE_DIM
+    gen = torch.Generator().manual_seed(2)
+    weights = _weights()._replace(
+        wkv=torch.randn(HIDDEN, head_dim, generator=gen) * 0.4,
+        kv_norm=1.0 + torch.randn(head_dim, generator=gen) * 0.4,
+    )
+    inputs = _inputs()
+    exact_shape = _shape()._replace(head_dim=head_dim)
+
+    def keys(shape):
+        return draft_keys(
+            rows=inputs["x"],
+            positions=inputs["positions"],
+            weights=weights,
+            shape=shape,
+            freqs_cis=_freqs_cis(),
+        )
+
+    exact = keys(exact_shape)
+    stored = keys(exact_shape._replace(fp8_key_store=True))
+
+    assert not exact_shape.fp8_key_store
+    assert not torch.equal(stored, exact)
+    # The store reads the rows after RoPE, as the serving kernel does.
+    assert torch.equal(stored, fp8_key_store(keys=exact, rope_head_dim=ROPE_DIM))
+

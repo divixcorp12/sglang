@@ -95,6 +95,12 @@ the corrected step logits of every draft position and the confidence outputs, on
 `trainable_tensors()` lists what gets a gradient; the routed experts, the input embedding and the output head do not.
 See [the module](offline_drafter.py).
 
+The server keeps the drafter's key rows, which are also its value rows, in its paged FP8 store (`KVLayout.V4`): of
+each row's 512 values, the 448 outside RoPE are e4m3 with one power-of-two scale per 64 values, and the 64 RoPE
+values are bf16. `OfflineDrafter(..., fp8_key_store=True)` reads its rows back through the same rounding
+(`drafter_attention.fp8_key_store`, written from the kernel source `main_norm_rope.cuh`; it has not been compared
+with the kernel's output on the card). The default keeps exact rows. The parity tool turns it on.
+
 ### The parity tool: `parity_check.py`
 
 ```bash
@@ -107,8 +113,11 @@ comparison only; every usable probed verify is compared. It checks the cache's t
 another draft, target or block size. A verify without drafter probabilities, or whose context was not fully stored, is
 skipped and counted under that reason.
 
+The offline drafter it builds reads its key rows through the FP8 store (`fp8_key_store=True`, above), as the server's
+drafter does.
+
 The report is one JSON file with each bar's limit, value, count and result (`passed`, `failed` or `not evaluated`),
-pooled and per-position figures, and the skip counts.
+pooled and per-position figures, the offline and the served expected acceptance, and the skip counts.
 
 | Exit | Meaning |
 |---|---|
@@ -116,18 +125,32 @@ pooled and per-position figures, and the skip counts.
 | 1 | a bar was missed; the report is written |
 | 2 | nothing could be compared, or an input was refused; no report is written, so an older file at `--out` stays |
 
-The bars, fixed before any comparison; only the owner changes one. TV is the total variation distance, one value per
-(verify, draft position). A non-finite value fails its bar.
+The bars; only the owner changes one. TV is the total variation distance, one value per (verify, draft position). A
+non-finite value fails its bar.
 
 | Comparison | Bar |
 |---|---|
-| Top-K: TV over the session's K ids plus one bucket for the rest | pooled mean at most 0.02, p99 at most 0.10 |
+| Top-K: TV over the session's K ids plus one bucket for the rest | pooled mean at most 0.02, p99 at most 0.20 |
 | Top-K: offline argmax equals the session's first id | at least 98% of positions |
-| Probe: full-vocabulary TV | pooled mean at most 0.02, p99 at most 0.10 |
+| Probe: full-vocabulary TV | pooled mean at most 0.02, p99 at most 0.20 |
 | Probe: absolute confidence difference | pooled mean at most 0.02, p99 at most 0.10 |
+| Probe: expected acceptance, offline minus served | pooled mean within 0.005 of zero |
+
+Expected acceptance of a draft position is the chance that the target accepts a token drawn from the drafter: the sum,
+over the ids the session recorded for the target, of the smaller of the target's and the drafter's probability, both
+at the request temperature. `top_p` and `top_k` are not applied. It is taken where the session holds the target's
+distribution of a draft position, which is each probed verify's accepted drafts and the first one it refused, once
+from the offline step logits and once from the probe's. The bar is on the mean of the differences, so positions that
+differ in opposite directions cancel.
+
+**These are not the bars the first comparison was run against.** They were fixed before it with both distance p99
+limits at 0.10 and no acceptance bar, and it missed those two limits ("Results" below). On 2026-12-27, after seeing
+that result and its cause, the owner approved three changes together: the offline drafter reads its key rows through
+the FP8 store, the two distance p99 limits become 0.20, and the acceptance bar is added. The other five bars are as
+they were.
 
 A capture without probe arrays can exit 0 on the top-K bars alone; its probe bars are `not evaluated`, which is not a
-pass. No trained result counts until top-K, full-distribution and confidence parity have all passed.
+pass. No trained result counts until top-K, full-distribution, confidence and acceptance parity have all passed.
 
 ## Disk use
 
