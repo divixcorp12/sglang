@@ -438,11 +438,17 @@ def tensor_sha256(tensor: torch.Tensor) -> str:
     return hashlib.sha256(tensor.contiguous().reshape(-1).view(torch.uint8).numpy()).hexdigest()
 
 
-def _check_out(*, out: Path, sources: tuple) -> None:
+def check_outside(*, out: Path, sources: tuple) -> None:
+    """Refuse an output path at or inside one of the sources, symlinks resolved."""
     resolved = out.resolve()
     for source in sources:
         if resolved.is_relative_to(source.resolve()):
             raise CacheError(f"--out {out} is inside the source directory {source}")
+
+
+def check_out(*, out: Path, sources: tuple) -> None:
+    """check_outside, and refuse a path or symlink that already exists."""
+    check_outside(out=out, sources=sources)
     if out.exists() or out.is_symlink():
         raise CacheError(f"--out {out} already exists")
 
@@ -454,7 +460,7 @@ def _config_sha256(directory: Path) -> str:
 def build_cache(*, draft_dir, target_dir, out, decode) -> Path:
     """Write the dense cache of a draft and its target to the new directory out."""
     draft_dir, target_dir, out = Path(draft_dir), Path(target_dir), Path(out)
-    _check_out(out=out, sources=(draft_dir, target_dir))
+    check_out(out=out, sources=(draft_dir, target_dir))
     model = read_draft_model(draft_dir)
     sources = _place_sources(draft_dir=draft_dir, target_dir=target_dir, specs=expected_tensors(model))
     manifest = {
@@ -546,6 +552,52 @@ def open_cache(path, *, check_digests: bool = False) -> DenseCache:
             if tensor_sha256(cache.tensor(name)) != entry["sha256"]:
                 raise CacheError(f"tensor {name} in {entry['file']} does not match its digest")
     return cache
+
+
+def check_source_draft(*, draft_dir: Path, cache: DenseCache) -> None:
+    """Refuse a draft directory that is not the one the cache was decoded from.
+
+    The values of an EXL3 group are not compared: the cache holds only their decoded form.
+    """
+    draft_dir, manifest = Path(draft_dir), cache.manifest
+    if str(draft_dir.resolve()) != manifest["draft_dir"]:
+        raise CacheError(f"{draft_dir} is not the draft_dir of the cache, {manifest['draft_dir']}")
+    if _config_sha256(draft_dir) != manifest["draft_config_sha256"]:
+        raise CacheError(f"{draft_dir}/config.json does not match the cache's draft_config_sha256")
+
+    # The embedding and output head come from the target.
+    entries = {e["source_name"]: (name, e) for name, e in manifest["tensors"].items() if e["file"] != SHARED_FILE}
+    unused = {source_name for source_name, (_, entry) in entries.items() if entry["unused_by_serving"]}
+    headers = _read_headers(sorted(draft_dir.glob("*.safetensors")))
+    groups = _group({source: header for source, header in headers.items() if source not in unused})
+    groups.update({source: {"": header} for source, header in headers.items() if source in unused})
+
+    specs, problems, other_form = expected_tensors(cache.model), _Problems(), []
+    problems.unexpected.extend(source for source in groups if source not in entries)
+    for source_name, (name, entry) in entries.items():
+        parts = groups.get(source_name)
+        if parts is None:
+            problems.missing.append(source_name)
+        elif ("" in parts) != (entry["layout"] == "stored"):
+            other_form.append(source_name)
+        elif "" in parts and len(parts) > 1:
+            problems.unexpected.append(source_name)
+        elif "" not in parts and set(parts) != set(EXL3_SUFFIXES):
+            absent = ", ".join(s for s in EXL3_SUFFIXES if s not in parts)
+            problems.incomplete.append(f"{source_name} (no {absent})")
+        elif not _has_shape(parts=parts, shape=specs[name].shape if name in specs else tuple(entry["shape"])):
+            problems.misshapen.append(source_name)
+    if other_form:
+        raise CacheError(f"tensors stored in another form: {', '.join(sorted(other_form))}")
+    problems.check()
+
+    for source_name, (_, entry) in entries.items():
+        if entry["layout"] != "stored":
+            continue
+        tensor = _read_tensor(path=groups[source_name][""].path, name=source_name)
+        if tensor_sha256(tensor) != entry["sha256"]:
+            raise CacheError(f"tensor {source_name} in {draft_dir} does not match the cache's digest")
+
 
 
 def _decode_on_gpu(*, trellis, suh, svh, mul1) -> torch.Tensor:

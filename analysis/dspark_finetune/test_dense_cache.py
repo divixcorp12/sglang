@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 from types import SimpleNamespace
 
 import dense_cache
@@ -13,6 +14,9 @@ from dense_cache import (
     CacheError,
     build_cache,
     cache_name,
+    check_out,
+    check_outside,
+    check_source_draft,
     expected_tensors,
     expert_file,
     open_cache,
@@ -399,4 +403,83 @@ def test_a_flipped_byte_is_refused_by_tensor_name_when_digests_are_checked(cache
     open_cache(cache_dir)
     with pytest.raises(CacheError, match=f"tensor {EXPERT} .* does not match its digest"):
         open_cache(cache_dir, check_digests=True)
+
+
+@pytest.mark.parametrize("out", ["source", "source/new", "link", "link/new"])
+def test_check_outside_refuses_a_path_at_or_inside_a_source(tmp_path, out):
+    (tmp_path / "source").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "source")
+    for check in (check_outside, check_out):
+        with pytest.raises(CacheError, match="is inside the source directory"):
+            check(out=tmp_path / out, sources=(tmp_path / "other", tmp_path / "source"))
+
+
+@pytest.mark.parametrize("make", [lambda path: path.mkdir(), lambda path: path.symlink_to("nowhere")])
+def test_only_check_out_refuses_an_existing_path_or_symlink(tmp_path, make):
+    make(tmp_path / "out")
+    check_outside(out=tmp_path / "out", sources=(tmp_path / "source",))
+    with pytest.raises(CacheError, match="already exists"):
+        check_out(out=tmp_path / "out", sources=(tmp_path / "source",))
+
+
+def test_the_source_draft_of_a_cache_passes_and_is_not_written(tmp_path, cache_dir):
+    draft_dir = tmp_path / "draft"
+    (tmp_path / "link").symlink_to(draft_dir)
+    cache = open_cache(cache_dir)
+    before = _files_of(draft_dir)
+
+    assert "mtp.0.ffn.gate.bias_vl" in cache.names()
+    check_source_draft(draft_dir=draft_dir, cache=cache)
+    check_source_draft(draft_dir=tmp_path / "link", cache=cache)
+
+    assert _files_of(draft_dir) == before
+
+
+def test_a_copy_of_the_source_draft_is_refused_by_its_path(tmp_path, cache_dir):
+    shutil.copytree(tmp_path / "draft", tmp_path / "copy")
+    with pytest.raises(CacheError, match="copy is not the draft_dir"):
+        check_source_draft(draft_dir=tmp_path / "copy", cache=open_cache(cache_dir))
+
+
+def test_a_changed_source_config_is_refused_by_field(tmp_path, cache_dir):
+    with open(tmp_path / "draft" / "config.json", "a") as handle:
+        handle.write("\n")
+    with pytest.raises(CacheError, match="draft_config_sha256"):
+        check_source_draft(draft_dir=tmp_path / "draft", cache=open_cache(cache_dir))
+
+
+def _set(name, change):
+    return lambda tensors: tensors.__setitem__(name, change(tensors[name]))
+
+
+@pytest.mark.parametrize(
+    "mutate, reason",
+    [
+        (lambda t: t.pop("mtp.0.main_norm.weight"), "missing tensors: mtp.0.main_norm.weight"),
+        (lambda t: t.pop("mtp.2.ffn.gate.bias_vl"), "missing tensors: mtp.2.ffn.gate.bias_vl"),
+        (lambda t: t.__setitem__("mtp.0.extra.weight", torch.zeros(2)), "unexpected tensors: mtp.0.extra.weight"),
+        (lambda t: t.pop("mtp.1.attn.wkv.svh"), r"incomplete EXL3 groups: mtp.1.attn.wkv \(no svh\)"),
+        (_set("mtp.0.main_norm.weight", lambda x: x[:-1].clone()), "wrongly shaped tensors: mtp.0.main_norm.weight"),
+        (_set("mtp.2.ffn.gate.bias_vl", lambda x: x[:-1].clone()), "wrongly shaped tensors: mtp.2.ffn.gate.bias_vl"),
+        (_set("mtp.1.attn.wkv.suh", lambda x: x[:-1].clone()), "wrongly shaped tensors: mtp.1.attn.wkv"),
+        (_set("mtp.0.main_norm.weight", lambda x: x + 1), "mtp.0.main_norm.weight .*does not match"),
+        (_set("mtp.2.ffn.gate.bias_vl", lambda x: x + 1), "mtp.2.ffn.gate.bias_vl .*does not match"),
+    ],
+)
+def test_a_changed_source_tensor_is_refused_by_name(tmp_path, cache_dir, mutate, reason):
+    _rewrite(tmp_path / "draft", mutate)
+    with pytest.raises(CacheError, match=reason):
+        check_source_draft(draft_dir=tmp_path / "draft", cache=open_cache(cache_dir))
+
+
+def test_a_plain_tensor_stored_as_an_exl3_group_is_refused_by_name(tmp_path, cache_dir):
+    def regroup(tensors):
+        del tensors["mtp.0.main_norm.weight"]
+        for suffix in ("trellis", "suh", "svh", "mul1"):
+            tensors[f"mtp.0.main_norm.weight.{suffix}"] = tensors[f"mtp.1.attn.wkv.{suffix}"].clone()
+
+    _rewrite(tmp_path / "draft", regroup)
+    with pytest.raises(CacheError, match="stored in another form: mtp.0.main_norm.weight"):
+        check_source_draft(draft_dir=tmp_path / "draft", cache=open_cache(cache_dir))
+
 
