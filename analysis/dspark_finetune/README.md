@@ -1,13 +1,15 @@
-# DSPARK drafter training capture and parity
+# DSPARK drafter capture, parity, training and export
 
 A DSPARK arm with `--capture-dir` records, for each request, the target features the drafter reads, the target's
 next-token distributions and the drafter's proposals. These tools run that arm, check what it wrote and time it.
 An offline PyTorch copy of the drafter loads a decoded cache of the served draft and is compared with what serving
-recorded.
+recorded. A trainer fits that copy's non-expert weights on captured sessions, a dev report scores them, and an export
+writes a draft directory that production's DSPARK recipe serves with only the draft path changed.
 
 **Every served run needs the owner's yes first.** The request for it states the expected card hours and disk use. The
 served run holds `rowimg-disk.lock` and then `cc-gpu.lock`, one server runs at a time, and it listens on port 30061.
-The served check below has not been run.
+The results of the served check and of parity are recorded below; the training steps have not been run. Before this
+branch serves any further capture or evaluation, run step 1 of "Training steps" (the served load check).
 
 ## Tools
 
@@ -33,6 +35,9 @@ verify.
 
 A request with non-trivial logit adjustments (custom logit processor, penalty, logit bias) or a grammar is served as
 without capture, leaves no session, and has its reason written to `DIR/unrecorded.jsonl`.
+
+`--dspark-draft-path DIR` serves another draft directory, such as an export, with production's recipe otherwise
+unchanged. See the [arm README](../../benchmarks/dsv41_baseline/dfly/README.md).
 
 ### The driver: `capture_driver.py`
 
@@ -152,12 +157,136 @@ they were.
 A capture without probe arrays can exit 0 on the top-K bars alone; its probe bars are `not evaluated`, which is not a
 pass. No trained result counts until top-K, full-distribution, confidence and acceptance parity have all passed.
 
+### The trainer: `train_drafter.py`
+
+The trainer, the dev report and the export default to `--device cpu`. A CPU run needs no GPU: put
+`CUDA_VISIBLE_DEVICES=` (empty) before its command.
+
+```bash
+$PY analysis/dspark_finetune/train_drafter.py --capture-dir $TRAIN_CAPTURE [--capture-dir DIR ...] --cache $CACHE \
+  --out $TRAIN --batch-size N --steps N --checkpoint-every N --dev-every N [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--capture-dir` | required, repeatable | capture directories; `fit-` prompt ids train, `dev-` ids only evaluate |
+| `--cache` | required | dense cache of the served draft; its tensor digests are checked |
+| `--out` | required | run directory, which the trainer creates |
+| `--train` | `plain,main_proj,attention,shared_experts` | weight groups to fit; the others are frozen |
+| `--device` | `cpu` | |
+| `--expert-budget-gb` | 8 | bytes (GiB) the routed-expert provider keeps |
+| `--batch-size` | required | anchors per step |
+| `--steps` | required | total steps |
+| `--lr` | 5e-5 | |
+| `--warmup-steps` | steps // 20 | linear warm-up, then cosine to 0 |
+| `--position-decay` | 0.8 | weight of draft position k is decay^k, normalised to mean 1 |
+| `--seed` | 0 | order of the anchors |
+| `--checkpoint-every` | required | in steps |
+| `--dev-every` | required | in steps |
+| `--log-every` | 10 | in steps |
+| `--max-anchors-per-session` | 32 | cap of the trainer's own dev evaluation |
+
+The routed experts, the input embedding and the output head are never trained.
+
+Running the same command again continues from the latest checkpoint; after a resume, the first `train` line of
+`metrics.jsonl` averages only the steps run since. A finished run is reported as complete. A `run.json` that differs
+from this run's record (another cache, capture, group or setting) is refused with the field named, so a capture that
+gained sessions is refused too. SIGINT lets the current step finish and writes a checkpoint. On the CPU a resumed run
+ends with the same weights, bit for bit, as an uninterrupted one. **GPU resumes are not bit-identical.**
+
+Use a learning rate of **3e-5 to 7.5e-5** for this fine-tune. A public fine-tune of a DSPARK drafter lost about 5% of
+accept length at **3e-4**.
+
+| Exit | Meaning |
+|---|---|
+| 0 | the run reached `--steps` |
+| 1 | a loss or gradient norm was not finite; the step it names changed no weight |
+| 2 | an input was refused |
+| 130 | stopped by SIGINT |
+
+The run directory and `metrics.jsonl` are documented in [the trainer's docstring](train_drafter.py), checkpoints in
+[training_checkpoint.py](training_checkpoint.py), the sessions and anchors in [training_data.py](training_data.py).
+
+### The dev report: `dev_report.py`
+
+```bash
+$PY analysis/dspark_finetune/dev_report.py --capture-dir DIR [--capture-dir DIR ...] --cache $CACHE \
+  [--checkpoint $TRAIN/checkpoints/step-<8 digits>] --out $REPORT [--device cpu] [--expert-budget-gb 8] \
+  [--max-anchors-per-session N]
+```
+
+It scores the cache's weights (`start`) and, with `--checkpoint`, the checkpoint's on the same anchors of the dev
+sessions, with the key rows read through the FP8 store. Without `--max-anchors-per-session` it uses every usable
+anchor. It refuses an `--out` that exists or lies inside an input. It exits 0 when the report is written and 2 when an
+input is refused (no usable dev anchor included). The report's format is in [the module's docstring](dev_report.py).
+
+**Choosing a checkpoint.** The metric is the expected tokens per verify over the `py` and `rs` groups together: their
+means weighted by anchor count. The highest wins among the checkpoints whose `chat` figure is at least 98% of the
+starting weights' on the same anchors. If none qualifies, choose none. You apply the rule from the reports; no tool
+selects or deletes a checkpoint. Only dev sessions are used to choose; the held-out prompts are not used here.
+
+### The export: `export_draft.py`
+
+```bash
+$PY analysis/dspark_finetune/export_draft.py --draft-dir $DRAFT --cache $CACHE \
+  --checkpoint $TRAIN/checkpoints/step-<8 digits> --capture-dir $TRAIN_CAPTURE [--capture-dir DIR ...] \
+  --out $EXPORT [--exllamav3-dir CHECKOUT] [--device cpu] [--calibration-anchors 4096] [--expert-budget-gb 8]
+```
+
+It writes a new draft directory: the tensors of the checkpoint's groups in the source's names, dtypes and storage
+form, EXL3 ones quantized again at their own bit rate, and every other byte, the routed experts included, copied from
+the source. It reads the result back and verifies it before renaming it to `--out`. `--exllamav3-dir` (a checkout with
+its extension built) is required when a trained group holds an EXL3 matrix and refused when none does.
+
+EXL3 matrices are calibrated on the fit anchors of `--capture-dir`, never on dev sessions: the first
+`--calibration-anchors` of a fixed permutation (all of them when fewer). Change that option to change the calibration
+sample.
+
+It refuses an `--out` or `<out>.partial` that exists or lies inside an input, a `--draft-dir` that is not the draft the
+cache was decoded from, and a checkpoint that does not fit the cache. A failed export leaves `<out>.partial`, which the
+next run refuses: delete it before retrying.
+
+| Exit | Meaning |
+|---|---|
+| 0 | `--out` is written and verified |
+| 1 | verification failed; nothing is at `--out` |
+| 2 | an input was refused |
+
+`export-report.json` in the new directory gives each written group's bit rate and weight error. Its format is in
+[the export's docstring](export_draft.py) and [export_tensors.py](export_tensors.py).
+
 ## Disk use
 
 A feature row is 30.7 KB. Of the prompt, only rows inside the drafter's attention window (128 rows today, read from
 the draft model) are stored; generated tokens add one row each, except the last. A session's features are therefore
 at most 30.7 KB x (window + generated tokens - 1). The other arrays are much smaller. Timing runs on a capture arm
 write sessions too. Each probed verify adds about 2.6 MB.
+
+## Training and export: memory and disk
+
+These are estimates derived from tensor sizes, not measurements.
+
+Memory on the training device, with all four groups (636 M trained elements):
+
+- fp32 parameter, gradient and two AdamW moments per trained element: about **10 GB**. A frozen group costs only its
+  parameters.
+- the fp32 input embedding and output head (129,280 x 5,120 each): about 5 GB.
+- the routed experts the provider keeps: `--expert-budget-gb`, 8 by default.
+- activations, which grow with `--batch-size` and are not measured. Start small.
+
+The export does not hold an optimizer, but holds the input Hessians of the EXL3 matrices, float64 [in, in] each: about
+1.9 GB for the feature projection and 0.2 GB for each matrix fed by the 5,120-wide hidden state, about 5 GB with all
+groups.
+
+Disk:
+
+- A checkpoint is about **7.6 GB** with all groups (12 bytes per trained element). Every checkpoint is kept, so size
+  `--checkpoint-every` for the free space.
+- An export is the size of the source draft, about 7 GB.
+- The decoded cache of a draft is about **29 GB**, and an export needs its own to be evaluated.
+
+Every start of the trainer reads the whole capture (to check its sessions) and the whole cache (to check digests); the
+export and the dev report do the same.
 
 ## Served check
 
@@ -376,6 +505,107 @@ What this pass does and does not say:
 Component results (the probe, the launch refusals, the decode tool with a stand-in decode, the offline drafter and the
 parity tool on small synthetic models) are in the check receipts of F224's final gate. They say nothing about parity
 with the served drafter.
+
+## Training steps
+
+Four steps on real weights, run by the operator on divix01 in a private worktree at this branch's commit, never by a
+task or a check. **Each needs the owner's own yes before it starts**; a yes for one is not a yes for the next. The
+card times and disk figures below are estimates for the request, not measurements. Only one job holds the card. Read
+"Before a run" in the [arm README](../../benchmarks/dsv41_baseline/dfly/README.md) first. Set the variables of the
+served check and of the parity steps above, and:
+
+```bash
+DISK_LOCK=/data/models/slang/nvfp4-work/rowimg-disk.lock
+EXLLAMA=/data/models/slang/nvfp4-work/exllamav3
+TRAIN_CAPTURE=<capture directory whose prompt ids begin fit- and dev->
+TRAIN=$OUT/train
+EXPORT=$OUT/export-draft
+EXPORT_CACHE=$OUT/export-cache
+```
+
+`$CACHE` is the decoded cache of the parity steps' "Decode". Steps 2 and 3 need `$TRAIN_CAPTURE`: the trainer ignores
+any other prompt id, so the 20 check prompts' captures do not serve. Capturing it is its own served run (the arm and
+the driver above) with its own yes, and this section does not include it. The held-out prompts are not used here.
+
+In steps 2 and 3 the commands that use the card take `rowimg-disk.lock` and then `cc-gpu.lock`, with no server
+running. In steps 1 and 4 `arm.py` takes both locks itself: do not wrap it in `flock`.
+
+### 1. Served load check of production's own draft
+
+Production's draft directory goes through this branch's stricter draft loader. **Do this before the branch serves any
+capture or evaluation. It needs the card and the owner's yes.** State in the request: at most the hour of card time of
+one arm start with the smoke check and 20 prompts (this step sends no prompt list), and no disk beyond the run
+directory's logs and report.
+
+```bash
+$PY $DFLY/arm.py DSPARK --run-dir $OUT/load-check
+# second shell, after /health answers
+CUDA_VISIBLE_DEVICES= taskset -c 22-25 $PY $DFLY/measure.py smoke --run-dir $OUT/load-check
+```
+
+Then stop the server. It passes when the server becomes healthy and the smoke check passes. If the loader refuses the
+draft, its message names the tensors, and the branch serves no capture and no evaluation until that is resolved.
+
+### 2. Short training run
+
+**Needs the card and the owner's yes.** State in the request: up to an hour of card time and, with one checkpoint,
+about 8 GB of disk.
+
+```bash
+flock $DISK_LOCK flock $GPU_LOCK taskset -c 0-27,56-83 $PY $FT/train_drafter.py --capture-dir $TRAIN_CAPTURE \
+  --cache $CACHE --out $TRAIN --device cuda --batch-size 4 --steps 200 --checkpoint-every 200 --dev-every 100
+```
+
+Report, from the `train` lines of `$TRAIN/metrics.jsonl`, steps per second (`anchors_per_second` over the batch size)
+and the expert provider's miss rate (`expert_misses` over `expert_hits` plus `expert_misses`).
+
+### 3. Export, decode and dev report
+
+**Needs the card and the owner's yes.** State in the request: up to two hours of card time and about 36 GB of disk (the
+export about 7 GB and its decoded cache about 29 GB).
+
+```bash
+flock $DISK_LOCK flock $GPU_LOCK taskset -c 0-27,56-83 $PY $FT/export_draft.py --draft-dir $DRAFT --cache $CACHE \
+  --checkpoint $TRAIN/checkpoints/step-00000200 --capture-dir $TRAIN_CAPTURE --out $EXPORT \
+  --exllamav3-dir $EXLLAMA --device cuda
+flock $DISK_LOCK flock $GPU_LOCK taskset -c 0-27,56-83 env SGLANG_EXL3_SRC=$EXLLAMA \
+  $PY $FT/dense_cache.py --draft-dir $EXPORT --target-dir $TARGET --out $EXPORT_CACHE
+flock $DISK_LOCK flock $GPU_LOCK taskset -c 0-27,56-83 $PY $FT/dev_report.py --capture-dir $TRAIN_CAPTURE \
+  --cache $EXPORT_CACHE --out $OUT/dev-export.json --device cuda
+```
+
+The last report's `start` section is the exported draft. For the served draft and the checkpoint before export, run
+`dev_report.py` with `--cache $CACHE --checkpoint $TRAIN/checkpoints/step-00000200` on the same capture, with the
+same lock prefix, `--device cuda` and its own `--out`.
+
+### 4. Served smoke check of the export
+
+**Needs the card and the owner's yes.** State in the request: at most an hour of card time, and no disk beyond the run
+directory's logs and report.
+
+```bash
+$PY $DFLY/arm.py DSPARK --dspark-draft-path $EXPORT --run-dir $OUT/export-smoke
+# second shell, after /health answers
+CUDA_VISIBLE_DEVICES= taskset -c 22-25 $PY $DFLY/measure.py smoke --run-dir $OUT/export-smoke
+```
+
+Stop the server afterwards. This checks that the export serves; it is not a measurement of its speed or acceptance.
+
+### Results
+
+| Step | Result |
+|---|---|
+| 1. Load check of production's draft: healthy and smoke passes | pending |
+| 2. Training run: steps per second | pending |
+| 2. Training run: expert provider miss rate | pending |
+| 3. Export: exit code and verified tensors | pending |
+| 3. Decode of the export | pending |
+| 3. Dev report on the export | pending |
+| 4. Smoke check of the exported directory | pending |
+
+Component results (trainer, dev report, export, arm option and draft load check, on synthetic drafts and sessions) are
+in the check receipts of F225's final gate. They say nothing about the real weights or the served numbers, and do not
+show that production's draft loads.
 
 ## When the driver stops
 
