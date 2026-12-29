@@ -745,6 +745,28 @@ These are capped offline dev estimates of tokens per verify. Combined code weigh
 All four checkpoints retained at least 98% of starting chat performance on this sample. Step 2,000 had the best
 combined code score of these four, below both the 200-step control (4.3838) and the starting weights (4.4101).
 
+### Frozen groups over 2,000 steps at 1e-5
+
+On 2026-12-29, divix01 repeated the preceding command at `a9a6675d03` with `--lr 1e-5` and a fresh
+`TRAIN=/data/models/slang/nvfp4-work/dspark-train/20261229-frozen-2000-lr1e-5/train`. All other recorded settings
+matched, including the 100-step warmup. The starting dev reports matched exactly. Replaying both samplers gave
+the same 8,000 distinct anchor indices in order. Each logged learning rate was one fifth of the previous run's.
+
+| Step | Python | Rust | Combined code | Code change | Chat | Chat change |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4.4899 | 4.3304 | 4.4101 | — | 3.3379 | — |
+| 500 | 4.4778 | 4.3135 | 4.3956 | −0.330% | 3.3370 | −0.028% |
+| 1,000 | 4.4844 | 4.3192 | 4.4018 | −0.189% | 3.3376 | −0.009% |
+| 1,500 | 4.4859 | 4.3267 | 4.4063 | −0.087% | 3.3362 | −0.051% |
+| 2,000 | 4.4854 | 4.3262 | 4.4058 | −0.098% | 3.3377 | −0.007% |
+
+The best capped dev code estimate was at step 1,500. All four checkpoints improved on the corresponding 5e-5
+checkpoint and remained below the starting code score. No held-out or served performance was measured.
+
+The trainer exited 0 after 37 min 27 s within the 45 min budget. The run used 8.0 GiB. Training took 866.43 s
+(2.308 steps/s) with 31,532 expert misses and 241,558 hits (11.55% misses). All four checkpoints had the expected
+sampling positions and the same 50 weight names as the 5e-5 run. All weights and optimizer tensors were finite.
+
 Component results (trainer, dev report, export, arm option and draft load check, on synthetic drafts and sessions) are
 in the check receipts of F225's final gate. They say nothing about the real weights or the served numbers, and do not
 show that production's draft loads.
