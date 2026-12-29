@@ -679,12 +679,23 @@ Stop the server afterwards. This checks that the export serves; it is not a meas
 | Step | Result |
 |---|---|
 | 1. Load check of production's draft: healthy and smoke passes | Passed 2026-12-29 on divix01 at `a9a6675d03`. The EXL3 draft loaded, `/health` returned 200 on port 30061, and smoke exited 0. Report at `/data/models/slang/nvfp4-work/dspark-train/20261229-step1/load-check/smoke-20261229-025358.json`. |
-| 2. Training run: steps per second | pending |
-| 2. Training run: expert provider miss rate | pending |
+| 2. Training run: steps per second | 2.289 (200 steps in 87.36 s of training, batch size 4). The run took 18 min 10 s including startup, dev and checkpointing. Exit 0. |
+| 2. Training run: expert provider miss rate | 11.20% (3,014 misses and 23,900 hits across the 20 train rows, excluding dev). |
 | 3. Export: exit code and verified tensors | pending |
 | 3. Decode of the export | pending |
 | 3. Dev report on the export | pending |
 | 4. Smoke check of the exported directory | pending |
+
+Step 2 ran on divix01 on 2026-12-29 at `a9a6675d03` with the command above and default peak LR 5e-5.
+The run directory is `/data/models/slang/nvfp4-work/dspark-train/20261229-step2/train`. All weights and optimizer
+tensors in `checkpoints/step-00000200` were finite. The trainer's capped dev evaluation (32 anchors per session
+at most) showed lower expected tokens per verify in every group. These are offline estimates before export.
+
+| Dev group | Start | Step 100 | Step 200 |
+|---|---:|---:|---:|
+| Python | 4.490 | 4.142 | 4.223 |
+| Rust | 4.330 | 4.019 | 4.091 |
+| Chat | 3.338 | 3.169 | 3.203 |
 
 Component results (trainer, dev report, export, arm option and draft load check, on synthetic drafts and sessions) are
 in the check receipts of F225's final gate. They say nothing about the real weights or the served numbers, and do not
