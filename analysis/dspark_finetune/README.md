@@ -681,6 +681,7 @@ Stop the server afterwards. This checks that the export serves; it is not a meas
 | 1. Load check of production's draft: healthy and smoke passes | Passed 2026-12-29 on divix01 at `a9a6675d03`. The EXL3 draft loaded, `/health` returned 200 on port 30061, and smoke exited 0. Report at `/data/models/slang/nvfp4-work/dspark-train/20261229-step1/load-check/smoke-20261229-025358.json`. |
 | 2. Training run: steps per second | 2.289 (200 steps in 87.36 s of training, batch size 4). The run took 18 min 10 s including startup, dev and checkpointing. Exit 0. |
 | 2. Training run: expert provider miss rate | 11.20% (3,014 misses and 23,900 hits across the 20 train rows, excluding dev). |
+| 2. Frozen-group control | 2.431 steps/s (200 steps in 82.25 s of training), 10.82% expert misses (2,932 misses, 24,176 hits). Exit 0 after 16 min 46 s overall. |
 | 3. Export: exit code and verified tensors | pending |
 | 3. Decode of the export | pending |
 | 3. Dev report on the export | pending |
@@ -696,6 +697,23 @@ at most) showed lower expected tokens per verify in every group. These are offli
 | Python | 4.490 | 4.142 | 4.223 |
 | Rust | 4.330 | 4.019 | 4.091 |
 | Chat | 3.338 | 3.169 | 3.203 |
+
+The 2026-12-29 control used the same Step 2 command and commit, adding `--train plain,shared_experts` and setting
+`TRAIN=/data/models/slang/nvfp4-work/dspark-train/20261229-step2-frozen/train`. This froze the `attention` and
+`main_proj` groups. Attention sinks and Q/K normalization weights belong to `plain` and remained trainable.
+All other run record fields matched. Replaying the sampler produced the same 800 anchor indices in order.
+The starting dev reports matched exactly. The control saved 41 plain and 9 shared-expert tensors (177,326,946
+parameters). All checkpoint weights and optimizer tensors were finite.
+
+| Capped dev group | Start | Control step 100 | Control step 200 | Control change from start |
+|---|---:|---:|---:|---:|
+| Python | 4.4899 | 4.4597 | 4.4598 | −0.67% |
+| Rust | 4.3304 | 4.3014 | 4.3079 | −0.52% |
+| Code combined, weighted by anchor count | 4.4101 | 4.3805 | 4.3838 | −0.60% |
+| Chat | 3.3379 | 3.3261 | 3.3296 | −0.25% |
+
+At step 200 the combined code decline narrowed from 5.73% to 0.60%. Neither run improved on the starting
+weights on this capped dev sample. These results do not measure served speed or held-out acceptance.
 
 Component results (trainer, dev report, export, arm option and draft load check, on synthetic drafts and sessions) are
 in the check receipts of F225's final gate. They say nothing about the real weights or the served numbers, and do not
