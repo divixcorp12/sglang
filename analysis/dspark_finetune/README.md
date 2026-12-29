@@ -678,7 +678,7 @@ Stop the server afterwards. This checks that the export serves; it is not a meas
 
 | Step | Result |
 |---|---|
-| 1. Load check of production's draft: healthy and smoke passes | pending |
+| 1. Load check of production's draft: healthy and smoke passes | Passed 2026-12-29 on divix01 at `a9a6675d03`. The EXL3 draft loaded, `/health` returned 200 on port 30061, and smoke exited 0. Report at `/data/models/slang/nvfp4-work/dspark-train/20261229-step1/load-check/smoke-20261229-025358.json`. |
 | 2. Training run: steps per second | pending |
 | 2. Training run: expert provider miss rate | pending |
 | 3. Export: exit code and verified tensors | pending |
