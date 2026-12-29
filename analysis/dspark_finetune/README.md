@@ -682,6 +682,7 @@ Stop the server afterwards. This checks that the export serves; it is not a meas
 | 2. Training run: steps per second | 2.289 (200 steps in 87.36 s of training, batch size 4). The run took 18 min 10 s including startup, dev and checkpointing. Exit 0. |
 | 2. Training run: expert provider miss rate | 11.20% (3,014 misses and 23,900 hits across the 20 train rows, excluding dev). |
 | 2. Frozen-group control | 2.431 steps/s (200 steps in 82.25 s of training), 10.82% expert misses (2,932 misses, 24,176 hits). Exit 0 after 16 min 46 s overall. |
+| 2. Frozen groups, 2,000 steps | 2.313 steps/s (864.67 s of training), 11.85% expert misses (32,412 misses, 241,006 hits). Exit 0 after 37 min 35 s overall. |
 | 3. Export: exit code and verified tensors | pending |
 | 3. Decode of the export | pending |
 | 3. Dev report on the export | pending |
@@ -714,6 +715,35 @@ parameters). All checkpoint weights and optimizer tensors were finite.
 
 At step 200 the combined code decline narrowed from 5.73% to 0.60%. Neither run improved on the starting
 weights on this capped dev sample. These results do not measure served speed or held-out acceptance.
+
+### Frozen groups over 2,000 steps
+
+On 2026-12-29, divix01 ran the Step 2 trainer at `a9a6675d03` from the original cached weights in a fresh directory.
+The trainer held the disk and GPU locks in that order. The run used 37 min 35 s of its 45 min budget and 8.0 GiB.
+
+```bash
+TRAIN=/data/models/slang/nvfp4-work/dspark-train/20261229-frozen-2000/train
+flock $DISK_LOCK flock $GPU_LOCK timeout -s INT -k 25s 2670s taskset -c 0-27,56-83 $PY -u $FT/train_drafter.py \
+  --capture-dir $TRAIN_CAPTURE --cache $CACHE --out $TRAIN --device cuda --batch-size 4 --steps 2000 \
+  --checkpoint-every 500 --dev-every 500 --train plain,shared_experts --lr 5e-5
+```
+
+The starting dev report matched the 200-step control exactly. Replaying the sampler gave 8,000 distinct anchor
+indices with the same first 800 in order. The longer schedule used 100 warmup steps instead of 10, so the comparison
+changes both exposure and learning-rate schedule. All four checkpoints had the expected sampling positions,
+41 plain and 9 shared-expert tensors, and finite weights and optimizer state.
+
+| Step | Python | Rust | Combined code | Code change | Chat | Chat change |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4.4899 | 4.3304 | 4.4101 | — | 3.3379 | — |
+| 500 | 4.4050 | 4.2559 | 4.3305 | −1.81% | 3.2998 | −1.14% |
+| 1,000 | 4.4033 | 4.2680 | 4.3356 | −1.69% | 3.2780 | −1.79% |
+| 1,500 | 4.4309 | 4.2887 | 4.3598 | −1.14% | 3.2824 | −1.66% |
+| 2,000 | 4.4345 | 4.2893 | 4.3619 | −1.09% | 3.2896 | −1.45% |
+
+These are capped offline dev estimates of tokens per verify. Combined code weights Python and Rust by anchor count.
+All four checkpoints retained at least 98% of starting chat performance on this sample. Step 2,000 had the best
+combined code score of these four, below both the 200-step control (4.3838) and the starting weights (4.4101).
 
 Component results (trainer, dev report, export, arm option and draft load check, on synthetic drafts and sessions) are
 in the check receipts of F225's final gate. They say nothing about the real weights or the served numbers, and do not
