@@ -50,6 +50,7 @@ class _FakeDraftModel:
     """The attributes DeepseekV4ForCausalLMDSpark.load_weights reads, holding a real confidence head."""
 
     num_fused_shared_experts = 0
+    num_stages = 3
 
     def __init__(self, confidence_head):
         self.config = SimpleNamespace(o_groups=8, n_routed_experts=128)

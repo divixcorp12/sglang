@@ -187,6 +187,7 @@ class _FakeDraftModel:
     """
 
     num_fused_shared_experts = 0
+    num_stages = 3
     confidence_head = None
 
     def __init__(self, params, quant_config):

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from drafter_moe import MoeShape, MoeWeights, draft_moe
+from expert_provider import CachedExperts
 
 from sglang.srt.layers.quantization.exl3.ops import exl3_moe_loop
 from sglang.srt.multimodal.dsv41 import vl_routing
@@ -125,6 +126,92 @@ def test_matches_serving_router_expert_loop_and_shared_expert(monkeypatch, shape
 
     torch.testing.assert_close(out, (routed + shared).reshape(x.shape))
     assert sorted(experts.requested) == sorted(set(topk_ids.flatten().tolist()))
+
+
+class _Cache:
+    """What CachedExperts reads of an open dense cache."""
+
+    def __init__(self):
+        self.model = SimpleNamespace(moe_intermediate_size=INTER, hidden_size=HIDDEN)
+        self.matrices = _Experts(stage=0).matrices
+
+    def tensor(self, name):
+        parts = name.split(".")
+        return self.matrices[int(parts[4])][("gate_proj", "down_proj", "up_proj").index(parts[5])]
+
+
+def _one_expert_provider(cache):
+    budget = sum(matrix.nbytes for matrix in cache.matrices[0])
+    return CachedExperts(cache=cache, device=torch.device("cpu"), budget_bytes=budget)
+
+
+def _moe_keeping_matrices(*, x, weights, shape, matrices):
+    rows = x.reshape(-1, HIDDEN)
+    scores = torch.nn.functional.softplus(rows @ weights.gate.t()).sqrt()
+    ids = (scores + weights.correction_bias).topk(shape.top_k, dim=-1).indices
+    picked = scores.gather(-1, ids)
+    picked = picked / (picked.sum(-1, keepdim=True) + 1e-20) * shape.routed_scale
+    routed = torch.zeros_like(rows)
+    for expert in torch.unique(ids).tolist():
+        gate, down, up = matrices[expert]
+        token, slot = torch.where(ids == expert)
+        out = _swiglu(x=rows[token], gate=gate, down=down, up=up, limit=shape.swiglu_limit)
+        routed = routed.index_add(0, token, out * picked[token, slot].unsqueeze(-1))
+    shared = _swiglu(
+        x=rows,
+        gate=weights.shared_gate,
+        down=weights.shared_down,
+        up=weights.shared_up,
+        limit=shape.swiglu_limit,
+    )
+    return (routed + shared).reshape(x.shape), len(torch.unique(ids))
+
+
+def _trainable(x, weights):
+    return x.clone().requires_grad_(True), MoeWeights(*(w.clone().requires_grad_(True) for w in weights))
+
+
+def test_recomputed_experts_give_the_values_and_gradients_of_kept_matrices():
+    shape = MoeShape(top_k=TOP_K, renormalize=True, routed_scale=2.5, swiglu_limit=LIMIT)
+    cache = _Cache()
+    provider = _one_expert_provider(cache)
+    x = _rand(BATCH, BLOCK, HIDDEN, seed=0, scale=3.0)
+    target = _rand(BATCH, BLOCK, HIDDEN, seed=20)
+    stored = [matrix.clone() for triple in cache.matrices for matrix in triple]
+
+    kept_x, kept_weights = _trainable(x, _weights())
+    kept, used = _moe_keeping_matrices(x=kept_x, weights=kept_weights, shape=shape, matrices=cache.matrices)
+    (kept * target).sum().backward()
+
+    got_x, got_weights = _trainable(x, _weights())
+    got = draft_moe(x=got_x, stage=0, weights=got_weights, shape=shape, experts=provider)
+    assert used > 1
+    assert (provider.hits, provider.misses) == (0, used)
+
+    (got * target).sum().backward()
+
+    assert provider.hits + provider.misses == 2 * used
+    assert provider.misses > used
+    torch.testing.assert_close(got, kept)
+    torch.testing.assert_close(got_x.grad, kept_x.grad)
+    for name in ("gate", "shared_gate", "shared_down", "shared_up"):
+        torch.testing.assert_close(getattr(got_weights, name).grad, getattr(kept_weights, name).grad, msg=name)
+    after = [matrix for triple in cache.matrices for matrix in triple]
+    assert all(torch.equal(a, b) for a, b in zip(after, stored))
+    assert all(not matrix.requires_grad and matrix.grad is None for matrix in after)
+
+
+def test_without_gradients_each_expert_is_fetched_once_per_call():
+    shape = MoeShape(top_k=TOP_K, renormalize=True, routed_scale=1.0, swiglu_limit=LIMIT)
+    experts = _Experts(stage=0)
+    x, weights = _trainable(_rand(BATCH, BLOCK, HIDDEN, seed=0), _weights())
+
+    with torch.no_grad():
+        draft_moe(x=x, stage=0, weights=weights, shape=shape, experts=experts)
+
+    assert len(experts.requested) > 1
+    assert len(experts.requested) == len(set(experts.requested))
+
 
 
 def test_gradients_reach_router_and_shared_weights_only():
