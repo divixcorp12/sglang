@@ -262,6 +262,7 @@ def test_tv_weight_controls_the_logged_loss_and_resume(tmp_path, cache_path, cac
         assert loss["total"] == pytest.approx(expected)
 
     assert _train(run, cache_path, capture, tv_weight=tv_weight) == 0
+    assert "already complete at step 3" in capsys.readouterr().err
     before = _files(run)
     _refused(capsys, _train(run, cache_path, capture), "settings.loss_weights.total_variation differs")
     assert _files(run) == before
