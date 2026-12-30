@@ -104,6 +104,8 @@ def test_the_run_directory_records_what_it_was_made_from(finished, cache):
     assert record["settings"]["steps"] == 3
     assert record["settings"]["batch_size"] == 4
     assert record["settings"]["warmup_steps"] == 0
+    assert record["settings"]["loss_weights"]["total_variation"] == 0.9
+    assert "tv_weight" not in record["settings"]
     assert record["settings"]["seed"] == 0
     assert _checkpoints(run) == ["step-00000002", "step-00000003"]
     checkpoint = open_checkpoint(run / "checkpoints" / "step-00000003", cache=cache)
@@ -243,6 +245,26 @@ def _refused(capsys, code, match):
     assert code == 2
     error = capsys.readouterr().err
     assert error.startswith("refused: ") and match in error
+
+
+@pytest.mark.parametrize("tv_weight", [0.0, 1.8])
+def test_tv_weight_controls_the_logged_loss_and_resume(tmp_path, cache_path, cache, capture, capsys, tv_weight):
+    run = tmp_path / "run"
+    assert _train(run, cache_path, capture, tv_weight=tv_weight) == 0
+    record = json.loads((run / "run.json").read_text())
+    assert record["settings"]["loss_weights"]["total_variation"] == tv_weight
+    checkpoint = open_checkpoint(run / "checkpoints" / "step-00000003", cache=cache)
+    assert checkpoint.record == record
+    for line in _of_kind(run, "train"):
+        loss = line["loss"]
+        assert loss["total_variation"] > 0
+        expected = 0.1 * loss["cross_entropy"] + tv_weight * loss["total_variation"] + loss["confidence"]
+        assert loss["total"] == pytest.approx(expected)
+
+    assert _train(run, cache_path, capture, tv_weight=tv_weight) == 0
+    before = _files(run)
+    _refused(capsys, _train(run, cache_path, capture), "settings.loss_weights.total_variation differs")
+    assert _files(run) == before
 
 
 @pytest.mark.parametrize("run_file", [None, "not json"])
@@ -582,6 +604,9 @@ def test_a_budget_below_one_expert_is_refused(tmp_path, cache_path, capture, cap
         ("expert_budget_gb", "nan"),
         ("lr", 0),
         ("position_decay", 0),
+        ("tv_weight", -1),
+        ("tv_weight", "nan"),
+        ("tv_weight", "inf"),
         ("warmup_steps", -1),
         ("train", "plain,routed"),
     ],

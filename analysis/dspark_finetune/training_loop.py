@@ -10,7 +10,7 @@ from typing import NamedTuple
 import torch
 from offline_drafter import OfflineDrafter
 from training_batches import AnchorBatch
-from training_loss import LossTerms, training_loss
+from training_loss import TV_WEIGHT, LossTerms, training_loss
 from weight_groups import choose_groups
 
 GRAD_CLIP = 1.0
@@ -23,6 +23,7 @@ class TrainSettings(NamedTuple):
     lr: float
     warmup_steps: int
     position_decay: float
+    tv_weight: float = TV_WEIGHT
 
 
 def learning_rate(*, step: int, settings: TrainSettings) -> float:
@@ -67,6 +68,7 @@ class TrainingLoop:
             mask=batch.mask,
             temperatures=batch.temperatures,
             position_decay=self._settings.position_decay,
+            tv_weight=self._settings.tv_weight,
         )
         if not torch.isfinite(terms.total):
             raise NonFiniteStep(step=step, what="loss")

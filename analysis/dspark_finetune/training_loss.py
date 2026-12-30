@@ -43,6 +43,7 @@ def training_loss(
     mask: torch.Tensor,
     temperatures: torch.Tensor,
     position_decay: float,
+    tv_weight: float = TV_WEIGHT,
 ) -> LossTerms:
     """The three terms and their weighted sum over n rows of B draft positions.
 
@@ -89,5 +90,5 @@ def training_loss(
     cross_entropy = _weighted_mean(cross_entropy, weights, mask)
     total_variation = _weighted_mean(total_variation, weights, mask)
     confidence = _weighted_mean(confidence, weights, counted_sts)
-    total = CE_WEIGHT * cross_entropy + TV_WEIGHT * total_variation + CONFIDENCE_WEIGHT * confidence
+    total = CE_WEIGHT * cross_entropy + tv_weight * total_variation + CONFIDENCE_WEIGHT * confidence
     return LossTerms(total, cross_entropy, total_variation, confidence)

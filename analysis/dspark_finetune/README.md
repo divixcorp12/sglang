@@ -180,6 +180,7 @@ $PY analysis/dspark_finetune/train_drafter.py --capture-dir $TRAIN_CAPTURE [--ca
 | `--lr` | 5e-5 | |
 | `--warmup-steps` | steps // 20 | linear warm-up, then cosine to 0 |
 | `--position-decay` | 0.8 | weight of draft position k is decay^k, normalised to mean 1 |
+| `--tv-weight` | 0.9 | finite, non-negative coefficient of total variation in the training loss |
 | `--seed` | 0 | order of the anchors |
 | `--checkpoint-every` | required | in steps |
 | `--dev-every` | required | in steps |
@@ -187,6 +188,11 @@ $PY analysis/dspark_finetune/train_drafter.py --capture-dir $TRAIN_CAPTURE [--ca
 | `--max-anchors-per-session` | 32 | cap of the trainer's own dev evaluation |
 
 The routed experts, the input embedding and the output head are never trained.
+
+The loss is `0.1 × cross_entropy + tv_weight × total_variation + confidence`. Total variation is half the L1
+distance over the recorded top-K tokens and one bucket for the rest. Setting `--tv-weight 1.8` therefore gives
+L1 a coefficient of 0.9 on those buckets. The logged component losses stay unweighted. A different TV weight
+requires a new run directory. Existing runs use the default of 0.9.
 
 Running the same command again continues from the latest checkpoint. A `train` line is also written before a
 checkpoint of unreported steps, so the `train` lines of `metrics.jsonl` cover every step once. A finished run is

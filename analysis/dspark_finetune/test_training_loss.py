@@ -68,6 +68,27 @@ def test_each_term_equals_the_hand_computed_value():
     assert terms.total.item() == pytest.approx(0.1 * cross_entropy + 0.9 * total_variation + confidence)
 
 
+def test_doubling_tv_weight_scales_only_the_tv_gradient():
+    batch = _batch()
+    logits = batch["step_logits"].requires_grad_()
+    confidence = batch["raw_confidence"].requires_grad_()
+    default = training_loss(**batch)
+    doubled = training_loss(**batch, tv_weight=1.8)
+    without = training_loss(**batch, tv_weight=0.0)
+
+    torch.testing.assert_close(doubled[1:], default[1:])
+    torch.testing.assert_close(doubled.total - default.total, 0.9 * default.total_variation)
+    torch.testing.assert_close(without.total, 0.1 * default.cross_entropy + default.confidence)
+    base_grad, base_conf = torch.autograd.grad(without.total, (logits, confidence))
+    grad, conf = torch.autograd.grad(default.total, (logits, confidence))
+    high_grad, high_conf = torch.autograd.grad(doubled.total, (logits, confidence))
+    assert torch.count_nonzero(grad - base_grad) > 0
+    torch.testing.assert_close(high_grad - base_grad, 2 * (grad - base_grad))
+    torch.testing.assert_close(high_conf, conf)
+    torch.testing.assert_close(high_conf, base_conf)
+    assert torch.count_nonzero(high_grad[~batch["mask"]]) == 0
+
+
 def test_a_committed_token_outside_the_recorded_ids_uses_the_bucket():
     batch = _batch()
     batch["mask"] = torch.tensor([[False, True], [False, False]])

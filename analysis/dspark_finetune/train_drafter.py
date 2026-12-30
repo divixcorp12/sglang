@@ -170,18 +170,21 @@ def _check_run_dir(*, out: Path, sources: tuple) -> Optional[dict]:
 
 
 def _record(*, args, settings: TrainSettings, cache, data: TrainingData, device: torch.device) -> dict:
+    # Keep the existing checkpoint schema, with the TV coefficient only under loss_weights.
+    values = settings._asdict()
+    tv_weight = values.pop("tv_weight")
     return provenance_record(
         cache_sha256=cache.manifest_sha256,
         captures=data.captures,
         groups=list(args.train),
         settings={
-            **settings._asdict(),
+            **values,
             "batch_size": args.batch_size,
             "seed": args.seed,
             "grad_clip": GRAD_CLIP,
             "loss_weights": {
                 "cross_entropy": CE_WEIGHT,
-                "total_variation": TV_WEIGHT,
+                "total_variation": tv_weight,
                 "confidence": CONFIDENCE_WEIGHT,
             },
         },
@@ -224,7 +227,11 @@ def _train(args, *, should_stop: Callable[[], bool]) -> Optional[int]:
     experts = _experts(cache=cache, device=device, budget_gb=args.expert_budget_gb)
     drafter = OfflineDrafter(cache=cache, experts=experts, device=device)
     settings = TrainSettings(
-        steps=args.steps, lr=args.lr, warmup_steps=args.warmup_steps, position_decay=args.position_decay
+        steps=args.steps,
+        lr=args.lr,
+        warmup_steps=args.warmup_steps,
+        position_decay=args.position_decay,
+        tv_weight=args.tv_weight,
     )
     loop = TrainingLoop(drafter=drafter, groups=args.train, settings=settings)
     record = _record(args=args, settings=settings, cache=cache, data=data, device=device)
@@ -330,6 +337,9 @@ def _parse(argv) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--warmup-steps", type=int, help="default: steps // 20")
     parser.add_argument("--position-decay", type=float, default=0.8)
+    parser.add_argument(
+        "--tv-weight", type=float, default=TV_WEIGHT, help="total variation coefficient (default: %(default)s)"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--checkpoint-every", required=True, type=int)
     parser.add_argument("--dev-every", required=True, type=int)
@@ -352,6 +362,8 @@ def _parse(argv) -> argparse.Namespace:
         value = getattr(args, name)
         if not (value > 0 and math.isfinite(value)):
             parser.error(f"--{name.replace('_', '-')} must be positive, got {value}")
+    if not math.isfinite(args.tv_weight) or args.tv_weight < 0:
+        parser.error(f"--tv-weight must be finite and non-negative, got {args.tv_weight}")
     if args.warmup_steps is None:
         args.warmup_steps = args.steps // 20
     if args.warmup_steps < 0:
