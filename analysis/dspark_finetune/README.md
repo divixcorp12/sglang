@@ -689,6 +689,7 @@ Stop the server afterwards. This checks that the export serves; it is not a meas
 | 2. Training run: expert provider miss rate | 11.20% (3,014 misses and 23,900 hits across the 20 train rows, excluding dev). |
 | 2. Frozen-group control | 2.431 steps/s (200 steps in 82.25 s of training), 10.82% expert misses (2,932 misses, 24,176 hits). Exit 0 after 16 min 46 s overall. |
 | 2. Frozen groups, 2,000 steps | 2.313 steps/s (864.67 s of training), 11.85% expert misses (32,412 misses, 241,006 hits). Exit 0 after 37 min 35 s overall. |
+| 2. Frozen groups, 2,000 steps at 1e-5 with TV weight 1.8 | 2.341 steps/s (854.25 s of training), 11.52% expert misses (31,465 misses, 241,601 hits). Exit 0 after 36 min 50 s overall. |
 | 3. Export: exit code and verified tensors | pending |
 | 3. Decode of the export | pending |
 | 3. Dev report on the export | pending |
@@ -772,6 +773,31 @@ checkpoint and remained below the starting code score. No held-out or served per
 The trainer exited 0 after 37 min 27 s within the 45 min budget. The run used 8.0 GiB. Training took 866.43 s
 (2.308 steps/s) with 31,532 expert misses and 241,558 hits (11.55% misses). All four checkpoints had the expected
 sampling positions and the same 50 weight names as the 5e-5 run. All weights and optimizer tensors were finite.
+
+### Frozen groups over 2,000 steps at 1e-5 with TV weight 1.8
+
+On 2026-12-29, divix01 ran the preceding 1e-5 command at `f4ba8b108d` with `--tv-weight 1.8` and a fresh
+`TRAIN=/data/models/slang/nvfp4-work/dspark-train/20261229-frozen-2000-lr1e-5-tv1.8/train`. Only the TV
+coefficient differed in the run records. The starting dev report and all 200 logged learning rates matched.
+Replaying the samplers gave the same 8,000 distinct anchor indices in order. The run used 8.0 GiB and finished
+within the 45 min budget. Each checkpoint had the expected sampling position, 41 plain and 9 shared-expert
+weight tensors, and 150 optimizer tensors. All were finite.
+
+The table reports capped offline dev estimates of tokens per verify. Combined code weights Python and Rust
+by anchor count. The TV 0.9 comparison uses the 1e-5 checkpoint at the same step.
+
+| Step | Python | Rust | Combined code | Code vs start | Code vs TV 0.9 | Chat | Chat vs start |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4.4899 | 4.3304 | 4.41015 | — | — | 3.3379 | — |
+| 500 | 4.4766 | 4.3156 | 4.39606 | −0.319% | +0.010% | 3.3412 | +0.098% |
+| 1,000 | 4.4837 | 4.3226 | 4.40317 | −0.158% | +0.030% | 3.3364 | −0.045% |
+| 1,500 | 4.4877 | 4.3288 | 4.40822 | −0.044% | +0.043% | 3.3395 | +0.048% |
+| 2,000 | 4.4894 | 4.3302 | 4.40978 | −0.008% | +0.090% | 3.3405 | +0.077% |
+
+Step 2,000 had the highest code score in this run. All four code scores exceeded their TV 0.9 counterparts
+and remained below the starting score. Across the 200 training intervals, mean unweighted TV fell from 0.197095
+to 0.196442 and cross-entropy rose from 0.832639 to 0.845090. These small dev differences come from a single
+paired run. No export, held-out evaluation or served measurement was performed.
 
 Component results (trainer, dev report, export, arm option and draft load check, on synthetic drafts and sessions) are
 in the check receipts of F225's final gate. They say nothing about the real weights or the served numbers, and do not
